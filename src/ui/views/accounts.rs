@@ -2274,6 +2274,8 @@ pub struct AccountsViewState {
     pub recent_loaded_at: i64,
     pub scheduler_snap: AccountSchedulerSnapshot,
     pub(crate) actions: AccountLoginDrawerState,
+    pub cached_row_height: f32,
+    pub cached_row_mode: String,
 }
 
 impl AccountsViewState {
@@ -3694,22 +3696,47 @@ impl AccountsViewState {
         }
 
         let mode = settings.account_display_mode.as_str();
+        if self.cached_row_mode != mode || self.cached_row_height <= 0.0 {
+            self.cached_row_mode = mode.to_string();
+            self.cached_row_height = match mode {
+                "compact" => 190.0,
+                "list" => 68.0,
+                _ => 295.0,
+            };
+        }
         let shift_held = ui.ctx().input(|i| i.modifiers.shift);
         let groups = store.groups.as_deref().unwrap_or(&[]);
 
+        let clip = ui.clip_rect();
+        let vis_top = clip.top() - 360.0;
+        let vis_bottom = clip.bottom() + 360.0;
+        ui.spacing_mut().item_spacing.y = 0.0;
+
         if mode == "list" {
+            let est_h = self.cached_row_height.max(54.0);
             for acc in filtered {
-                self.render_account_row_or_card(
-                    ui,
-                    shared,
-                    settings,
-                    groups,
-                    acc,
-                    visible_ids,
-                    shift_held,
-                    now,
-                    "list",
-                );
+                let row_top = ui.cursor().top();
+                if row_top > vis_bottom || row_top + est_h < vis_top {
+                    ui.allocate_space(Vec2::new(ui.available_width().max(1.0), est_h));
+                } else {
+                    self.render_account_row_or_card(
+                        ui,
+                        shared,
+                        settings,
+                        groups,
+                        acc,
+                        visible_ids,
+                        shift_held,
+                        now,
+                        "list",
+                    );
+                    let measured = ui.cursor().top() - row_top;
+                    if acc.last_error.as_deref().is_none_or(|s| s.trim().is_empty())
+                        && measured > 40.0
+                    {
+                        self.cached_row_height = measured;
+                    }
+                }
                 ui.add_space(8.0);
             }
             if !self.filter.trash_view {
@@ -3726,51 +3753,68 @@ impl AccountsViewState {
 
         let min_col_w = 320.0;
         let gap = 14.0;
+        let row_gap = 12.0;
         let avail_w = ui.available_width().max(260.0);
         let cols = ((avail_w + gap) / (min_col_w + gap)).floor().max(1.0) as usize;
         let col_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(240.0);
 
         let total_items = filtered.len() + if self.filter.trash_view { 0 } else { 1 };
         let rows = total_items.div_ceil(cols);
+        let est_h = self.cached_row_height.max(140.0);
 
         for r in 0..rows {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for c in 0..cols {
-                    let idx = r * cols + c;
-                    if idx < filtered.len() {
-                        let acc = filtered[idx];
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(col_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(col_w);
-                                self.render_account_row_or_card(
-                                    ui,
-                                    shared,
-                                    settings,
-                                    groups,
-                                    acc,
-                                    visible_ids,
-                                    shift_held,
-                                    now,
-                                    mode,
-                                );
-                            },
-                        );
-                    } else if idx == filtered.len() && !self.filter.trash_view {
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(col_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(col_w);
-                                self.render_add_card(ui, shared, false);
-                            },
-                        );
+            let row_top = ui.cursor().top();
+            if row_top > vis_bottom || row_top + est_h < vis_top {
+                ui.allocate_space(Vec2::new(avail_w, est_h));
+            } else {
+                let mut clean_row = false;
+                let mut has_error = false;
+                let row_resp = ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for c in 0..cols {
+                        let idx = r * cols + c;
+                        if idx < filtered.len() {
+                            let acc = filtered[idx];
+                            clean_row = true;
+                            if acc.last_error.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                                has_error = true;
+                            }
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(col_w);
+                                    self.render_account_row_or_card(
+                                        ui,
+                                        shared,
+                                        settings,
+                                        groups,
+                                        acc,
+                                        visible_ids,
+                                        shift_held,
+                                        now,
+                                        mode,
+                                    );
+                                },
+                            );
+                        } else if idx == filtered.len() && !self.filter.trash_view {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(col_w, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(col_w);
+                                    self.render_add_card(ui, shared, false);
+                                },
+                            );
+                        }
                     }
+                });
+                let measured = row_resp.response.rect.height();
+                if clean_row && !has_error && measured > 100.0 {
+                    self.cached_row_height = measured;
                 }
-            });
-            ui.add_space(gap);
+            }
+            ui.add_space(row_gap);
         }
 
         if !self.filter.trash_view && filtered.is_empty() {
@@ -3827,15 +3871,15 @@ impl AccountsViewState {
         let margin = if mode == "list" {
             Margin::symmetric(14, 10)
         } else if mode == "compact" {
-            Margin { left: 16, right: 16, top: 14, bottom: 8 }
+            Margin { left: 14, right: 14, top: 11, bottom: 8 }
         } else {
-            Margin { left: 16, right: 16, top: 14, bottom: 8 }
+            Margin { left: 14, right: 14, top: 12, bottom: 9 }
         };
 
         let card_frame = Frame::new()
             .fill(p.bg_card)
             .stroke(Stroke::new(stroke_w, border_col))
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(12))
             .shadow(shadow)
             .inner_margin(margin)
             .show(ui, |ui| {
@@ -3854,6 +3898,7 @@ impl AccountsViewState {
                 let updated_at = format_checked_at(acc.last_checked_at);
 
                 if mode == "list" {
+                    ui.spacing_mut().item_spacing.y = 4.0;
                     let avail = ui.available_width().max(480.0);
                     let col1_w = (avail * 0.31).clamp(240.0, 380.0);
                     let col3_w = (avail * 0.23).clamp(210.0, 320.0);
@@ -3942,7 +3987,7 @@ impl AccountsViewState {
                 }
 
                 // Card & Compact modes
-                let gap_y = if mode == "compact" { 8.0 } else { 10.0 };
+                ui.spacing_mut().item_spacing.y = if mode == "compact" { 6.0 } else { 8.0 };
 
                 child_interacted |= self.render_card_head(
                     ui,
@@ -3959,7 +4004,8 @@ impl AccountsViewState {
                     settings,
                 );
 
-                ui.add_space(gap_y);
+                ui.spacing_mut().interact_size.y = 18.0;
+
                 child_interacted |= render_card_tag_row(
                     ui,
                     p,
@@ -3971,7 +4017,6 @@ impl AccountsViewState {
                     settings,
                 );
 
-                ui.add_space(gap_y);
                 child_interacted |= render_card_usage_block(
                     ui,
                     p,
@@ -3986,16 +4031,13 @@ impl AccountsViewState {
                 );
 
                 if mode == "card" {
-                    ui.add_space(gap_y);
                     render_card_quota_block(ui, p, acc, settings.usage_precision);
                 }
 
                 if let Some(err) = acc.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
-                    ui.add_space(gap_y);
                     render_card_error_line(ui, p, err);
                 }
 
-                ui.add_space(gap_y);
                 child_interacted |= self.render_card_foot(
                     ui,
                     p,
@@ -4299,10 +4341,11 @@ impl AccountsViewState {
                 [sep_rect.left_center(), sep_rect.right_center()],
                 Stroke::new(1.0, p.border_secondary),
             );
-            ui.add_space(4.0);
+            ui.add_space(2.0);
         }
 
         ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 22.0;
             ui.spacing_mut().item_spacing.x = 4.0;
             let tok_col = if tok_warn { p.warning } else { p.text_muted };
             let (ir, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
@@ -4610,9 +4653,20 @@ fn render_card_usage_block(
     let frame = Frame::new()
         .fill(bg)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(if mode == "list" { 8 } else { 10 }))
+        .inner_margin(Margin::symmetric(
+            10,
+            if mode == "list" {
+                6
+            } else if mode == "compact" {
+                7
+            } else {
+                8
+            },
+        ))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 16.0;
+            ui.spacing_mut().item_spacing.y = if mode == "card" { 5.0 } else { 4.0 };
             let pair = format_credits_pair(
                 Some(acc.usage.current),
                 Some(acc.usage.limit),
@@ -4628,9 +4682,7 @@ fn render_card_usage_block(
                         ui.label(strong(&format!("{pct_text}%"), 18.0).color(u_col));
                     });
                 });
-                ui.add_space(6.0);
                 render_segmented_bar(ui, p, raw_pct, 40, 12.0, u_col);
-                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(strong(&pair, 12.5).color(p.text_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4666,7 +4718,6 @@ fn render_card_usage_block(
                         ui.label(strong(&pct_str, 15.0).color(u_col));
                     });
                 });
-                ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     ui.label(strong(&pair, 12.0).color(p.text_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4700,10 +4751,10 @@ fn render_card_quota_block(
     Frame::new()
         .fill(p.bg_block)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(10, 7))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
 
             if let (Some(bc), Some(bl)) = (acc.usage.base_current, acc.usage.base_limit) {
                 let exp = acc

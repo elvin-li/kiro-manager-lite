@@ -87,7 +87,7 @@ impl ThemePalette {
                     Color32::from_rgb(0x08, 0x97, 0x9c),
                 ),
                 TagColor::Default => (
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 5),
+                    Color32::from_rgb(0xfa, 0xfa, 0xfa),
                     Color32::from_rgb(0xd9, 0xd9, 0xd9),
                     self.text_primary,
                 ),
@@ -106,8 +106,8 @@ impl ThemePalette {
                 }
             };
             (
-                Color32::from_rgba_unmultiplied(hue.r(), hue.g(), hue.b(), 38),
-                Color32::from_rgba_unmultiplied(hue.r(), hue.g(), hue.b(), 89),
+                mix_color(self.bg_card, hue, 0.16),
+                mix_color(self.bg_card, hue, 0.36),
                 hue,
             )
         }
@@ -163,7 +163,8 @@ pub fn palette_for(is_dark: bool, primary_hex: &str) -> ThemePalette {
     );
 
     if is_dark {
-        let primary_bg = Color32::from_rgba_unmultiplied(primary.r(), primary.g(), primary.b(), 46);
+        let bg_sidebar = Color32::from_rgb(0x16, 0x18, 0x1d);
+        let primary_bg = mix_color(bg_sidebar, primary, 0.20);
         ThemePalette {
             is_dark: true,
             primary,
@@ -172,22 +173,22 @@ pub fn palette_for(is_dark: bool, primary_hex: &str) -> ThemePalette {
             primary_border,
             primary_bg,
             bg_body: Color32::from_rgb(0x10, 0x12, 0x16),
-            bg_sidebar: Color32::from_rgb(0x16, 0x18, 0x1d),
+            bg_sidebar,
             bg_card: Color32::from_rgb(0x1a, 0x1d, 0x23),
             bg_card_hover: Color32::from_rgb(0x21, 0x25, 0x2d),
-            bg_block: Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-            bg_code: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
+            bg_block: Color32::from_rgb(0x23, 0x26, 0x2e),
+            bg_code: Color32::from_rgb(0x27, 0x2a, 0x33),
             bg_input: Color32::from_rgb(0x1a, 0x1d, 0x23),
-            bar_off: Color32::from_rgba_unmultiplied(255, 255, 255, 31),
-            border: Color32::from_rgb(0x2c, 0x2f, 0x37),
+            bar_off: Color32::from_rgb(0x35, 0x38, 0x41),
+            border: Color32::from_rgb(0x2b, 0x2e, 0x36),
             border_control: Color32::from_rgb(0x42, 0x42, 0x42),
-            border_secondary: Color32::from_rgb(0x26, 0x29, 0x30),
-            border_subtle: Color32::from_rgb(0x26, 0x29, 0x30),
-            fill_hover: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-            text_primary: Color32::from_rgba_unmultiplied(255, 255, 255, 217),
-            text_secondary: Color32::from_rgba_unmultiplied(255, 255, 255, 166),
-            text_muted: Color32::from_rgba_unmultiplied(255, 255, 255, 115),
-            text_disabled: Color32::from_rgba_unmultiplied(255, 255, 255, 64),
+            border_secondary: Color32::from_rgb(0x25, 0x28, 0x30),
+            border_subtle: Color32::from_rgb(0x25, 0x28, 0x30),
+            fill_hover: Color32::from_rgb(0x28, 0x2c, 0x35),
+            text_primary: Color32::from_rgb(0xe2, 0xe4, 0xe9),
+            text_secondary: Color32::from_rgb(0xa6, 0xa9, 0xb2),
+            text_muted: Color32::from_rgb(0x7b, 0x7f, 0x8a),
+            text_disabled: Color32::from_rgb(0x50, 0x54, 0x5e),
             success: Color32::from_rgb(0x49, 0xaa, 0x19),
             warning: Color32::from_rgb(0xd8, 0x96, 0x14),
             danger: Color32::from_rgb(0xdc, 0x44, 0x46),
@@ -195,7 +196,7 @@ pub fn palette_for(is_dark: bool, primary_hex: &str) -> ThemePalette {
             shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 89),
         }
     } else {
-        let primary_bg = mix_color(Color32::WHITE, primary, 0.10);
+        let primary_bg = mix_color(Color32::WHITE, primary, 0.08);
         ThemePalette {
             is_dark: false,
             primary,
@@ -206,20 +207,20 @@ pub fn palette_for(is_dark: bool, primary_hex: &str) -> ThemePalette {
             bg_body: Color32::from_rgb(0xf5, 0xf6, 0xfa),
             bg_sidebar: Color32::from_rgb(0xff, 0xff, 0xff),
             bg_card: Color32::from_rgb(0xff, 0xff, 0xff),
-            bg_card_hover: Color32::from_rgb(0xfa, 0xfa, 0xfc),
-            bg_block: Color32::from_rgba_unmultiplied(0, 0, 0, 6),
-            bg_code: Color32::from_rgba_unmultiplied(0, 0, 0, 10),
+            bg_card_hover: Color32::from_rgb(0xfa, 0xfa, 0xfd),
+            bg_block: Color32::from_rgb(0xf8, 0xf9, 0xfb),
+            bg_code: Color32::from_rgb(0xf5, 0xf5, 0xf5),
             bg_input: Color32::from_rgb(0xff, 0xff, 0xff),
-            bar_off: Color32::from_rgba_unmultiplied(0, 0, 0, 26),
-            border: Color32::from_rgb(0xeb, 0xed, 0xf0),
+            bar_off: Color32::from_rgb(0xe5, 0xe5, 0xe5),
+            border: Color32::from_rgb(0xef, 0xf0, 0xf2),
             border_control: Color32::from_rgb(0xd9, 0xd9, 0xd9),
             border_secondary: Color32::from_rgb(0xf0, 0xf0, 0xf0),
             border_subtle: Color32::from_rgb(0xf0, 0xf0, 0xf0),
-            fill_hover: Color32::from_rgba_unmultiplied(0, 0, 0, 15),
-            text_primary: Color32::from_rgba_unmultiplied(0, 0, 0, 224),
-            text_secondary: Color32::from_rgba_unmultiplied(0, 0, 0, 166),
-            text_muted: Color32::from_rgba_unmultiplied(0, 0, 0, 115),
-            text_disabled: Color32::from_rgba_unmultiplied(0, 0, 0, 64),
+            fill_hover: Color32::from_rgb(0xf2, 0xf2, 0xf4),
+            text_primary: Color32::from_rgb(0x1f, 0x1f, 0x1f),
+            text_secondary: Color32::from_rgb(0x59, 0x59, 0x59),
+            text_muted: Color32::from_rgb(0x8c, 0x8c, 0x8c),
+            text_disabled: Color32::from_rgb(0xbf, 0xbf, 0xbf),
             success: Color32::from_rgb(0x52, 0xc4, 0x1a),
             warning: Color32::from_rgb(0xfa, 0xad, 0x14),
             danger: Color32::from_rgb(0xff, 0x4d, 0x4f),

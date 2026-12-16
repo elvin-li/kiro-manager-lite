@@ -95,6 +95,35 @@ pub fn ant_tag(
     resp
 }
 
+pub fn ant_tag_borderless(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    text: &str,
+    color: TagColor,
+) -> egui::Response {
+    let (bg, fg) = if color == TagColor::Default {
+        (p.bg_code, p.text_primary)
+    } else {
+        let (b, _, f) = p.tag(color);
+        (b, f)
+    };
+    let font = FontId::proportional(12.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let w = (galley.size().x + 14.0).max(20.0);
+    let h = 20.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(4), bg);
+        let text_pos = pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, fg);
+    }
+    resp
+}
+
 pub fn ant_button(
     ui: &mut egui::Ui,
     p: &ThemePalette,

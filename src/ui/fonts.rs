@@ -95,7 +95,7 @@ fn load_first(
 
 /// 为 egui 上下文注入只读 mmap 原生西文 UI / CJK / Bold / 等宽字体
 pub fn setup_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
+    let mut fonts = egui::FontDefinitions::empty();
     let mut blob_cache: HashMap<&'static str, egui::epaint::text::Blob> = HashMap::new();
 
     let latin = load_first(&mut blob_cache, PROPORTIONAL_LATIN_CANDIDATES);
@@ -173,6 +173,13 @@ pub fn setup_fonts(ctx: &egui::Context) {
             .insert("system_mono".to_string(), Arc::new(font_data));
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
             family.insert(0, "system_mono".to_string());
+        }
+        // Append monospace as last-resort glyph fallback for Proportional / Bold
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            family.push("system_mono".to_string());
+        }
+        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Name("bold".into())) {
+            family.push("system_mono".to_string());
         }
         log(
             "info",

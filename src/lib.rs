@@ -191,6 +191,15 @@ pub fn run_tray_only() {
     desktop::window_mac::register_apple_event_url_handler();
     desktop::tray::set_tray_enabled_main_thread(true);
     memory::trim_idle_memory();
+    runtime::spawn(async {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        memory::trim_idle_memory();
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            interval.tick().await;
+            memory::trim_idle_memory();
+        }
+    });
     logging::log("info", "[TrayOnly] 零 GPU 托盘常驻模式已就绪");
 
     let wake = desktop::tray::wait_in_tray_until_show_or_quit(false);
@@ -259,13 +268,21 @@ pub fn run() {
         [1080.0, 720.0]
     };
 
+    let app_icon = eframe::icon_data::from_png_bytes(include_bytes!("../icons/64x64.png"))
+        .ok()
+        .map(std::sync::Arc::new);
+
     let mut is_reopen = false;
     loop {
+        let mut viewport = egui::ViewportBuilder::default()
+            .with_title(format!("Kiro Manager Lite v{}", env!("CARGO_PKG_VERSION")))
+            .with_inner_size(initial_size)
+            .with_min_inner_size([880.0, 560.0]);
+        if let Some(ref ic) = app_icon {
+            viewport = viewport.with_icon(std::sync::Arc::clone(ic));
+        }
         let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_title(format!("Kiro Manager Lite v{}", env!("CARGO_PKG_VERSION")))
-                .with_inner_size(initial_size)
-                .with_min_inner_size([880.0, 560.0]),
+            viewport,
             depth_buffer: 0,
             stencil_buffer: 0,
             multisampling: 0,

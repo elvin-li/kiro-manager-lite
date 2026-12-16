@@ -7,10 +7,11 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 pub fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
+        let tray_only = std::env::args().any(|a| a == "--tray");
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(4)
-            .thread_stack_size(1024 * 1024)
+            .worker_threads(if tray_only { 1 } else { 2 })
+            .max_blocking_threads(if tray_only { 2 } else { 4 })
+            .thread_stack_size(if tray_only { 512 * 1024 } else { 1024 * 1024 })
             .thread_name("kiro-worker")
             .enable_all()
             .build()

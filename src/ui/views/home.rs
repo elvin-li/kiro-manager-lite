@@ -23,18 +23,19 @@ use crate::ui::views::accounts::{
 };
 use crate::ui::views::context::{AppRoute, UiAction, UiShared};
 use crate::ui::widgets::{
-    ant_button, ant_tag, hover_shadow, section_card, strong, BtnKind, BtnSize,
+    ant_button, ant_tag, ant_tag_borderless, hover_shadow, section_card, strong, BtnKind,
+    BtnSize,
 };
 use crate::utils::now_ms;
 use chrono::Timelike;
 use egui::{
-    pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Shadow,
-    Stroke, Vec2,
+    pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Mesh, RichText, Sense,
+    Shadow, Shape, Stroke, Vec2,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-static APP_LOGO_PNG: &[u8] = include_bytes!("../../../resources/tray/app.png");
+static APP_LOGO_PNG: &[u8] = include_bytes!("../../../resources/icons/kiro-logo.png");
 
 const APP_TAGLINE: &str = "Kiro 多账号 / APIKey管理 · 快捷登录 Kiro IDE / CLI / Crew · 本地反代与客户端接入 · 本地网关与调用统计 · 自动刷新密钥/积分 · 常用工具 · 内置隐私浏览器 · 托盘常驻";
 
@@ -211,7 +212,7 @@ impl HomeViewState {
 
         // 1. 欢迎横幅
         self.render_greeting_banner(ui, p);
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         // 2. 5 项凭据统计卡片
         let normal_acc = active_accounts
@@ -306,11 +307,11 @@ impl HomeViewState {
         if acc_quota.valid_count > 0 || key_quota.valid_count > 0 {
             let quota_min_h = if acc_quota.over_quota_count > 0 || key_quota.over_quota_count > 0
             {
-                268.0
+                218.0
             } else {
-                214.0
+                172.0
             };
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.columns(2, |cols| {
                 render_quota_stats_card(
                     &mut cols[0],
@@ -337,7 +338,7 @@ impl HomeViewState {
             });
         }
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         // 4. 当前使用（外层分区卡片 + 内部三栏等高卡片）
         let ide_acc = active_accounts.iter().copied().find(|a| a.is_active);
@@ -382,7 +383,7 @@ impl HomeViewState {
             draw_card_head_divider(ui, p);
             ui.add_space(8.0);
 
-            let card_min_h = 186.0;
+            let card_min_h = 158.0;
             ui.columns(3, |cols| {
                 // Card 1: Kiro IDE
                 if let Some(acc) = ide_acc {
@@ -487,21 +488,58 @@ impl HomeViewState {
             "晚上好"
         };
 
-        Frame::new()
+        let hero_id = ui.scope_id().with("hero_outer_rect");
+        let hero_rect = ui
+            .ctx()
+            .data(|d| d.get_temp::<egui::Rect>(hero_id))
+            .unwrap_or_else(|| {
+                egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), 72.0))
+            });
+
+        let frame_resp = Frame::new()
             .fill(p.bg_card)
             .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(12))
             .shadow(Shadow::NONE)
             .inner_margin(Margin::symmetric(20, 14))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                let clipped = ui.painter().with_clip_rect(hero_rect);
+                let right_a = Color32::from_rgba_unmultiplied(
+                    p.primary.r(),
+                    p.primary.g(),
+                    p.primary.b(),
+                    if p.is_dark { 38 } else { 28 },
+                );
+                let left_a = Color32::from_rgba_unmultiplied(
+                    p.primary.r(),
+                    p.primary.g(),
+                    p.primary.b(),
+                    if p.is_dark { 26 } else { 18 },
+                );
+                let zero_a = Color32::from_rgba_unmultiplied(p.primary.r(), p.primary.g(), p.primary.b(), 0);
+                paint_radial_glow(
+                    &clipped,
+                    pos2(hero_rect.max.x - 40.0, hero_rect.center().y - 6.0),
+                    110.0,
+                    right_a,
+                    zero_a,
+                );
+                paint_radial_glow(
+                    &clipped,
+                    pos2(hero_rect.min.x + 50.0, hero_rect.max.y - 6.0),
+                    85.0,
+                    left_a,
+                    zero_a,
+                );
+
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
                     if let Some(ref tex) = self.logo_tex {
                         ui.add(
                             egui::Image::new(tex)
                                 .fit_to_exact_size(Vec2::splat(44.0))
-                                .corner_radius(CornerRadius::same(11)),
+                                .corner_radius(CornerRadius::same(12)),
                         );
                     }
                     ui.vertical(|ui| {
@@ -518,7 +556,29 @@ impl HomeViewState {
                     });
                 });
             });
+        let outer_rect = frame_resp.response.rect.shrink(1.0);
+        ui.ctx().data_mut(|d| d.insert_temp(hero_id, outer_rect));
     }
+}
+
+fn paint_radial_glow(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    inner: Color32,
+    outer: Color32,
+) {
+    const SEGMENTS: usize = 28;
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, inner);
+    for i in 0..=SEGMENTS {
+        let a = (i as f32 / SEGMENTS as f32) * std::f32::consts::TAU;
+        mesh.colored_vertex(pos2(center.x + a.cos() * radius, center.y + a.sin() * radius), outer);
+    }
+    for i in 1..=SEGMENTS {
+        mesh.add_triangle(0, i as u32, (i + 1) as u32);
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 fn pastel_icon_box(
@@ -532,7 +592,7 @@ fn pastel_icon_box(
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(box_sz), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let bg = mix_rgb(p.bg_card, accent, if p.is_dark { 0.16 } else { 0.10 });
+        let bg = mix_rgb(p.bg_card, accent, if p.is_dark { 0.18 } else { 0.12 });
         ui.painter()
             .rect_filled(rect, CornerRadius::same(radius), bg);
         let ir = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_sz));
@@ -583,7 +643,7 @@ fn render_stat_card(
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
-                pastel_icon_box(ui, p, icon, icon_color, 36.0, 17.0, 8);
+                pastel_icon_box(ui, p, icon, icon_color, 38.0, 18.0, 10);
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(RichText::new(label).size(13.0).color(p.text_muted));
@@ -839,22 +899,29 @@ fn render_quota_stats_card(
 
         ui.add_space(10.0);
         let bar_col = quota_bar_color(agg.percent_used);
+        let (pill_bg, pill_fg) = if !p.is_dark && agg.percent_used >= 50.0 && agg.percent_used < 80.0 {
+            (
+                Color32::from_rgb(0xfe, 0xf9, 0xdb),
+                Color32::from_rgb(0xd4, 0x88, 0x06),
+            )
+        } else {
+            (
+                mix_rgb(p.bg_card, bar_col, if p.is_dark { 0.18 } else { 0.15 }),
+                bar_col,
+            )
+        };
         ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 20.0;
             ui.label(RichText::new("总体使用进度").size(12.0).color(p.text_muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 // 使用率胶囊 pill
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(
-                        bar_col.r(),
-                        bar_col.g(),
-                        bar_col.b(),
-                        38,
-                    ))
+                    .fill(pill_bg)
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(8, 2))
                     .show(ui, |ui| {
-                        ui.label(strong(format!("{pct_text}%"), 12.0).color(bar_col));
+                        ui.label(strong(format!("{pct_text}%"), 12.0).color(pill_fg));
                     });
                 ui.label(
                     RichText::new(format!(
@@ -871,25 +938,34 @@ fn render_quota_stats_card(
         render_quota_progress_bar(ui, p, agg.percent_used, bar_col, 10.0);
 
         if agg.over_quota_count > 0 {
-            ui.add_space(10.0);
-            let (bg, border, fg) = p.tag(TagColor::Warning);
+            ui.add_space(8.0);
+            let (bg, border, _) = p.tag(TagColor::Warning);
             Frame::new()
                 .fill(bg)
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 8))
+                .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().interact_size.y = 18.0;
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        draw_icon(ui, Icon::AlertTriangle, 14.0, fg);
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                        ui.painter().circle_filled(ir.center(), 7.0, p.warning);
+                        ui.painter().text(
+                            ir.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "!",
+                            egui::FontId::new(11.0, egui::FontFamily::Name("bold".into())),
+                            Color32::WHITE,
+                        );
                         ui.label(
                             RichText::new(format!(
                                 "{} 个{noun}的已用积分超过当前额度（合计 {}），多为订阅降档所致，其可用额度按 0 计算",
                                 agg.over_quota_count,
                                 format_credits_grouped(Some(agg.excess), precision)
                             ))
-                            .size(12.0)
+                            .size(11.5)
                             .color(p.text_primary),
                         );
                     });
@@ -913,12 +989,13 @@ fn quota_tile(
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 16.0;
+            ui.spacing_mut().item_spacing.y = 3.0;
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 draw_icon(ui, icon, 12.0, icon_color);
                 ui.label(RichText::new(label).size(12.0).color(p.text_muted));
             });
-            ui.add_space(4.0);
             ui.add(
                 egui::Label::new(strong(value, 18.0).color(value_color)).truncate(),
             );
@@ -1050,21 +1127,23 @@ fn render_active_account_card(
     let inner = Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, border_col))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .shadow(if hovered {
             hover_shadow(p)
         } else {
             Shadow::NONE
         })
         .inner_margin(Margin {
-            left: 16,
-            right: 16,
-            top: 16,
+            left: 14,
+            right: 14,
+            top: 12,
             bottom: 8,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(min_h);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().interact_size.y = 18.0;
 
             // 头部：左身份信息 + 右上角使用中/状态标签（先量测右侧标签实际总宽，杜绝截断重叠）
             let tag_font = egui::FontId::proportional(12.0);
@@ -1135,39 +1214,35 @@ fn render_active_account_card(
                 });
             });
 
-            ui.add_space(6.0);
-
-            // 标签行：订阅、登录方式、分组
+            // 标签行：订阅、登录方式、分组（无边框 Ant Tag）
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                let _ = ant_tag(ui, p, &sub_text, color_to_tag(sub_col));
-                let _ = ant_tag(ui, p, idp_text, color_to_tag(idp_col));
+                let _ = ant_tag_borderless(ui, p, &sub_text, color_to_tag(sub_col));
+                let _ = ant_tag_borderless(ui, p, idp_text, color_to_tag(idp_col));
                 for g in &group_names {
                     let lbl = if mask_group { "***" } else { g.as_str() };
-                    let _ = ant_tag(ui, p, lbl, TagColor::Purple);
+                    let _ = ant_tag_borderless(ui, p, lbl, TagColor::Purple);
                 }
             });
-
-            ui.add_space(6.0);
 
             // 用量块
             Frame::new()
                 .fill(p.bg_block)
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12))
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let bar_w = (ui.available_width() - 62.0).max(60.0);
-                        ui.allocate_ui(vec2(bar_w, 14.0), |ui| {
-                            render_segmented_bar(ui, p, ratio * 100.0, 28, 14.0, bar_col);
+                        ui.allocate_ui(vec2(bar_w, 13.0), |ui| {
+                            render_segmented_bar(ui, p, ratio * 100.0, 28, 13.0, bar_col);
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(strong(format!("{pct_str}%"), 16.0).color(bar_col));
                         });
                     });
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             strong(
@@ -1198,11 +1273,10 @@ fn render_active_account_card(
                 });
 
             if let Some(err) = acc.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
-                ui.add_space(4.0);
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(0xff, 0x4d, 0x4f, 20))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 5))
+                    .fill(p.tag(TagColor::Error).0)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.add(
@@ -1215,7 +1289,6 @@ fn render_active_account_card(
                     });
             }
 
-            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let foot_col = if foot_warn { p.warning } else { p.text_muted };
@@ -1364,21 +1437,23 @@ fn render_active_key_card(
     let inner = Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, border_col))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .shadow(if hovered {
             hover_shadow(p)
         } else {
             Shadow::NONE
         })
         .inner_margin(Margin {
-            left: 16,
-            right: 16,
-            top: 16,
+            left: 14,
+            right: 14,
+            top: 12,
             bottom: 8,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(min_h);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().interact_size.y = 18.0;
 
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -1409,37 +1484,33 @@ fn render_active_key_card(
                 });
             });
 
-            ui.add_space(6.0);
-
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                let _ = ant_tag(ui, p, tier_label, color_to_tag(tier_col));
-                let _ = ant_tag(ui, p, &reg_label, TagColor::Default);
+                let _ = ant_tag_borderless(ui, p, tier_label, color_to_tag(tier_col));
+                let _ = ant_tag_borderless(ui, p, &reg_label, TagColor::Default);
                 for g in &group_names {
                     let lbl = if mask_group { "***" } else { g.as_str() };
-                    let _ = ant_tag(ui, p, lbl, TagColor::Purple);
+                    let _ = ant_tag_borderless(ui, p, lbl, TagColor::Purple);
                 }
             });
-
-            ui.add_space(6.0);
 
             Frame::new()
                 .fill(p.bg_block)
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(12))
+                .inner_margin(Margin::symmetric(10, 8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let bar_w = (ui.available_width() - 62.0).max(60.0);
-                        ui.allocate_ui(vec2(bar_w, 14.0), |ui| {
-                            render_segmented_bar(ui, p, ratio * 100.0, 28, 14.0, bar_col);
+                        ui.allocate_ui(vec2(bar_w, 13.0), |ui| {
+                            render_segmented_bar(ui, p, ratio * 100.0, 28, 13.0, bar_col);
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(strong(format!("{pct_str}%"), 16.0).color(bar_col));
                         });
                     });
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             strong(
@@ -1464,11 +1535,10 @@ fn render_active_key_card(
                 });
 
             if let Some(err) = err_opt {
-                ui.add_space(4.0);
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(0xff, 0x4d, 0x4f, 20))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::symmetric(8, 5))
+                    .fill(p.tag(TagColor::Error).0)
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.add(
@@ -1481,7 +1551,6 @@ fn render_active_key_card(
                     });
             }
 
-            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 draw_icon(ui, Icon::Clock, 11.5, p.text_muted);
@@ -1510,17 +1579,50 @@ fn render_empty_active_card(
     Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .shadow(Shadow::NONE)
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.set_min_height(min_h - 8.0);
+            ui.set_min_height(min_h);
             ui.label(strong(title, 12.0).color(p.text_muted));
-            ui.add_space(36.0);
+            ui.add_space(16.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new(empty_desc).size(13.0).color(p.text_muted));
-                ui.add_space(12.0);
+                // Ant Design Simple Empty Box 矢量图标
+                let (box_r, _) = ui.allocate_exact_size(vec2(48.0, 32.0), Sense::hover());
+                if ui.is_rect_visible(box_r) {
+                    let pt = ui.painter();
+                    let stroke = Stroke::new(1.1, p.border_control);
+                    let fill_box = p.bg_block;
+                    let body = egui::Rect::from_min_max(
+                        pos2(box_r.min.x + 8.0, box_r.min.y + 11.0),
+                        pos2(box_r.max.x - 8.0, box_r.max.y - 2.0),
+                    );
+                    pt.rect(
+                        body,
+                        CornerRadius::same(4),
+                        fill_box,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    let trap = vec![
+                        pos2(box_r.min.x + 12.0, box_r.min.y + 3.0),
+                        pos2(box_r.max.x - 12.0, box_r.min.y + 3.0),
+                        pos2(box_r.max.x - 8.0, box_r.min.y + 11.0),
+                        pos2(box_r.min.x + 8.0, box_r.min.y + 11.0),
+                    ];
+                    pt.add(Shape::convex_polygon(trap, p.bg_card, stroke));
+                    pt.line_segment(
+                        [
+                            pos2(box_r.center().x - 7.0, body.center().y),
+                            pos2(box_r.center().x + 7.0, body.center().y),
+                        ],
+                        stroke,
+                    );
+                }
+                ui.add_space(8.0);
+                ui.label(RichText::new(empty_desc).size(12.5).color(p.text_muted));
+                ui.add_space(10.0);
                 if ant_button(ui, p, action_label, BtnKind::Primary, BtnSize::Small, None).clicked()
                 {
                     clicked = true;

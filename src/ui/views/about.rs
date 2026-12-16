@@ -23,7 +23,7 @@ use egui::{
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-static APP_LOGO_PNG: &[u8] = include_bytes!("../../../resources/tray/app.png");
+static APP_LOGO_PNG: &[u8] = include_bytes!("../../../resources/icons/kiro-logo.png");
 
 const REPO_URL: &str = "https://github.com/lucks-cloud/kiro-manager-lite";
 const AUTHOR_URL: &str = "https://github.com/lucks-cloud";

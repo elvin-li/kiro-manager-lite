@@ -12,8 +12,8 @@ name = "kiro_account_lite_lib"
 crate-type = ["rlib"]
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "links", "x11", "wayland"] }
-egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "clipboard", "links", "x11", "wayland"] }
+egui = { version = "0.38", default-features = false }
 memmap2 = "0.9"
 tray-icon = "0.28"
 muda = "0.22"

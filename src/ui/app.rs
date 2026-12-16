@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-static APP_LOGO_PNG: &[u8] = include_bytes!("../../resources/tray/app.png");
+static APP_LOGO_PNG: &[u8] = include_bytes!("../../resources/icons/kiro-logo.png");
 static STARTUP_UPDATE_CHECKED: AtomicBool = AtomicBool::new(false);
 static LAST_ROUTE: OnceLock<Mutex<AppRoute>> = OnceLock::new();
 
