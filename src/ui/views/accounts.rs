@@ -2166,9 +2166,9 @@ impl AccountsViewState {
         self.selected_ids.retain(|id| existing.contains(id.as_str()));
 
         // Ctrl/Cmd + A selects all visible cards when no TextEdit has focus
-        let select_all_hotkey = ui.ctx().input(|i| {
-            !ui.ctx().egui_wants_keyboard_input() && i.modifiers.command && i.key_pressed(egui::Key::A)
-        });
+        let wants_kb = ui.ctx().egui_wants_keyboard_input();
+        let select_all_hotkey = !wants_kb
+            && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A));
         if select_all_hotkey && !visible_ids.is_empty() {
             for id in &visible_ids {
                 self.selected_ids.insert(id.clone());
