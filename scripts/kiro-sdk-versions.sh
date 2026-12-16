@@ -44,7 +44,7 @@ VERSIONS=(
 BASE=https://prod.download.desktop.kiro.dev/releases/stable/darwin-arm64/signed
 DMG_DIR=${DMG_DIR:-$HOME/Downloads/kiro-dmgs}
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
-OUT=${OUT:-$SCRIPT_DIR/../src/shared/data/kiro-sdk-versions.json}
+OUT=${OUT:-$SCRIPT_DIR/../resources/kiro-sdk-versions.json}
 mkdir -p "$(dirname "$OUT")"
 KEEP_DMG=${KEEP_DMG:-1}
 MERGE=${MERGE:-1}

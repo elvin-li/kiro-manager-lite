@@ -1,9 +1,5 @@
-node_modules
+target
 dist
-dist-node
-dist-web
-out
-src-tauri/target
 .DS_Store
 *.log
 
