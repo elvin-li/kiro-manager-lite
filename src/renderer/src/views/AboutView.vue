@@ -157,10 +157,10 @@ function open(url: string): void {
       <a-descriptions :column="2" size="small">
         <a-descriptions-item label="应用版本">{{ info?.version || '-' }}</a-descriptions-item>
         <a-descriptions-item label="平台">{{ info?.platform || '-' }}</a-descriptions-item>
-        <a-descriptions-item label="Electron">{{ info?.electron || '-' }}</a-descriptions-item>
-        <a-descriptions-item label="Chromium">{{ info?.chrome || '-' }}</a-descriptions-item>
-        <a-descriptions-item label="Node">{{ info?.node || '-' }}</a-descriptions-item>
-        <a-descriptions-item label="技术栈">Vue 3 · Vite · Pinia · Ant Design Vue · Electron</a-descriptions-item>
+        <a-descriptions-item label="运行时">{{ info?.electron || '-' }}</a-descriptions-item>
+        <a-descriptions-item label="WebView">{{ info?.chrome || '-' }}</a-descriptions-item>
+        <a-descriptions-item label="后端">{{ info?.node || '-' }}</a-descriptions-item>
+        <a-descriptions-item label="技术栈">Vue 3 · Vite · Pinia · Ant Design Vue · Tauri · Rust</a-descriptions-item>
       </a-descriptions>
     </a-card>
 
@@ -173,7 +173,7 @@ function open(url: string): void {
       </template>
       <p class="intro-text">{{ APP_TAGLINE }}</p>
       <p class="intro-text">
-        本应用使用 Electron + Vue 3 + TypeScript 开发，支持 Windows、macOS 和 Linux 平台。
+        本应用使用 Tauri (Rust) + Vue 3 + TypeScript 开发，支持 Windows、macOS 和 Linux 平台。
         所有账号数据均加密保存在本机，不会上传到任何服务器。
       </p>
     </a-card>

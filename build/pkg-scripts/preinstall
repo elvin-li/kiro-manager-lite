@@ -11,7 +11,7 @@
 # 按完整路径匹配，不用 pgrep -x：macOS 的进程名最多 16 个字符，「Kiro Manager Lite」会被截断，-x 永远匹配不上。
 # 只认 /Applications 下的主进程（pkg 只装到这里），路径后必须是空格或结尾：
 # Helper 子进程的路径是 .app/Contents/Frameworks/... 不会命中，其它位置的同名副本也不会被误杀。
-PATTERN='^/Applications/Kiro Manager Lite\.app/Contents/MacOS/Kiro Manager Lite( |$)'
+PATTERN='^/Applications/Kiro Manager Lite\.app/Contents/MacOS/(Kiro Manager Lite|kiro-account-lite)( |$)'
 if /usr/bin/pgrep -f "$PATTERN" >/dev/null 2>&1; then
   /usr/bin/pkill -TERM -f "$PATTERN" 2>/dev/null
   i=0

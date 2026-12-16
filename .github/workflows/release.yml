@@ -13,59 +13,76 @@ jobs:
     name: 构建 ${{ matrix.label }}
     runs-on: ${{ matrix.os }}
     strategy:
-      # 单平台失败不连累其它平台，便于只重跑失败的那个
       fail-fast: false
       matrix:
         include:
           - label: macOS
             os: macos-latest
-            script: build:mac
             artifacts: |
               dist/*.dmg
               dist/*.pkg
-              dist/*.zip
-              dist/*.blockmap
-              dist/latest-mac.yml
-          # Windows 包必须在 windows runner 上打：
-          # cbor-extract 没有 win32 预编译产物以外的可用组合，交叉编译会失败
           - label: Windows
             os: windows-latest
-            script: build:win
             artifacts: |
               dist/*.exe
-              dist/*.blockmap
-              dist/latest.yml
           - label: Linux
             os: ubuntu-latest
-            script: build:linux
             artifacts: |
               dist/*.AppImage
-              dist/latest-linux.yml
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          # 需 >= 22.19：undici 8 / chalk 6 / electron-store 12 的最低要求
           node-version: 22.19
           cache: npm
 
-      # 兜底：任何依赖触发 node-gyp 时都需要 distutils，
-      # runner 自带的 Python 3.12+ 已移除它，靠 setuptools 补回来
-      - uses: actions/setup-python@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: '3.12'
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
-      - name: 准备构建工具链
-        run: python -m pip install --upgrade setuptools
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: 安装 Linux 系统依赖
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
 
       - name: 安装依赖
         run: npm ci
 
-      # --publish never：产物统一交给下面的 release job 上传，
-      # 避免 electron-builder 在 CI 检测到 tag 时自行创建重复的 Release
-      - name: 打包
-        run: npm run ${{ matrix.script }} -- --publish never
+      - name: 构建 macOS (arm64 + x64)
+        if: matrix.os == 'macos-latest'
+        run: |
+          npm run typecheck
+          npx tauri build --target aarch64-apple-darwin
+          sh scripts/build-mac-pkg.sh --target aarch64-apple-darwin
+          npx tauri build --target x86_64-apple-darwin
+          sh scripts/build-mac-pkg.sh --target x86_64-apple-darwin
+
+      - name: 构建 Windows (x64)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          npm run typecheck
+          npx tauri build --bundles nsis
+          version=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
+          mkdir -p dist
+          exe=$(ls src-tauri/target/release/bundle/nsis/*-setup.exe | head -n 1)
+          cp -f "$exe" "dist/kiro-account-lite-${version}-win-x64-setup.exe"
+
+      - name: 构建 Linux (x86_64)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          npm run typecheck
+          npx tauri build --bundles appimage
+          version=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
+          mkdir -p dist
+          img=$(ls src-tauri/target/release/bundle/appimage/*.AppImage | head -n 1)
+          cp -f "$img" "dist/kiro-account-lite-${version}-linux-x86_64.AppImage"
 
       - uses: actions/upload-artifact@v4
         with:

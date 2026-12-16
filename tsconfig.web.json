@@ -23,6 +23,6 @@
     "src/shared/**/*.json",
     "src/renderer/src/**/*",
     "src/renderer/src/**/*.vue",
-    "src/preload/index.d.ts"
+    "src/renderer/src/types/api.d.ts"
   ]
 }
