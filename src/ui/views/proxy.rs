@@ -31,7 +31,11 @@ use crate::ui::helpers::{
 };
 use crate::ui::theme::ThemePalette;
 use crate::ui::views::context::{ProxyModalRequest, UiAction, UiShared};
-use crate::ui::widgets::{badge_pill, chip_toggle, modal_window, section_card, side_drawer, stat_tile};
+use crate::ui::icons::Icon;
+use crate::ui::widgets::{
+    badge_pill, chip_toggle, danger_btn, modal_window, primary_btn, section_card, section_header,
+    side_drawer, stat_tile, status_dot_pill,
+};
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -1078,11 +1082,11 @@ impl ProxyViewState {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("🌐 本地反代").size(16.0).strong());
+                        section_header(ui, palette, Icon::Globe, palette.primary, "本地反代", "");
                         if self.status.running {
-                            badge_pill(ui, "运行中", palette.success);
+                            status_dot_pill(ui, "运行中", palette.success);
                         } else {
-                            badge_pill(ui, "未启动", palette.text_muted);
+                            status_dot_pill(ui, "未启动", palette.text_muted);
                         }
                         if active_conns > 0 {
                             badge_pill(ui, &format!("活跃连接 {active_conns}"), palette.info);
@@ -1098,7 +1102,7 @@ impl ProxyViewState {
                             badge_pill(ui, err, palette.danger);
                         }
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     ui.label(
                         RichText::new(
                             "把账号池转成 OpenAI / Anthropic / Gemini 兼容的模型接口，自动选号与失败换号、托管联网搜索，流式、工具调用、图片与推理完整转换，Claude Code、Codex、Cursor 等客户端可一键接入。",
@@ -1110,22 +1114,18 @@ impl ProxyViewState {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.status.running {
-                        let btn = egui::Button::new(
-                            RichText::new(if self.server_busy { "停止中…" } else { "关闭反代" })
-                                .color(Color32::WHITE),
-                        )
-                        .fill(palette.danger)
-                        .corner_radius(CornerRadius::same(7));
+                        let btn = danger_btn(
+                            if self.server_busy { "停止中…" } else { "关闭反代" },
+                            palette,
+                        );
                         if ui.add_enabled(!self.server_busy, btn).clicked() {
                             self.stop_proxy_now();
                         }
                     } else {
-                        let btn = egui::Button::new(
-                            RichText::new(if self.server_busy { "启动中…" } else { "启动反代" })
-                                .color(Color32::WHITE),
-                        )
-                        .fill(palette.primary)
-                        .corner_radius(CornerRadius::same(7));
+                        let btn = primary_btn(
+                            if self.server_busy { "启动中…" } else { "启动反代" },
+                            palette,
+                        );
                         if ui.add_enabled(!self.server_busy, btn).clicked() {
                             self.start_confirm_open = true;
                         }
@@ -2037,13 +2037,34 @@ impl ProxyViewState {
     fn draw_client_icon(ui: &mut egui::Ui, meta: &ClientMeta, size: f32) {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(8), meta.icon_color);
-        painter.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            meta.icon_text,
-            egui::FontId::proportional((size * 0.42).max(11.0)),
-            Color32::WHITE,
+        let bg = Color32::from_rgba_unmultiplied(
+            meta.icon_color.r(),
+            meta.icon_color.g(),
+            meta.icon_color.b(),
+            34,
+        );
+        let stroke = Color32::from_rgba_unmultiplied(
+            meta.icon_color.r(),
+            meta.icon_color.g(),
+            meta.icon_color.b(),
+            120,
+        );
+        painter.rect(
+            rect,
+            CornerRadius::same(9),
+            bg,
+            Stroke::new(1.0, stroke),
+            egui::StrokeKind::Inside,
+        );
+        let font = egui::FontId::proportional((size * 0.40).max(11.0));
+        let galley = painter.layout_no_wrap(meta.icon_text.to_string(), font, meta.icon_color);
+        painter.galley(
+            egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            meta.icon_color,
         );
     }
 
@@ -2170,7 +2191,7 @@ impl ProxyViewState {
                 }
                 let can_write = !self.kiro_cli_busy && !self.kiro_cli_key_input.trim().is_empty();
                 if ui
-                    .add_enabled(can_write, egui::Button::new("⚡ 一键写入"))
+                    .add_enabled(can_write, egui::Button::new("一键写入"))
                     .clicked()
                 {
                     self.kiro_cli_busy = true;
@@ -2790,7 +2811,7 @@ impl ProxyViewState {
                     .trim_start_matches("http://")
                     .trim_end_matches('/');
                 if ui
-                    .add(egui::Button::new(RichText::new(format!("🌐 {short_site}")).size(12.0).color(palette.primary)).frame(false))
+                    .add(egui::Button::new(RichText::new(short_site).size(12.0).color(palette.primary)).frame(false))
                     .on_hover_text(meta.site)
                     .clicked()
                 {
@@ -2891,7 +2912,7 @@ impl ProxyViewState {
                     }
 
                     let apply_btn = egui::Button::new(
-                        RichText::new("⚡ 一键写入").color(Color32::WHITE),
+                        RichText::new("一键写入").color(Color32::WHITE),
                     )
                     .fill(palette.primary);
                     if ui

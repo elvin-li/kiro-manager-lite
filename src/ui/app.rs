@@ -7,10 +7,12 @@ use crate::store::{get_account_data, get_account_data_arc, get_settings, set_acc
 use crate::types::{is_account_trashed, AppSettings, SwitchAccountInput};
 use crate::ui::fonts::setup_fonts;
 use crate::ui::helpers::{display_email, display_key, display_note, format_countdown};
+use crate::ui::icons::{draw_icon, paint_icon, Icon};
 use crate::ui::modals::{account_modals, global_modals, key_modals, proxy_modals};
 use crate::ui::theme::{apply_theme, resolve_is_dark, ThemePalette};
 use crate::ui::views::context::{AppRoute, UiAction, UiShared};
 use crate::ui::views::{about, accounts, home, keys, logs, proxy, settings, tools};
+use crate::ui::widgets::{card_shadow, status_dot_pill};
 use crate::utils::now_ms;
 use crate::IS_QUITTING;
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
@@ -313,9 +315,130 @@ impl KiroApp {
         }
     }
 
+    fn route_icon(route: AppRoute) -> Icon {
+        match route {
+            AppRoute::Home => Icon::Home,
+            AppRoute::Accounts => Icon::Users,
+            AppRoute::Keys => Icon::Key,
+            AppRoute::Proxy => Icon::Globe,
+            AppRoute::Tools => Icon::Wrench,
+            AppRoute::Logs => Icon::FileText,
+            AppRoute::Settings => Icon::Settings,
+            AppRoute::About => Icon::Info,
+        }
+    }
+
+    fn route_short_label(route: AppRoute) -> &'static str {
+        match route {
+            AppRoute::Home => "主页",
+            AppRoute::Accounts => "账户管理",
+            AppRoute::Keys => "API Key 管理",
+            AppRoute::Proxy => "本地反代",
+            AppRoute::Tools => "常用工具",
+            AppRoute::Logs => "系统日志",
+            AppRoute::Settings => "设置",
+            AppRoute::About => "关于",
+        }
+    }
+
+    fn render_sidebar_nav_item(
+        &self,
+        ui: &mut egui::Ui,
+        collapsed: bool,
+        icon: Icon,
+        label: &str,
+        badge_count: Option<usize>,
+        active: bool,
+    ) -> egui::Response {
+        let row_h = 36.0;
+        let w = ui.available_width();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), egui::Sense::click());
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter();
+            let hovered = resp.hovered();
+            if active {
+                p.rect_filled(rect, CornerRadius::same(9), self.palette.primary_soft);
+                let bar_rect = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + 2.0, rect.min.y + 8.0),
+                    Vec2::new(3.0, row_h - 16.0),
+                );
+                p.rect_filled(bar_rect, CornerRadius::same(2), self.palette.primary);
+            } else if hovered {
+                p.rect_filled(rect, CornerRadius::same(9), self.palette.bg_card_hover);
+            }
+
+            let fg = if active {
+                self.palette.primary
+            } else if hovered {
+                self.palette.text_primary
+            } else {
+                self.palette.text_secondary
+            };
+
+            let icon_sz = 16.0;
+            if collapsed {
+                let ir = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_sz));
+                paint_icon(p, ir, icon, fg);
+            } else {
+                let ir = egui::Rect::from_min_size(
+                    egui::pos2(rect.min.x + 12.0, rect.center().y - icon_sz * 0.5),
+                    Vec2::splat(icon_sz),
+                );
+                paint_icon(p, ir, icon, fg);
+                let font = egui::FontId::proportional(13.5);
+                let galley = p.layout_no_wrap(label.to_string(), font, fg);
+                p.galley(
+                    egui::pos2(ir.max.x + 10.0, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    fg,
+                );
+                if let Some(cnt) = badge_count.filter(|&n| n > 0) {
+                    let pill_txt = cnt.to_string();
+                    let pill_galley = p.layout_no_wrap(
+                        pill_txt,
+                        egui::FontId::proportional(11.0),
+                        if active {
+                            self.palette.primary
+                        } else {
+                            self.palette.text_muted
+                        },
+                    );
+                    let pw = (pill_galley.size().x + 12.0).max(22.0);
+                    let ph = 18.0;
+                    let pr = egui::Rect::from_min_size(
+                        egui::pos2(rect.max.x - 8.0 - pw, rect.center().y - ph * 0.5),
+                        Vec2::new(pw, ph),
+                    );
+                    let pbg = if active {
+                        Color32::from_rgba_unmultiplied(
+                            self.palette.primary.r(),
+                            self.palette.primary.g(),
+                            self.palette.primary.b(),
+                            38,
+                        )
+                    } else {
+                        self.palette.bg_block
+                    };
+                    p.rect_filled(pr, CornerRadius::same(9), pbg);
+                    let gx = pr.center().x - pill_galley.size().x * 0.5;
+                    let gy = pr.center().y - pill_galley.size().y * 0.5;
+                    p.galley(egui::pos2(gx, gy), pill_galley, fg);
+                }
+            }
+        }
+        if collapsed {
+            resp.clone().on_hover_text(label)
+        } else {
+            resp
+        }
+    }
+
     fn render_nav_sidebar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let collapsed = self.settings.sidebar_collapsed;
-        let width = if collapsed { 76.0 } else { 220.0 };
+        let width = if collapsed { 72.0 } else { 224.0 };
         egui::Panel::left("app_sidebar")
             .resizable(false)
             .exact_size(width)
@@ -323,44 +446,70 @@ impl KiroApp {
                 Frame::new()
                     .fill(self.palette.bg_sidebar)
                     .stroke(Stroke::new(1.0, self.palette.border))
-                    .inner_margin(Margin::symmetric(8, 10)),
+                    .inner_margin(Margin::symmetric(10, 14)),
             )
             .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(ref tex) = self.logo_tex {
-                            let img_btn = ui.add(
-                                egui::Button::image(
-                                    egui::Image::new(tex).fit_to_exact_size(Vec2::splat(32.0)),
-                                )
-                                .frame(false),
-                            );
-                            if img_btn.on_hover_text("回到主页").clicked() {
-                                self.route = AppRoute::Home;
-                            }
-                        } else if ui.button("Kiro").clicked() {
+                // Brand header
+                ui.horizontal(|ui| {
+                    if collapsed {
+                        ui.add_space(((ui.available_width() - 34.0) * 0.5).max(0.0));
+                    }
+                    if let Some(ref tex) = self.logo_tex {
+                        let img_btn = ui.add(
+                            egui::Button::image(
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(Vec2::splat(34.0))
+                                    .corner_radius(CornerRadius::same(9)),
+                            )
+                            .frame(false),
+                        );
+                        if img_btn.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if img_btn.on_hover_text("回到主页").clicked() {
                             self.route = AppRoute::Home;
                         }
-                        if !collapsed && self.global_modals.has_update() {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("新版本").size(10.5).color(Color32::WHITE),
+                    }
+                    if !collapsed {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.label(
+                                RichText::new("Kiro Lite")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(self.palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(11.0)
+                                    .color(self.palette.text_muted),
+                            );
+                        });
+                        if self.global_modals.has_update() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("新版本")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(self.palette.danger)
+                                        .corner_radius(CornerRadius::same(9)),
                                     )
-                                    .fill(self.palette.danger)
-                                    .corner_radius(CornerRadius::same(8)),
-                                )
-                                .clicked()
-                            {
-                                self.global_modals.open_update();
-                            }
+                                    .clicked()
+                                {
+                                    self.global_modals.open_update();
+                                }
+                            });
                         }
-                    });
+                    }
                 });
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 let account_count = get_account_data_arc()
                     .accounts
@@ -369,90 +518,94 @@ impl KiroApp {
                     .count();
                 let key_count = crate::gateway::service::load_keys().keys.len();
 
-                let nav_items: [(AppRoute, &str, String); 8] = [
-                    (AppRoute::Home, "🏠", "主页".to_string()),
-                    (
-                        AppRoute::Accounts,
-                        "👥",
-                        if account_count > 0 {
-                            format!("账户管理 ({account_count})")
-                        } else {
-                            "账户管理".to_string()
-                        },
-                    ),
-                    (
-                        AppRoute::Keys,
-                        "🔑",
-                        if key_count > 0 {
-                            format!("API Key 管理 ({key_count})")
-                        } else {
-                            "API Key 管理".to_string()
-                        },
-                    ),
-                    (AppRoute::Proxy, "🌐", "本地反代".to_string()),
-                    (AppRoute::Tools, "🛠", "常用工具".to_string()),
-                    (AppRoute::Logs, "📄", "系统日志".to_string()),
-                    (AppRoute::Settings, "⚙", "设置".to_string()),
-                    (AppRoute::About, "ℹ", "关于".to_string()),
-                ];
-
-                for (route, icon, full_label) in nav_items {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for (route, badge) in [
+                    (AppRoute::Home, None),
+                    (AppRoute::Accounts, Some(account_count)),
+                    (AppRoute::Keys, Some(key_count)),
+                    (AppRoute::Proxy, None),
+                ] {
                     let active = self.route == route;
-                    let text = if collapsed { icon } else { &full_label };
-                    let fill = if active {
-                        self.palette.primary_soft
-                    } else {
-                        Color32::TRANSPARENT
-                    };
-                    let txt_color = if active {
-                        self.palette.primary
-                    } else {
-                        self.palette.text_primary
-                    };
-                    let btn = egui::Button::new(RichText::new(text).color(txt_color))
-                        .fill(fill)
-                        .stroke(Stroke::NONE)
-                        .min_size(Vec2::new(ui.available_width(), 34.0));
-                    let resp = ui.add(btn);
-                    if collapsed {
-                        let _ = resp.clone().on_hover_text(&full_label);
+                    if self
+                        .render_sidebar_nav_item(
+                            ui,
+                            collapsed,
+                            Self::route_icon(route),
+                            Self::route_short_label(route),
+                            badge,
+                            active,
+                        )
+                        .clicked()
+                    {
+                        self.route = route;
                     }
-                    if resp.clicked() {
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                for route in [AppRoute::Tools, AppRoute::Logs] {
+                    let active = self.route == route;
+                    if self
+                        .render_sidebar_nav_item(
+                            ui,
+                            collapsed,
+                            Self::route_icon(route),
+                            Self::route_short_label(route),
+                            None,
+                            active,
+                        )
+                        .clicked()
+                    {
+                        self.route = route;
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                for route in [AppRoute::Settings, AppRoute::About] {
+                    let active = self.route == route;
+                    if self
+                        .render_sidebar_nav_item(
+                            ui,
+                            collapsed,
+                            Self::route_icon(route),
+                            Self::route_short_label(route),
+                            None,
+                            active,
+                        )
+                        .clicked()
+                    {
                         self.route = route;
                     }
                 }
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    let collapse_lbl = if collapsed { "»" } else { "« 收起侧栏" };
-                    if ui
-                        .add(
-                            egui::Button::new(collapse_lbl)
-                                .frame(false)
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
-                        )
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    let collapse_icon = if collapsed {
+                        Icon::SidebarExpand
+                    } else {
+                        Icon::SidebarCollapse
+                    };
+                    let collapse_lbl = if collapsed { "展开侧栏" } else { "收起侧栏" };
+                    if self
+                        .render_sidebar_nav_item(ui, collapsed, collapse_icon, collapse_lbl, None, false)
                         .clicked()
                     {
                         self.settings = set_settings(json!({ "sidebarCollapsed": !collapsed }));
                     }
 
                     let is_dark = resolve_is_dark(ctx, &self.settings.theme_mode);
-                    let theme_lbl = if collapsed {
-                        if is_dark {
-                            "☀"
-                        } else {
-                            "🌙"
-                        }
-                    } else if is_dark {
-                        "☀ 浅色模式"
+                    let (theme_icon, theme_lbl) = if is_dark {
+                        (Icon::Sun, "浅色模式")
                     } else {
-                        "🌙 深色模式"
+                        (Icon::Moon, "深色模式")
                     };
-                    if ui
-                        .add(
-                            egui::Button::new(theme_lbl)
-                                .frame(false)
-                                .min_size(Vec2::new(ui.available_width(), 28.0)),
-                        )
+                    if self
+                        .render_sidebar_nav_item(ui, collapsed, theme_icon, theme_lbl, None, false)
                         .clicked()
                     {
                         let next_mode = if is_dark { "light" } else { "dark" };
@@ -466,22 +619,27 @@ impl KiroApp {
 
     fn render_top_nav(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::Panel::top("app_topnav")
-            .exact_size(48.0)
+            .exact_size(52.0)
             .frame(
                 Frame::new()
                     .fill(self.palette.bg_sidebar)
                     .stroke(Stroke::new(1.0, self.palette.border))
-                    .inner_margin(Margin::symmetric(14, 6)),
+                    .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if let Some(ref tex) = self.logo_tex {
                         let btn = ui.add(
                             egui::Button::image(
-                                egui::Image::new(tex).fit_to_exact_size(Vec2::splat(28.0)),
+                                egui::Image::new(tex)
+                                    .fit_to_exact_size(Vec2::splat(28.0))
+                                    .corner_radius(CornerRadius::same(7)),
                             )
                             .frame(false),
                         );
+                        if btn.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         if btn.clicked() {
                             self.route = AppRoute::Home;
                         }
@@ -490,7 +648,7 @@ impl KiroApp {
                         && ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("新版本").size(10.5).color(Color32::WHITE),
+                                    RichText::new("新版本").size(10.5).strong().color(Color32::WHITE),
                                 )
                                 .fill(self.palette.danger)
                                 .corner_radius(CornerRadius::same(8)),
@@ -512,7 +670,7 @@ impl KiroApp {
                         (
                             AppRoute::Accounts,
                             if account_count > 0 {
-                                format!("账户管理 ({account_count})")
+                                format!("账户管理 · {account_count}")
                             } else {
                                 "账户管理".to_string()
                             },
@@ -520,7 +678,7 @@ impl KiroApp {
                         (
                             AppRoute::Keys,
                             if key_count > 0 {
-                                format!("API Key ({key_count})")
+                                format!("API Key · {key_count}")
                             } else {
                                 "API Key".to_string()
                             },
@@ -535,25 +693,42 @@ impl KiroApp {
                         let color = if active {
                             self.palette.primary
                         } else {
-                            self.palette.text_primary
+                            self.palette.text_secondary
                         };
                         let fill = if active {
                             self.palette.primary_soft
                         } else {
                             Color32::TRANSPARENT
                         };
-                        if ui
-                            .add(egui::Button::new(RichText::new(label).color(color)).fill(fill))
-                            .clicked()
-                        {
+                        let stroke = if active {
+                            Stroke::new(1.0, self.palette.primary_border)
+                        } else {
+                            Stroke::NONE
+                        };
+                        let resp = ui.add(
+                            egui::Button::new(RichText::new(label).color(color))
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(8)),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
                             self.route = route;
                         }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let is_dark = resolve_is_dark(ctx, &self.settings.theme_mode);
-                        let icon = if is_dark { "☀ 浅色" } else { "🌙 深色" };
-                        if ui.button(icon).clicked() {
+                        let (ic, lbl) = if is_dark {
+                            (Icon::Sun, "浅色")
+                        } else {
+                            (Icon::Moon, "深色")
+                        };
+                        if crate::ui::icons::icon_label_button(ui, ic, lbl, &self.palette, false)
+                            .clicked()
+                        {
                             let next_mode = if is_dark { "light" } else { "dark" };
                             self.settings = set_settings(json!({ "themeMode": next_mode }));
                             self.sync_theme(ctx);
@@ -565,16 +740,23 @@ impl KiroApp {
 
     fn render_titlebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         egui::Panel::top("app_titlebar")
-            .exact_size(40.0)
+            .exact_size(48.0)
             .frame(
                 Frame::new()
-                    .fill(self.palette.bg_body)
+                    .fill(self.palette.bg_card)
                     .stroke(Stroke::new(1.0, self.palette.border))
-                    .inner_margin(Margin::symmetric(16, 6)),
+                    .inner_margin(Margin::symmetric(20, 8)),
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new(self.route.title()).size(15.0).strong());
+                    draw_icon(ui, Self::route_icon(self.route), 17.0, self.palette.primary);
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(self.route.title())
+                            .size(16.0)
+                            .strong()
+                            .color(self.palette.text_primary),
+                    );
 
                     let acc_sched = crate::accounts::scheduler::scheduler_snapshot();
                     for (lane, task) in [
@@ -587,13 +769,20 @@ impl KiroApp {
                         if task.running {
                             let throttle = task
                                 .throttle_until
-                                .map(|u| format!(" 暂停 {}", format_countdown(Some(u))))
+                                .map(|u| format!(" · 暂停 {}", format_countdown(Some(u))))
                                 .unwrap_or_default();
-                            let text = format!(
-                                "⟳ {} ({}/{}){throttle}",
-                                task.label, task.done, task.total
-                            );
-                            if ui.small_button(text).clicked() {
+                            let text = format!("{} ({}/{}){throttle}", task.label, task.done, task.total);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(text).size(12.0).color(self.palette.primary),
+                                    )
+                                    .fill(self.palette.primary_soft)
+                                    .stroke(Stroke::new(1.0, self.palette.primary_border))
+                                    .corner_radius(CornerRadius::same(12)),
+                                )
+                                .clicked()
+                            {
                                 if let Some(ref lid) = task.log_id {
                                     actions.push(UiAction::OpenRefreshDetail {
                                         log_id: lid.clone(),
@@ -601,7 +790,7 @@ impl KiroApp {
                                 }
                             }
                             if ui
-                                .small_button(if task.aborting { "停止中…" } else { "✕" })
+                                .small_button(if task.aborting { "停止中…" } else { "停止" })
                                 .on_hover_text("终止本轮任务")
                                 .clicked()
                             {
@@ -614,13 +803,23 @@ impl KiroApp {
                     if key_sched.running {
                         let throttle = key_sched
                             .throttle_until
-                            .map(|u| format!(" 暂停 {}", format_countdown(Some(u))))
+                            .map(|u| format!(" · 暂停 {}", format_countdown(Some(u))))
                             .unwrap_or_default();
                         let text = format!(
-                            "⟳ API Key 刷新 ({}/{}){throttle}",
+                            "API Key 刷新 ({}/{}){throttle}",
                             key_sched.done, key_sched.total
                         );
-                        if ui.small_button(text).clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(text).size(12.0).color(self.palette.primary),
+                                )
+                                .fill(self.palette.primary_soft)
+                                .stroke(Stroke::new(1.0, self.palette.primary_border))
+                                .corner_radius(CornerRadius::same(12)),
+                            )
+                            .clicked()
+                        {
                             if let Some(ref lid) = key_sched.log_id {
                                 actions.push(UiAction::OpenRefreshDetail {
                                     log_id: lid.clone(),
@@ -631,7 +830,7 @@ impl KiroApp {
                             .small_button(if key_sched.aborting {
                                 "停止中…"
                             } else {
-                                "✕"
+                                "停止"
                             })
                             .on_hover_text("终止 API Key 刷新")
                             .clicked()
@@ -647,17 +846,9 @@ impl KiroApp {
                                 && self.settings.account_privacy_fields.iter().any(|f| f == "email");
                             if let Some(active) = data.accounts.iter().find(|a| a.is_active) {
                                 let label = display_email(&active.email, privacy_email);
-                                ui.label(
-                                    RichText::new(format!("IDE 当前: {label}"))
-                                        .size(12.0)
-                                        .color(self.palette.success),
-                                );
+                                status_dot_pill(ui, &format!("IDE 当前: {label}"), self.palette.success);
                             } else {
-                                ui.label(
-                                    RichText::new("IDE 当前未登录")
-                                        .size(12.0)
-                                        .color(self.palette.text_muted),
-                                );
+                                status_dot_pill(ui, "IDE 当前未登录", self.palette.text_muted);
                             }
                         } else if self.route == AppRoute::Keys {
                             let key_data = crate::gateway::service::load_keys();
@@ -673,11 +864,7 @@ impl KiroApp {
                                 let k = display_key(&active.key, mask_key);
                                 let n = display_note(active.note.as_deref(), mask_note);
                                 let txt = if n.is_empty() { k } else { format!("{n} · {k}") };
-                                ui.label(
-                                    RichText::new(format!("网关当前 Key: {txt}"))
-                                        .size(12.0)
-                                        .color(self.palette.primary),
-                                );
+                                status_dot_pill(ui, &format!("网关当前 Key: {txt}"), self.palette.primary);
                             }
                         }
                     });
@@ -692,26 +879,41 @@ impl KiroApp {
             return;
         }
         egui::Area::new(egui::Id::NULL.with("kal_toasts"))
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 14.0))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 16.0))
             .order(egui::Order::Tooltip)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     for toast_item in self.toasts.iter().rev().take(4) {
-                        let color = match toast_item.level.as_str() {
-                            "success" => self.palette.success,
-                            "error" => self.palette.danger,
-                            "warn" | "warning" => self.palette.warning,
-                            _ => self.palette.info,
+                        let (icon, color) = match toast_item.level.as_str() {
+                            "success" => (Icon::Check, self.palette.success),
+                            "error" => (Icon::AlertTriangle, self.palette.danger),
+                            "warn" | "warning" => (Icon::AlertTriangle, self.palette.warning),
+                            _ => (Icon::Info, self.palette.info),
                         };
+                        let border_col = Color32::from_rgba_unmultiplied(
+                            color.r(),
+                            color.g(),
+                            color.b(),
+                            110,
+                        );
                         Frame::new()
                             .fill(self.palette.bg_card)
-                            .stroke(Stroke::new(1.2, color))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 7))
+                            .stroke(Stroke::new(1.0, border_col))
+                            .corner_radius(CornerRadius::same(10))
+                            .shadow(card_shadow(&self.palette))
+                            .inner_margin(Margin::symmetric(14, 9))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(&toast_item.message).color(color));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    draw_icon(ui, icon, 15.0, color);
+                                    ui.label(
+                                        RichText::new(&toast_item.message)
+                                            .size(13.0)
+                                            .color(self.palette.text_primary),
+                                    );
+                                });
                             });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                     }
                 });
             });
@@ -854,7 +1056,7 @@ impl eframe::App for KiroApp {
             .frame(
                 Frame::new()
                     .fill(self.palette.bg_body)
-                    .inner_margin(Margin::symmetric(20, 16)),
+                    .inner_margin(Margin::symmetric(24, 18)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {

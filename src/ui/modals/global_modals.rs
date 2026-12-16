@@ -486,7 +486,7 @@ impl GlobalModalsState {
 
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button("🌐 在 GitHub 查看发布页").clicked() {
+                    if ui.button("在 GitHub 查看发布页").clicked() {
                         let _ = open::that_detached(&info.release_url);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -795,7 +795,7 @@ impl GlobalModalsState {
         modal_window(
             ctx,
             "global_refresh_logs",
-            "📋 刷新任务管理",
+            "刷新任务管理",
             860.0,
             &mut open,
             |ui| {
@@ -835,7 +835,7 @@ impl GlobalModalsState {
                         } else if ui
                             .add_enabled(
                                 !logs.is_empty(),
-                                egui::Button::new(RichText::new("🗑 清空").color(pal.danger)),
+                                egui::Button::new(RichText::new("清空").color(pal.danger)),
                             )
                             .clicked()
                         {

@@ -14,15 +14,19 @@ use crate::ui::helpers::{
     idp_badge, key_status_badge, key_status_of, status_badge, subscription_badge, token_life_label,
     usage_color,
 };
+use crate::ui::icons::{draw_icon, icon_badge, Icon};
 use crate::ui::theme::ThemePalette;
 use crate::ui::views::accounts::{
     account_display_email, account_display_title, render_segmented_bar, request_filter_reset,
     AccountLoginDrawerState,
 };
 use crate::ui::views::context::{AppRoute, UiAction, UiShared};
-use crate::ui::widgets::{badge_pill, quota_bar, section_card, stat_tile};
+use crate::ui::widgets::{
+    badge_pill, card_shadow, quota_bar, section_card, section_header, stat_tile_clickable,
+    status_dot_pill,
+};
 use chrono::Timelike;
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
+use egui::{pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke};
 use std::sync::{Arc, Mutex};
 
 struct DetectOutcome {
@@ -218,65 +222,63 @@ impl HomeViewState {
         let total_abnormal = abnormal_acc + abnormal_key;
 
         ui.columns(5, |cols| {
-            stat_tile(
+            stat_tile_clickable(
                 &mut cols[0],
                 p,
+                Icon::Activity,
                 "凭据总数",
                 &total_creds.to_string(),
                 "账号 + API Key",
                 p.primary,
+                false,
             );
 
-            let acc_resp = Frame::new()
-                .show(&mut cols[1], |ui| {
-                    stat_tile(
-                        ui,
-                        p,
-                        "账号数",
-                        &active_accounts.len().to_string(),
-                        "点击查看全部账号 →",
-                        p.info,
-                    );
-                })
-                .response
-                .interact(egui::Sense::click());
-            if acc_resp.clicked() {
+            if stat_tile_clickable(
+                &mut cols[1],
+                p,
+                Icon::Users,
+                "账号数",
+                &active_accounts.len().to_string(),
+                "查看全部账号 →",
+                p.info,
+                true,
+            ) {
                 request_filter_reset();
                 shared.push(UiAction::Navigate(AppRoute::Accounts));
             }
 
-            let key_resp = Frame::new()
-                .show(&mut cols[2], |ui| {
-                    stat_tile(
-                        ui,
-                        p,
-                        "API Key 数",
-                        &active_keys.len().to_string(),
-                        "点击进入 Key 管理 →",
-                        p.primary,
-                    );
-                })
-                .response
-                .interact(egui::Sense::click());
-            if key_resp.clicked() {
+            if stat_tile_clickable(
+                &mut cols[2],
+                p,
+                Icon::Key,
+                "API Key 数",
+                &active_keys.len().to_string(),
+                "进入 Key 管理 →",
+                p.primary,
+                true,
+            ) {
                 shared.push(UiAction::Navigate(AppRoute::Keys));
             }
 
-            stat_tile(
+            stat_tile_clickable(
                 &mut cols[3],
                 p,
+                Icon::Check,
                 "正常",
                 &total_normal.to_string(),
                 &format!("账号 {normal_acc} · Key {normal_key}"),
                 p.success,
+                false,
             );
-            stat_tile(
+            stat_tile_clickable(
                 &mut cols[4],
                 p,
+                Icon::AlertTriangle,
                 "异常",
                 &total_abnormal.to_string(),
                 &format!("账号 {abnormal_acc} · Key {abnormal_key}"),
                 if total_abnormal > 0 { p.danger } else { p.text_muted },
+                false,
             );
         });
 
@@ -307,7 +309,13 @@ impl HomeViewState {
 
         // 4. 当前使用（IDE / CLI / API Key 网关）
         ui.horizontal(|ui| {
-            ui.label(RichText::new("当前使用").size(16.0).strong().color(p.text_primary));
+            draw_icon(ui, Icon::Zap, 16.0, p.primary);
+            ui.label(
+                RichText::new("当前使用")
+                    .size(16.0)
+                    .strong()
+                    .color(p.text_primary),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let lbl = if self.detecting { "检测中…" } else { "重新检测" };
                 if ui
@@ -423,29 +431,48 @@ impl HomeViewState {
             18..=22 => "晚上好",
             _ => "夜深了",
         };
-        section_card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!("{greeting}，欢迎回到 Kiro Manager Lite"))
-                            .size(20.0)
-                            .strong()
-                            .color(p.text_primary),
-                    );
-                    ui.add_space(2.0);
-                    ui.label(
-                        RichText::new(format!(
-                            "统一管理 {acc_count} 个 Kiro 账号与 {key_count} 个 API Key 凭据 · 实时掌握额度与本地反代状态"
-                        ))
-                        .small()
-                        .color(p.text_muted),
-                    );
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    badge_pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), p.primary);
+        let hero_bg = Color32::from_rgba_unmultiplied(p.primary.r(), p.primary.g(), p.primary.b(), 14);
+        let hero_resp = Frame::new()
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0, p.primary_border))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(card_shadow(p))
+            .inner_margin(Margin::symmetric(18, 16))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    icon_badge(ui, Icon::Sparkles, p.primary, 40.0);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            RichText::new(format!("{greeting}，欢迎回到 Kiro Manager Lite"))
+                                .size(19.5)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "统一管理 {acc_count} 个 Kiro 账号与 {key_count} 个 API Key 凭据 · 实时掌握额度与本地反代状态"
+                            ))
+                            .size(12.5)
+                            .color(p.text_muted),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        badge_pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), p.primary);
+                        badge_pill(ui, "Pure Rust", p.success);
+                    });
                 });
             });
-        });
+        if ui.is_rect_visible(hero_resp.response.rect) {
+            let wash_w = (hero_resp.response.rect.width() * 0.28).min(240.0);
+            let wash_rect = Rect::from_min_size(
+                hero_resp.response.rect.min,
+                vec2(wash_w, hero_resp.response.rect.height()),
+            );
+            ui.painter()
+                .rect_filled(wash_rect, CornerRadius::same(12), hero_bg);
+        }
     }
 }
 
@@ -495,20 +522,16 @@ fn render_quota_stats_card(
 ) {
     section_card(ui, p, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).strong().color(p.text_primary));
+            section_header(ui, p, Icon::Activity, p.primary, title, "");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{} 个有效凭据", agg.valid_count))
-                        .small()
-                        .color(p.text_muted),
-                );
+                badge_pill(ui, &format!("{} 个有效凭据", agg.valid_count), p.info);
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(10.0);
 
         let pct = agg.percent();
-        quota_bar(ui, p, agg.total_used, agg.total_limit, 8.0);
-        ui.add_space(8.0);
+        quota_bar(ui, p, agg.total_used, agg.total_limit, 10.0);
+        ui.add_space(10.0);
 
         ui.columns(4, |cols| {
             mini_stat(
@@ -542,16 +565,16 @@ fn render_quota_stats_card(
         });
 
         if agg.has_over {
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             Frame::new()
                 .fill(Color32::from_rgba_unmultiplied(
                     p.warning.r(),
                     p.warning.g(),
                     p.warning.b(),
-                    24,
+                    22,
                 ))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 4))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new("存在超额或降级凭据，统计中已按单账号上限截断超额部分")
@@ -564,10 +587,16 @@ fn render_quota_stats_card(
 }
 
 fn mini_stat(ui: &mut egui::Ui, p: &ThemePalette, label: &str, value: &str, color: Color32) {
-    ui.vertical(|ui| {
-        ui.label(RichText::new(label).small().color(p.text_muted));
-        ui.label(RichText::new(value).strong().color(color));
-    });
+    Frame::new()
+        .fill(p.bg_block)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(label).small().color(p.text_muted));
+            ui.add_space(2.0);
+            ui.label(RichText::new(value).size(14.5).strong().color(color));
+        });
 }
 
 fn render_active_account_card(
@@ -579,10 +608,17 @@ fn render_active_account_card(
 ) -> bool {
     let resp = Frame::new()
         .fill(p.bg_card)
-        .stroke(Stroke::new(1.2, p.primary))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .stroke(Stroke::new(1.2, p.primary_border))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(card_shadow(p))
+        .inner_margin(Margin::same(14))
         .show(ui, |ui| {
+            let top = ui.max_rect();
+            ui.painter().rect_filled(
+                Rect::from_min_size(pos2(top.min.x + 12.0, top.min.y - 14.0), vec2(42.0, 3.0)),
+                CornerRadius::same(2),
+                p.primary,
+            );
             let (st_text, st_col) = status_badge(&acc.status);
             let (sub_text, sub_col) =
                 subscription_badge(&acc.subscription.sub_type, acc.subscription.title.as_deref());
@@ -593,7 +629,7 @@ fn render_active_account_card(
             ui.horizontal(|ui| {
                 ui.label(RichText::new(kind_title).small().strong().color(p.primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    badge_pill(ui, st_text, st_col);
+                    status_dot_pill(ui, st_text, st_col);
                     badge_pill(ui, &sub_text, sub_col);
                 });
             });
@@ -666,6 +702,9 @@ fn render_active_account_card(
         .response
         .interact(egui::Sense::click())
         .on_hover_text("点击打开账号详情抽屉");
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp.clicked()
 }
 
@@ -677,13 +716,14 @@ fn render_external_cli_card(
     let resp = Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.info))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(card_shadow(p))
+        .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Kiro CLI · Crew").small().strong().color(p.info));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    badge_pill(ui, "本机已登录", p.info);
+                    status_dot_pill(ui, "本机已登录", p.info);
                 });
             });
             ui.add_space(6.0);
@@ -701,6 +741,9 @@ fn render_external_cli_card(
         })
         .response
         .interact(egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp.clicked()
 }
 
@@ -711,14 +754,17 @@ fn render_active_key_card(
     gateway_enabled: bool,
     settings: &AppSettings,
 ) -> bool {
+    let border_col = if gateway_enabled {
+        Color32::from_rgba_unmultiplied(p.success.r(), p.success.g(), p.success.b(), 120)
+    } else {
+        p.border
+    };
     let resp = Frame::new()
         .fill(p.bg_card)
-        .stroke(Stroke::new(
-            1.2,
-            if gateway_enabled { p.success } else { p.border },
-        ))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .stroke(Stroke::new(1.2, border_col))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(card_shadow(p))
+        .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             let (st_text, st_col) = key_status_badge(key);
             let total = key.total_credits.unwrap_or(0.0);
@@ -738,7 +784,7 @@ fn render_active_key_card(
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     badge_pill(ui, st_text, st_col);
-                    badge_pill(
+                    status_dot_pill(
                         ui,
                         if gateway_enabled { "网关已启用" } else { "网关未启用" },
                         if gateway_enabled { p.success } else { p.text_muted },
@@ -818,6 +864,9 @@ fn render_active_key_card(
         .response
         .interact(egui::Sense::click())
         .on_hover_text("点击前往 API Key 管理");
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp.clicked()
 }
 
@@ -831,21 +880,25 @@ fn render_empty_active_card(
     let resp = Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .corner_radius(CornerRadius::same(12))
+        .shadow(card_shadow(p))
+        .inner_margin(Margin::same(14))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).small().strong().color(p.text_muted));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    badge_pill(ui, "未激活", p.text_muted);
+                    status_dot_pill(ui, "未激活", p.text_muted);
                 });
             });
-            ui.add_space(14.0);
+            ui.add_space(16.0);
             ui.label(RichText::new(empty_desc).small().color(p.text_muted));
-            ui.add_space(10.0);
-            ui.label(RichText::new(action_hint).small().color(p.primary));
+            ui.add_space(12.0);
+            ui.label(RichText::new(action_hint).small().strong().color(p.primary));
         })
         .response
         .interact(egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     resp.clicked()
 }

@@ -439,7 +439,7 @@ impl ImportKeysState {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("API Key *").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!self.busy, egui::Button::new("📋 粘贴")).clicked() {
+                    if ui.add_enabled(!self.busy, egui::Button::new("粘贴")).clicked() {
                         match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
                             Ok(clip) => {
                                 let trimmed = clip.trim();
@@ -664,7 +664,7 @@ impl ExportApiKeysModalState {
                     if ui
                         .add_enabled(
                             !self.busy && count > 0,
-                            egui::Button::new(format!("📋 复制到剪贴板{count_suffix}")),
+                            egui::Button::new(format!("复制到剪贴板{count_suffix}")),
                         )
                         .clicked()
                     {
@@ -959,7 +959,7 @@ impl KeyTestState {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add(primary_button("🔄 重试", palette))
+                            .add(primary_button("重试", palette))
                             .clicked()
                         {
                             self.load_models();
@@ -1049,7 +1049,7 @@ impl KeyTestState {
                     });
 
                     if ui
-                        .add_enabled(!self.running, egui::Button::new("🔄"))
+                        .add_enabled(!self.running, egui::Button::new("刷新"))
                         .on_hover_text("重新拉取模型列表")
                         .clicked()
                     {
@@ -1088,7 +1088,7 @@ impl KeyTestState {
                                             .as_ref()
                                             .is_some_and(|t| !t.attempts.is_empty())
                                     {
-                                        if ui.small_button("🔍 查看完整响应").clicked() {
+                                        if ui.small_button("查看完整响应").clicked() {
                                             let last = self
                                                 .raw_trace
                                                 .as_ref()
@@ -1527,7 +1527,7 @@ impl KeyTestState {
                     if ui.add(primary_button("关闭", palette)).clicked() {
                         self.raw_modal_open = false;
                     }
-                    if ui.button("📋 复制完整 JSON").clicked() {
+                    if ui.button("复制完整 JSON").clicked() {
                         let safe_attempts: Vec<ChatRawAttempt> = trace
                             .attempts
                             .iter()
@@ -1937,9 +1937,9 @@ impl BatchTestState {
                             total > 0,
                             primary_button(
                                 if finished {
-                                    "⚡ 重新测活"
+                                    "重新测活"
                                 } else {
-                                    "⚡ 开始测活"
+                                    "开始测活"
                                 },
                                 palette,
                             ),
@@ -2423,7 +2423,7 @@ impl BatchModelsState {
                     }
                 }
                 if ui
-                    .add_enabled(!no_dl, egui::Button::new("📄 导出 TXT"))
+                    .add_enabled(!no_dl, egui::Button::new("导出 TXT"))
                     .clicked()
                 {
                     self.download_kind = Some(ModelDownloadKind::Txt);
@@ -2871,7 +2871,7 @@ impl GroupManageState {
                     if ui
                         .add_enabled(
                             !self.checked.is_empty(),
-                            egui::Button::new(RichText::new("🗑 批量删除").color(palette.danger)),
+                            egui::Button::new(RichText::new("批量删除").color(palette.danger)),
                         )
                         .clicked()
                     {
@@ -3254,7 +3254,7 @@ impl GroupPickerState {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("⚙ 管理分组").clicked() {
+                if ui.button("管理分组").clicked() {
                     open_manage = true;
                 }
                 if ui
@@ -3500,19 +3500,19 @@ impl KeyUsageHistoryState {
                     if ui
                         .add_enabled(
                             !self.entries.is_empty(),
-                            egui::Button::new(RichText::new("🗑 清空").color(palette.danger)),
+                            egui::Button::new(RichText::new("清空").color(palette.danger)),
                         )
                         .clicked()
                     {
                         self.confirm_clear = true;
                     }
-                    if ui.button("🔄 刷新").clicked() {
+                    if ui.button("刷新").clicked() {
                         self.reload();
                     }
                     if ui
                         .add_enabled(
                             !self.entries.is_empty() && !self.export_busy,
-                            egui::Button::new("📊 导出 Excel"),
+                            egui::Button::new("导出 Excel"),
                         )
                         .clicked()
                     {
@@ -4260,9 +4260,9 @@ impl KiroCliConnectModalState {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let write_lbl = if written_other.is_some() {
-                        "⚡ 改为这个 Key"
+                        "改为这个 Key"
                     } else {
-                        "⚡ 写入"
+                        "写入"
                     };
                     if ui
                         .add_enabled(
@@ -4277,7 +4277,7 @@ impl KiroCliConnectModalState {
                         if ui
                             .add_enabled(
                                 self.busy.is_none(),
-                                egui::Button::new(RichText::new("🗑 移除").color(palette.danger)),
+                                egui::Button::new(RichText::new("移除").color(palette.danger)),
                             )
                             .clicked()
                         {
@@ -4334,7 +4334,7 @@ impl KiroCliConnectModalState {
                                 egui::Layout::right_to_left(egui::Align::TOP),
                                 |ui| {
                                     if ui
-                                        .add_enabled(!api_key.is_empty(), egui::Button::new("📋 复制"))
+                                        .add_enabled(!api_key.is_empty(), egui::Button::new("复制"))
                                         .clicked()
                                     {
                                         match copy_to_clipboard(&self.shell.command(&api_key)) {

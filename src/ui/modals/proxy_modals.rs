@@ -466,7 +466,7 @@ impl ProxyModalsState {
         let running = st.running;
 
         let mut open = self.endpoints_open;
-        modal_window(ctx, "proxy_endpoints_modal", "🔌 API 端点", 1040.0, &mut open, |ui| {
+        modal_window(ctx, "proxy_endpoints_modal", "API 端点", 1040.0, &mut open, |ui| {
             ui.set_min_height(520.0);
             ui.columns(2, |cols| {
                 // 左栏：端点列表
@@ -521,7 +521,7 @@ impl ProxyModalsState {
                                                     self.send_try_request(ep, &default_model, running);
                                                 }
                                                 if ui
-                                                    .small_button("📋")
+                                                    .small_button("复制")
                                                     .on_hover_text("复制 curl")
                                                     .clicked()
                                                 {
@@ -715,9 +715,9 @@ impl ProxyModalsState {
             .and_then(|id| self.keys.iter().find(|k| k.id == id).cloned());
 
         let title = if let Some(ref d) = detail {
-            format!("🔑 {}", d.name)
+            d.name.clone()
         } else {
-            "🔑 API Key 管理".to_string()
+            "API Key 管理".to_string()
         };
 
         let mut open = self.keys_open;

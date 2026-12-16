@@ -19,7 +19,11 @@ use crate::types::{
 use crate::ui::helpers::{copy_to_clipboard, format_full_datetime};
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::{UiAction, UiShared};
-use crate::ui::widgets::{badge_pill, chip_toggle, modal_window, section_card};
+use crate::ui::icons::Icon;
+use crate::ui::widgets::{
+    badge_pill, chip_toggle, danger_btn, modal_window, primary_btn, section_card, section_header,
+    status_dot_pill,
+};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -579,17 +583,20 @@ impl ToolsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("⚡ 自动同意 AI 操作（命令 / 文件 / 网络）")
-                        .size(15.0)
-                        .strong(),
+                section_header(
+                    ui,
+                    pal,
+                    Icon::Terminal,
+                    pal.primary,
+                    "自动同意 AI 操作（命令 / 文件 / 网络）",
+                    "",
                 );
                 if enabled {
-                    badge_pill(ui, "已开启", pal.success);
+                    status_dot_pill(ui, "已开启", pal.success);
                 } else if partial {
-                    badge_pill(ui, "部分生效", pal.warning);
+                    status_dot_pill(ui, "部分生效", pal.warning);
                 } else {
-                    badge_pill(ui, "未开启", pal.text_muted);
+                    status_dot_pill(ui, "未开启", pal.text_muted);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let is_on = enabled || partial;
@@ -794,11 +801,11 @@ impl ToolsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("⚡ 网关错误自动续接").size(15.0).strong());
+                section_header(ui, pal, Icon::Zap, pal.warning, "网关错误自动续接", "");
                 if auto_retry {
-                    badge_pill(ui, "已开启", pal.success);
+                    status_dot_pill(ui, "已开启", pal.success);
                 } else {
-                    badge_pill(ui, "未开启", pal.text_muted);
+                    status_dot_pill(ui, "未开启", pal.text_muted);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let mut next = auto_retry;
@@ -928,26 +935,25 @@ impl ToolsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("🪪 机器码重置与恢复").size(15.0).strong());
+                section_header(ui, pal, Icon::Sliders, pal.info, "机器码重置与恢复", "");
                 match (&status, backup) {
                     (None, _) => badge_pill(ui, "读取中", pal.text_muted),
                     (Some(_), None) => badge_pill(ui, "未备份", pal.text_muted),
                     (Some(st), Some(_)) if st.matches_backup => {
-                        badge_pill(ui, "原始机器码", pal.success)
+                        status_dot_pill(ui, "原始机器码", pal.success)
                     }
-                    (Some(_), Some(_)) => badge_pill(ui, "已重置", pal.info),
+                    (Some(_), Some(_)) => status_dot_pill(ui, "已重置", pal.info),
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let kiro_missing = status.as_ref().is_some_and(|s| s.kiro_missing);
-                    let reset_btn = egui::Button::new(
-                        RichText::new(if self.machine_busy == Some("reset") {
+                    let reset_btn = danger_btn(
+                        if self.machine_busy == Some("reset") {
                             "重置中…"
                         } else {
-                            "↻ 重置机器码"
-                        })
-                        .color(Color32::WHITE),
-                    )
-                    .fill(pal.danger);
+                            "重置机器码"
+                        },
+                        pal,
+                    );
                     if ui
                         .add_enabled(!busy && !kiro_missing && status.is_some(), reset_btn)
                         .clicked()
@@ -1218,10 +1224,10 @@ impl ToolsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🏷 Kiro UA 请求头版本号").size(15.0).strong());
+                section_header(ui, pal, Icon::Shield, pal.primary, "Kiro UA 请求头版本号", "");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(!is_default, egui::Button::new("↩ 恢复默认"))
+                        .add_enabled(!is_default, egui::Button::new("恢复默认"))
                         .clicked()
                     {
                         self.ver_reset_open = true;
@@ -1542,11 +1548,11 @@ impl ToolsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🌐 出站域名统计").size(15.0).strong());
+                section_header(ui, pal, Icon::Server, pal.info, "出站域名统计", "");
                 badge_pill(ui, &format!("{total_hosts} 个域名"), pal.info);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(total_hosts > 0, egui::Button::new("🗑 清空"))
+                        .add_enabled(total_hosts > 0, egui::Button::new("清空"))
                         .clicked()
                     {
                         clear_outbound_domains();
@@ -1555,7 +1561,7 @@ impl ToolsViewState {
                         toast("success", "已清空出站域名统计");
                     }
                     if ui
-                        .add_enabled(total_requests > 0, egui::Button::new("📋 明细"))
+                        .add_enabled(total_requests > 0, egui::Button::new("查看明细"))
                         .clicked()
                     {
                         self.outbound_detail_host = None;
@@ -1689,10 +1695,7 @@ impl ToolsViewState {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let dl_btn = egui::Button::new(
-                            RichText::new("⬇ 下载明细").color(Color32::WHITE),
-                        )
-                        .fill(pal.primary);
+                        let dl_btn = primary_btn("下载明细", pal);
                         if ui
                             .add_enabled(!self.outbound_events.is_empty(), dl_btn)
                             .clicked()
@@ -1775,12 +1778,12 @@ impl ToolsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🌍 网络检测").size(15.0).strong());
+                section_header(ui, pal, Icon::Globe, pal.success, "网络检测", "");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add_enabled(
                             !self.ip_loading && !any_testing,
-                            egui::Button::new("↻ 全部重测"),
+                            primary_btn("全部重测", pal),
                         )
                         .clicked()
                     {

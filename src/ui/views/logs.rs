@@ -6,7 +6,11 @@ use crate::types::{LogCounts, LogEntry, LogQuery, LogQueryResult};
 use crate::ui::helpers::{copy_to_clipboard, format_full_datetime, format_log_time};
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::UiShared;
-use crate::ui::widgets::{badge_pill, chip_toggle, modal_window};
+use crate::ui::icons::Icon;
+use crate::ui::widgets::{
+    badge_pill, card_shadow, chip_toggle, danger_btn, modal_window, primary_btn, section_card,
+    section_header,
+};
 use crate::utils::now_ms;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -157,215 +161,216 @@ impl LogsViewState {
         let mut filter_changed = false;
 
         // Toolbar row 1: search + dropdowns + actions
-        ui.horizontal_wrapped(|ui| {
-            let search_resp = ui.add(
-                egui::TextEdit::singleline(&mut self.keyword)
-                    .hint_text("按消息、分类搜索…")
-                    .desired_width(210.0),
-            );
-            if search_resp.changed() {
-                filter_changed = true;
-            }
-            if !self.keyword.is_empty() && ui.small_button("✕").on_hover_text("清除搜索").clicked()
-            {
-                self.keyword.clear();
-                filter_changed = true;
-            }
-
-            let range_label = TIME_RANGES
-                .iter()
-                .find(|(v, _)| *v == self.range_ms)
-                .map(|(_, l)| *l)
-                .unwrap_or("全部时间");
-            egui::ComboBox::from_id_salt("logs_time_range")
-                .selected_text(range_label)
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for (val, label) in TIME_RANGES {
-                        if ui.selectable_label(self.range_ms == val, label).clicked() {
-                            self.range_ms = val;
-                            filter_changed = true;
-                        }
-                    }
-                });
-
-            let cat_label = if self.category.is_empty() {
-                "全部分类"
-            } else {
-                &self.category
-            };
-            egui::ComboBox::from_id_salt("logs_category")
-                .selected_text(cat_label)
-                .width(140.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(self.category.is_empty(), "全部分类")
-                        .clicked()
-                    {
-                        self.category.clear();
-                        filter_changed = true;
-                    }
-                    let cats = self.result.categories.clone();
-                    for c in cats {
-                        if ui.selectable_label(self.category == c, &c).clicked() {
-                            self.category = c;
-                            filter_changed = true;
-                        }
-                    }
-                });
-
-            let limit_label = if self.limit >= 1000 {
-                format!("{}K 行", self.limit / 1000)
-            } else {
-                format!("{} 行", self.limit)
-            };
-            egui::ComboBox::from_id_salt("logs_limit")
-                .selected_text(limit_label)
-                .width(86.0)
-                .show_ui(ui, |ui| {
-                    for n in LIMITS {
-                        let lbl = if n >= 1000 {
-                            format!("{}K 行", n / 1000)
-                        } else {
-                            format!("{n} 行")
-                        };
-                        if ui.selectable_label(self.limit == n, lbl).clicked() {
-                            self.limit = n;
-                            filter_changed = true;
-                        }
-                    }
-                });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("🗑 清空").color(pal.danger)),
-                    )
-                    .on_hover_text("清空日志")
-                    .clicked()
-                {
-                    self.clear_confirm_open = true;
-                }
-                if ui
-                    .button("📁 目录")
-                    .on_hover_text("打开日志目录")
-                    .clicked()
-                {
-                    let dir = get_log_dir();
-                    let _ = std::fs::create_dir_all(&dir);
-                    if let Err(e) = open::that_detached(&dir) {
-                        toast("error", format!("打开日志目录失败：{e}"));
-                    }
-                }
-                if ui
-                    .button("⬇ 导出")
-                    .on_hover_text("下载当前筛选结果")
-                    .clicked()
-                {
-                    let content = export_logs(Some(self.build_query(Some(20_000))));
-                    if content.is_empty() {
-                        toast("info", "当前筛选没有日志可导出");
-                    } else {
-                        let filename = format!("kiro-logs-{}.log", export_stamp());
-                        let tx = self.tx.clone();
-                        spawn(async move {
-                            let res = export_to_file(&content, &filename).await.map(|v| {
-                                v.get("saved").and_then(|b| b.as_bool()).unwrap_or(false)
-                            });
-                            let _ = tx.send(LogsMsg::Exported(res));
-                            repaint();
-                        });
-                    }
-                }
-                if ui.button("↻ 刷新").clicked() {
-                    self.refresh();
-                }
-                let follow_btn = if self.auto_follow {
-                    egui::Button::new(RichText::new("⬇ 跟随最新").color(Color32::WHITE))
-                        .fill(pal.primary)
-                } else {
-                    egui::Button::new("⬇ 已暂停跟随")
-                };
-                if ui
-                    .add(follow_btn)
-                    .on_hover_text(if self.auto_follow {
-                        "自动跟随最新日志（点击暂停）"
-                    } else {
-                        "已关闭自动跟随（点击开启并滚到底部）"
-                    })
-                    .clicked()
-                {
-                    self.auto_follow = !self.auto_follow;
-                }
-            });
-        });
-
-        ui.add_space(6.0);
-
-        // Toolbar row 2: Level chips + meta
-        ui.horizontal_wrapped(|ui| {
-            if chip_toggle(
-                ui,
-                pal,
-                &format!("全部 {}", self.result.total),
-                self.levels.is_empty(),
-            )
-            .clicked()
-            {
-                self.levels.clear();
-                filter_changed = true;
-            }
-            for lvl in LEVELS {
-                let (label, count, color) = match lvl {
-                    "debug" => ("DEBUG", self.result.counts.debug, pal.text_muted),
-                    "info" => ("INFO", self.result.counts.info, pal.info),
-                    "warn" => ("WARN", self.result.counts.warn, pal.warning),
-                    _ => ("ERROR", self.result.counts.error, pal.danger),
-                };
-                let selected = self.levels.iter().any(|l| l == lvl);
-                let text = format!("{label} {count}");
-                let (fill, stroke, txt_col) = if selected {
-                    (
-                        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32),
-                        Stroke::new(1.0, color),
-                        color,
-                    )
-                } else {
-                    (Color32::TRANSPARENT, Stroke::new(1.0, pal.border), pal.text_primary)
-                };
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(text).size(12.0).color(txt_col))
-                            .fill(fill)
-                            .stroke(stroke)
-                            .corner_radius(CornerRadius::same(14)),
-                    )
-                    .clicked()
-                {
-                    if selected {
-                        self.levels.retain(|l| l != lvl);
-                    } else {
-                        self.levels.push(lvl.to_string());
-                    }
+        section_card(ui, pal, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let search_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.keyword)
+                        .hint_text("按消息、分类搜索…")
+                        .desired_width(210.0),
+                );
+                if search_resp.changed() {
                     filter_changed = true;
                 }
-            }
+                if !self.keyword.is_empty() && ui.small_button("✕").on_hover_text("清除搜索").clicked()
+                {
+                    self.keyword.clear();
+                    filter_changed = true;
+                }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let extra = if self.result.matched > self.result.entries.len() {
-                    "（可调整右上角行数上限）"
+                let range_label = TIME_RANGES
+                    .iter()
+                    .find(|(v, _)| *v == self.range_ms)
+                    .map(|(_, l)| *l)
+                    .unwrap_or("全部时间");
+                egui::ComboBox::from_id_salt("logs_time_range")
+                    .selected_text(range_label)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for (val, label) in TIME_RANGES {
+                            if ui.selectable_label(self.range_ms == val, label).clicked() {
+                                self.range_ms = val;
+                                filter_changed = true;
+                            }
+                        }
+                    });
+
+                let cat_label = if self.category.is_empty() {
+                    "全部分类"
                 } else {
-                    ""
+                    &self.category
                 };
-                ui.label(
-                    RichText::new(format!(
-                        "命中 {} 条，显示最新 {} 条{extra}",
-                        self.result.matched,
-                        self.result.entries.len()
-                    ))
-                    .size(12.0)
-                    .color(pal.text_muted),
-                );
+                egui::ComboBox::from_id_salt("logs_category")
+                    .selected_text(cat_label)
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(self.category.is_empty(), "全部分类")
+                            .clicked()
+                        {
+                            self.category.clear();
+                            filter_changed = true;
+                        }
+                        let cats = self.result.categories.clone();
+                        for c in cats {
+                            if ui.selectable_label(self.category == c, &c).clicked() {
+                                self.category = c;
+                                filter_changed = true;
+                            }
+                        }
+                    });
+
+                let limit_label = if self.limit >= 1000 {
+                    format!("{}K 行", self.limit / 1000)
+                } else {
+                    format!("{} 行", self.limit)
+                };
+                egui::ComboBox::from_id_salt("logs_limit")
+                    .selected_text(limit_label)
+                    .width(86.0)
+                    .show_ui(ui, |ui| {
+                        for n in LIMITS {
+                            let lbl = if n >= 1000 {
+                                format!("{}K 行", n / 1000)
+                            } else {
+                                format!("{n} 行")
+                            };
+                            if ui.selectable_label(self.limit == n, lbl).clicked() {
+                                self.limit = n;
+                                filter_changed = true;
+                            }
+                        }
+                    });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(danger_btn("清空", pal))
+                        .on_hover_text("清空日志")
+                        .clicked()
+                    {
+                        self.clear_confirm_open = true;
+                    }
+                    if ui
+                        .button("打开目录")
+                        .on_hover_text("打开日志目录")
+                        .clicked()
+                    {
+                        let dir = get_log_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        if let Err(e) = open::that_detached(&dir) {
+                            toast("error", format!("打开日志目录失败：{e}"));
+                        }
+                    }
+                    if ui
+                        .button("导出日志")
+                        .on_hover_text("下载当前筛选结果")
+                        .clicked()
+                    {
+                        let content = export_logs(Some(self.build_query(Some(20_000))));
+                        if content.is_empty() {
+                            toast("info", "当前筛选没有日志可导出");
+                        } else {
+                            let filename = format!("kiro-logs-{}.log", export_stamp());
+                            let tx = self.tx.clone();
+                            spawn(async move {
+                                let res = export_to_file(&content, &filename).await.map(|v| {
+                                    v.get("saved").and_then(|b| b.as_bool()).unwrap_or(false)
+                                });
+                                let _ = tx.send(LogsMsg::Exported(res));
+                                repaint();
+                            });
+                        }
+                    }
+                    if ui.button("刷新").clicked() {
+                        self.refresh();
+                    }
+                    let follow_btn = if self.auto_follow {
+                        primary_btn("跟随最新", pal)
+                    } else {
+                        egui::Button::new("已暂停跟随")
+                    };
+                    if ui
+                        .add(follow_btn)
+                        .on_hover_text(if self.auto_follow {
+                            "自动跟随最新日志（点击暂停）"
+                        } else {
+                            "已关闭自动跟随（点击开启并滚到底部）"
+                        })
+                        .clicked()
+                    {
+                        self.auto_follow = !self.auto_follow;
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Toolbar row 2: Level chips + meta
+            ui.horizontal_wrapped(|ui| {
+                if chip_toggle(
+                    ui,
+                    pal,
+                    &format!("全部 {}", self.result.total),
+                    self.levels.is_empty(),
+                )
+                .clicked()
+                {
+                    self.levels.clear();
+                    filter_changed = true;
+                }
+                for lvl in LEVELS {
+                    let (label, count, color) = match lvl {
+                        "debug" => ("DEBUG", self.result.counts.debug, pal.text_muted),
+                        "info" => ("INFO", self.result.counts.info, pal.info),
+                        "warn" => ("WARN", self.result.counts.warn, pal.warning),
+                        _ => ("ERROR", self.result.counts.error, pal.danger),
+                    };
+                    let selected = self.levels.iter().any(|l| l == lvl);
+                    let text = format!("{label} {count}");
+                    let (fill, stroke, txt_col) = if selected {
+                        (
+                            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 32),
+                            Stroke::new(1.0, color),
+                            color,
+                        )
+                    } else {
+                        (Color32::TRANSPARENT, Stroke::new(1.0, pal.border), pal.text_primary)
+                    };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(text).size(12.0).color(txt_col))
+                                .fill(fill)
+                                .stroke(stroke)
+                                .corner_radius(CornerRadius::same(14)),
+                        )
+                        .clicked()
+                    {
+                        if selected {
+                            self.levels.retain(|l| l != lvl);
+                        } else {
+                            self.levels.push(lvl.to_string());
+                        }
+                        filter_changed = true;
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let extra = if self.result.matched > self.result.entries.len() {
+                        "（可调整右上角行数上限）"
+                    } else {
+                        ""
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "命中 {} 条，显示最新 {} 条{extra}",
+                            self.result.matched,
+                            self.result.entries.len()
+                        ))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    );
+                });
             });
         });
 
@@ -373,18 +378,23 @@ impl LogsViewState {
             self.refresh();
         }
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         // Log terminal area
         let avail_h = (ui.available_height() - 12.0).max(320.0);
         Frame::new()
             .fill(pal.bg_code)
             .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(8))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(card_shadow(pal))
+            .inner_margin(Margin::same(12))
             .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    section_header(ui, pal, Icon::Terminal, pal.primary, "实时日志流", "");
+                });
+                ui.add_space(6.0);
                 ui.set_min_width(ui.available_width());
-                ui.set_min_height(avail_h);
+                ui.set_min_height((avail_h - 46.0).max(260.0));
 
                 if self.result.entries.is_empty() {
                     ui.centered_and_justified(|ui| {

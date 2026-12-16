@@ -25,11 +25,14 @@ use crate::types::{
 use crate::ui::helpers::{
     copy_to_clipboard, format_checked_at, format_full_datetime, pick_open_file,
 };
+use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::theme::parse_hex_color;
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::{UiAction, UiShared};
 use crate::ui::views::tools::{RECOMMENDED_RETRY_STATUSES, RETRYABLE_STATUS_OPTIONS};
-use crate::ui::widgets::{chip_toggle, modal_window, section_card};
+use crate::ui::widgets::{
+    chip_toggle, danger_btn, modal_window, section_card, section_header,
+};
 use crate::utils::now_ms;
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use serde_json::{json, Map, Value};
@@ -371,8 +374,15 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("🎨 外观与隐私").size(15.0).strong());
-            ui.add_space(8.0);
+            section_header(
+                ui,
+                pal,
+                Icon::Sliders,
+                pal.primary,
+                "外观与隐私",
+                "自定义明暗主题、主色调、导航布局与隐私遮罩",
+            );
+            ui.add_space(10.0);
 
             // Theme Mode
             setting_row(ui, "主题风格", |ui| {
@@ -393,15 +403,28 @@ impl SettingsViewState {
                 for (hex, label) in COLOR_PRESETS {
                     let c = parse_hex_color(hex, pal.primary);
                     let selected = s.primary_color.eq_ignore_ascii_case(hex);
-                    let btn = egui::Button::new(
-                        RichText::new(if selected { format!("✓ {label}") } else { label.to_string() })
-                            .size(12.0)
-                            .color(if selected { Color32::WHITE } else { pal.text_primary }),
-                    )
-                    .fill(if selected { c } else { pal.bg_block })
-                    .stroke(Stroke::new(1.5, c))
-                    .corner_radius(CornerRadius::same(8));
-                    if ui.add(btn).clicked() {
+                    let (swatch_r, resp) =
+                        ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if ui.is_rect_visible(swatch_r) {
+                        let center = swatch_r.center();
+                        if selected {
+                            ui.painter().circle_stroke(center, 12.5, Stroke::new(2.0, c));
+                            ui.painter().circle_filled(center, 9.5, c);
+                            paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(center, Vec2::splat(11.0)),
+                                Icon::Check,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            let r = if resp.hovered() { 10.5 } else { 9.5 };
+                            ui.painter().circle_filled(center, r, c);
+                        }
+                    }
+                    if resp.on_hover_text(label).clicked() {
                         self.custom_color_draft = hex.to_string();
                         self.save_patch(json!({ "primaryColor": hex }), shared);
                     }
@@ -598,9 +621,9 @@ impl SettingsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🔄 账号刷新").size(15.0).strong());
+                section_header(ui, pal, Icon::Refresh, pal.info, "账号刷新", "");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("📋 任务管理").clicked() {
+                    if ui.button("任务管理").clicked() {
                         shared.push(UiAction::OpenRefreshLogs {
                             scope: "account".to_string(),
                         });
@@ -766,9 +789,9 @@ impl SettingsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🔑 API Key 刷新与网关重试").size(15.0).strong());
+                section_header(ui, pal, Icon::Key, pal.primary, "API Key 刷新与网关重试", "");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("📋 任务管理").clicked() {
+                    if ui.button("任务管理").clicked() {
                         shared.push(UiAction::OpenRefreshLogs {
                             scope: "apikey".to_string(),
                         });
@@ -966,8 +989,8 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("🌐 网络").size(15.0).strong());
-            ui.add_space(6.0);
+            section_header(ui, pal, Icon::Globe, pal.info, "网络配置", "");
+            ui.add_space(8.0);
 
             setting_row(ui, "用量接口", |ui| {
                 for (val, lbl) in [
@@ -1023,8 +1046,8 @@ impl SettingsViewState {
         };
 
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("🧭 内置浏览器").size(15.0).strong());
-            ui.add_space(6.0);
+            section_header(ui, pal, Icon::ExternalLink, pal.primary, "内置浏览器", "");
+            ui.add_space(8.0);
 
             setting_row(ui, "浏览器地区", |ui| {
                 let selected_label = if self.locale_custom_mode {
@@ -1114,8 +1137,8 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("📥 批量导入").size(15.0).strong());
-            ui.add_space(6.0);
+            section_header(ui, pal, Icon::Download, pal.info, "批量导入", "");
+            ui.add_space(8.0);
             setting_row(ui, "并发数", |ui| {
                 let mut v = s.import_concurrency.clamp(1, 100);
                 let r = ui.add(egui::DragValue::new(&mut v).range(1..=100).speed(1.0));
@@ -1142,8 +1165,8 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("🖥 系统托盘").size(15.0).strong());
-            ui.add_space(6.0);
+            section_header(ui, pal, Icon::Server, pal.primary, "系统托盘与常驻", "");
+            ui.add_space(8.0);
 
             setting_row(ui, "启用系统托盘", |ui| {
                 let mut v = s.tray_enabled;
@@ -1198,8 +1221,8 @@ impl SettingsViewState {
         let data_dir_str = data_dir.to_string_lossy().into_owned();
 
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("💾 数据管理").size(15.0).strong());
-            ui.add_space(6.0);
+            section_header(ui, pal, Icon::Folder, pal.warning, "数据管理", "");
+            ui.add_space(8.0);
 
             setting_row(ui, "数据目录", |ui| {
                 ui.label(RichText::new(&data_dir_str).monospace().size(12.0));
@@ -1224,7 +1247,7 @@ impl SettingsViewState {
                         egui::Button::new(if self.exporting {
                             "导出中…"
                         } else {
-                            "⬆ 导出数据"
+                            "导出数据"
                         }),
                     )
                     .clicked()
@@ -1251,7 +1274,7 @@ impl SettingsViewState {
                         egui::Button::new(if self.importing {
                             "读取中…"
                         } else {
-                            "⬇ 导入数据"
+                            "导入数据"
                         }),
                     )
                     .clicked()
@@ -1285,13 +1308,13 @@ impl SettingsViewState {
                     });
                 }
 
-                let reset_btn = egui::Button::new(
-                    RichText::new(if self.resetting {
+                let reset_btn = danger_btn(
+                    if self.resetting {
                         "初始化中…"
                     } else {
-                        "⚠ 初始化"
-                    })
-                    .color(pal.danger),
+                        "初始化全部数据"
+                    },
+                    pal,
                 );
                 if ui.add_enabled(!self.resetting, reset_btn).clicked() {
                     self.reset_confirm_open = true;
@@ -1323,8 +1346,8 @@ impl SettingsViewState {
         let backup_dir_str = backup_dir.to_string_lossy().into_owned();
 
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("🗂 备份计划").size(15.0).strong());
-            ui.add_space(6.0);
+            section_header(ui, pal, Icon::Clock, pal.success, "备份计划", "");
+            ui.add_space(8.0);
 
             setting_row(ui, "备份计划", |ui| {
                 let mut v = s.backup_enabled;

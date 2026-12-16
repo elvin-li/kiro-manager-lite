@@ -35,7 +35,9 @@ use crate::ui::helpers::{
 use crate::ui::theme::ThemePalette;
 use crate::ui::transfer::{build_export_content, default_export_fields, ExportFormat};
 use crate::ui::views::context::{AccountModalRequest, UiAction, UiShared};
-use crate::ui::widgets::{badge_pill, chip_toggle, modal_window, section_card, side_drawer};
+use crate::ui::widgets::{
+    badge_pill, card_shadow, chip_toggle, modal_window, section_card, side_drawer, status_dot_pill,
+};
 use crate::utils::now_ms;
 use chrono::{Local, NaiveDate, TimeZone};
 use egui::{Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, Stroke, Vec2};
@@ -2904,9 +2906,10 @@ impl AccountsViewState {
 
         let card_resp = Frame::new()
             .fill(fill_col)
-            .stroke(Stroke::new(if is_selected || acc.is_active { 1.5 } else { 1.0 }, border_col))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(if mode == "compact" { 10 } else { 12 }))
+            .stroke(Stroke::new(if is_selected || acc.is_active { 1.4 } else { 1.0 }, border_col))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(card_shadow(p))
+            .inner_margin(Margin::same(if mode == "compact" { 12 } else { 14 }))
             .show(ui, |ui| {
                 let (st_text, st_col) = status_badge(&acc.status);
                 let (sub_text, sub_col) =
@@ -2923,14 +2926,21 @@ impl AccountsViewState {
                         self.handle_selection_click(&acc.id, checked, shift_held, visible_ids);
                     }
                     let title = account_display_title(acc, settings);
-                    if ui
+                    let title_resp = ui
                         .add(
-                            egui::Label::new(RichText::new(title).strong().color(p.text_primary))
-                                .sense(egui::Sense::click()),
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .size(14.0)
+                                    .strong()
+                                    .color(p.text_primary),
+                            )
+                            .sense(egui::Sense::click()),
                         )
-                        .on_hover_text("点击查看账号详情")
-                        .clicked()
-                    {
+                        .on_hover_text("点击查看账号详情");
+                    if title_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if title_resp.clicked() {
                         self.actions.open_detail(acc.id.clone());
                     }
 
@@ -2950,7 +2960,7 @@ impl AccountsViewState {
                                 acc.id.clone(),
                             )));
                         }
-                        badge_pill(ui, st_text, st_col);
+                        status_dot_pill(ui, st_text, st_col);
                         if acc.is_active_cli == Some(true) {
                             badge_pill(ui, "CLI", p.info);
                         }
@@ -2963,10 +2973,9 @@ impl AccountsViewState {
                 // Identity / Email / Note / Group badges
                 let email_shown = account_display_email(acc, settings);
                 let mut meta_parts = vec![email_shown];
-                meta_parts.push(idp_text.to_string());
                 if let Some(days) = acc.subscription.days_remaining {
                     if days <= 7 {
-                        meta_parts.push(format!("剩{days}天"));
+                        meta_parts.push(format!("剩 {days} 天"));
                     }
                 }
                 ui.horizontal_wrapped(|ui| {
@@ -3071,6 +3080,8 @@ impl AccountsViewState {
                         .on_hover_text(err);
                 }
 
+                ui.add_space(6.0);
+                ui.separator();
                 ui.add_space(4.0);
 
                 // Action buttons row

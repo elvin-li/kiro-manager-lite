@@ -5,8 +5,11 @@ use crate::runtime::spawn;
 use crate::store::{get_backup_dir, get_data_dir, get_store_path};
 use crate::types::{UpdateCheckResult, UpdateProgress};
 use crate::ui::helpers::{copy_to_clipboard, format_bytes};
+use crate::ui::icons::Icon;
 use crate::ui::views::context::{UiAction, UiShared};
-use crate::ui::widgets::{badge_pill, modal_window, section_card};
+use crate::ui::widgets::{
+    badge_pill, card_shadow, modal_window, primary_btn, section_card, section_header,
+};
 use crate::updater::installer::{
     cancel_update, download_update, get_update_progress, install_update,
 };
@@ -171,53 +174,68 @@ impl AboutViewState {
         let app_ver = env!("CARGO_PKG_VERSION");
 
         // Hero Banner
-        section_card(ui, pal, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.vertical_centered(|ui| {
-                ui.add_space(6.0);
-                if let Some(ref tex) = self.logo_tex {
-                    ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(64.0)));
-                    ui.add_space(8.0);
-                }
-                ui.label(
-                    RichText::new("Kiro Manager Lite")
-                        .size(22.0)
-                        .strong()
-                        .color(pal.primary),
-                );
-                ui.label(
-                    RichText::new(format!("版本 v{app_ver}"))
-                        .size(13.0)
-                        .color(pal.text_muted),
-                );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let avail = ui.available_width();
-                    ui.add_space(((avail - 340.0) * 0.5).max(0.0));
-                    if ui
-                        .add_enabled(
-                            !self.checking,
-                            egui::Button::new(if self.checking {
-                                "检查更新中…"
-                            } else {
-                                "↻ 检查更新"
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.start_check(true);
+        egui::Frame::new()
+            .fill(pal.bg_card)
+            .stroke(egui::Stroke::new(1.0, pal.primary_border))
+            .corner_radius(egui::CornerRadius::same(14))
+            .shadow(card_shadow(pal))
+            .inner_margin(egui::Margin::same(22))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    if let Some(ref tex) = self.logo_tex {
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(Vec2::splat(68.0))
+                                .corner_radius(egui::CornerRadius::same(16)),
+                        );
+                        ui.add_space(10.0);
                     }
-                    if ui.button("🌐 GitHub 仓库").clicked() {
-                        let _ = open::that_detached(REPO_URL);
-                    }
-                    let releases_url = format!("https://github.com/{UPDATE_REPO}/releases");
-                    if ui.button("📦 Releases 发布页").clicked() {
-                        let _ = open::that_detached(releases_url);
-                    }
+                    ui.label(
+                        RichText::new("Kiro Manager Lite")
+                            .size(23.0)
+                            .strong()
+                            .color(pal.primary),
+                    );
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        let avail = ui.available_width();
+                        ui.add_space(((avail - 165.0) * 0.5).max(0.0));
+                        badge_pill(ui, &format!("v{app_ver}"), pal.primary);
+                        badge_pill(ui, "Pure Rust · Zero WebView", pal.success);
+                    });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let avail = ui.available_width();
+                        ui.add_space(((avail - 310.0) * 0.5).max(0.0));
+                        if ui
+                            .add_enabled(
+                                !self.checking,
+                                primary_btn(
+                                    if self.checking {
+                                        "检查更新中…"
+                                    } else {
+                                        "检查更新"
+                                    },
+                                    pal,
+                                ),
+                            )
+                            .clicked()
+                        {
+                            self.start_check(true);
+                        }
+                        if ui.button("GitHub 仓库").clicked() {
+                            let _ = open::that_detached(REPO_URL);
+                        }
+                        let releases_url = format!("https://github.com/{UPDATE_REPO}/releases");
+                        if ui.button("Releases 发布页").clicked() {
+                            let _ = open::that_detached(releases_url);
+                        }
+                    });
+                    ui.add_space(4.0);
                 });
-                ui.add_space(6.0);
             });
-        });
 
         ui.add_space(12.0);
 
@@ -231,8 +249,15 @@ impl AboutViewState {
 
         // Version & Paths Card
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("ℹ 版本与存储路径").size(15.0).strong());
-            ui.add_space(6.0);
+            section_header(
+                ui,
+                pal,
+                Icon::Info,
+                pal.info,
+                "版本与存储路径",
+                "本地配置、备份与日志文件位置",
+            );
+            ui.add_space(10.0);
 
             info_row(ui, "应用版本", &format!("v{app_ver}"));
             info_row(
@@ -240,11 +265,11 @@ impl AboutViewState {
                 "运行平台",
                 &format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
             );
-            info_row(ui, "技术栈", "Rust · Tokio · egui 0.38 · eframe");
+            info_row(ui, "技术栈", "Pure Rust · Tokio · egui 0.38 · eframe");
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             ui.separator();
-            ui.add_space(4.0);
+            ui.add_space(6.0);
 
             path_row(ui, "主配置文件", &get_store_path(), true);
             path_row(ui, "数据目录", &get_data_dir(), false);
@@ -256,10 +281,10 @@ impl AboutViewState {
 
         // About Application
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("📖 关于本应用").size(15.0).strong());
+            section_header(ui, pal, Icon::FileText, pal.primary, "关于本应用", "");
+            ui.add_space(8.0);
+            ui.label(RichText::new(APP_TAGLINE).color(pal.text_primary));
             ui.add_space(6.0);
-            ui.label(APP_TAGLINE);
-            ui.add_space(4.0);
             ui.label(
                 RichText::new(
                     "本应用为原生 Rust 桌面端实现，支持 Windows、macOS 和 Linux 平台。所有账号数据均加密保存在本机，不会上传到任何服务器。",
@@ -270,16 +295,33 @@ impl AboutViewState {
 
         ui.add_space(12.0);
 
-        // Main Features
+        // Main Features (2-column grid of sleek sub-cards)
         section_card(ui, pal, |ui| {
-            ui.label(RichText::new("⚡ 主要功能").size(15.0).strong());
-            ui.add_space(6.0);
-            for (name, desc) in FEATURES {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("✓").color(pal.primary));
-                    ui.label(RichText::new(format!("{name}：")).strong().color(pal.primary));
-                    ui.label(RichText::new(desc).color(pal.text_muted));
+            section_header(
+                ui,
+                pal,
+                Icon::Zap,
+                pal.primary,
+                "核心特性与功能模块",
+                "18 项原生加速模块 · 全流程覆盖账号 / 网关 / 本地反代",
+            );
+            ui.add_space(10.0);
+            for pair in FEATURES.chunks(2) {
+                ui.columns(2, |cols| {
+                    for (ci, (name, desc)) in pair.iter().enumerate() {
+                        egui::Frame::new()
+                            .fill(pal.bg_block)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(&mut cols[ci], |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(RichText::new(*name).strong().color(pal.primary));
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(*desc).small().color(pal.text_secondary));
+                            });
+                    }
                 });
+                ui.add_space(6.0);
             }
         });
 
@@ -287,8 +329,10 @@ impl AboutViewState {
 
         // Author & Credits
         section_card(ui, pal, |ui| {
+            section_header(ui, pal, Icon::Shield, pal.success, "致谢与开源许可", "AGPL-3.0 开源协议");
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("👤 作者：").strong());
+                ui.label(RichText::new("作者：").strong());
                 ui.label("lucks-cloud");
                 if ui.small_button("GitHub 主页").clicked() {
                     let _ = open::that_detached(AUTHOR_URL);
@@ -297,15 +341,13 @@ impl AboutViewState {
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(8.0);
-            ui.label(RichText::new("🙏 致谢与许可").size(15.0).strong());
-            ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "本项目以 AGPL-3.0 许可开源。感谢以下开源项目的先行探索，本项目在它们的基础上学习、借鉴与重新实现：",
+                    "感谢以下开源项目的先行探索，本项目在它们的基础上学习、借鉴与重新实现：",
                 )
                 .color(pal.text_muted),
             );
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             for (name, url, desc) in CREDITS {
                 ui.horizontal_wrapped(|ui| {
                     if ui
@@ -320,7 +362,7 @@ impl AboutViewState {
                     {
                         let _ = open::that_detached(url);
                     }
-                    ui.label(RichText::new(format!("：{desc}")).color(pal.text_muted));
+                    ui.label(RichText::new(format!("· {desc}")).color(pal.text_muted));
                 });
             }
         });
@@ -333,7 +375,7 @@ impl AboutViewState {
         let phase = self.progress.phase.as_str();
         section_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("🚀 应用内更新").size(15.0).strong());
+                ui.label(RichText::new("应用内更新").size(15.0).strong());
                 if let Some(ref res) = self.check_result {
                     if res.has_update {
                         badge_pill(ui, &format!("发现 v{}", res.latest), pal.primary);

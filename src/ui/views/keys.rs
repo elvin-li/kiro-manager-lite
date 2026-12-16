@@ -32,7 +32,11 @@ use crate::ui::modals::key_modals::{
 };
 use crate::ui::theme::ThemePalette;
 use crate::ui::views::context::{KeyModalRequest, UiAction, UiShared};
-use crate::ui::widgets::{badge_pill, modal_window, section_card, side_drawer};
+use crate::ui::icons::Icon;
+use crate::ui::widgets::{
+    badge_pill, card_shadow, danger_btn, modal_window, primary_btn, section_card, section_header,
+    side_drawer, status_dot_pill,
+};
 use crate::utils::now_ms;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone};
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
@@ -1643,12 +1647,6 @@ impl KeysViewState {
         mask_note: bool,
         first_listed_key: Option<KeyEntry>,
     ) {
-        let tint = Color32::from_rgba_unmultiplied(
-            palette.primary.r(),
-            palette.primary.g(),
-            palette.primary.b(),
-            14,
-        );
         let stroke_col = Color32::from_rgba_unmultiplied(
             palette.primary.r(),
             palette.primary.g(),
@@ -1656,16 +1654,17 @@ impl KeysViewState {
             90,
         );
         Frame::new()
-            .fill(tint)
+            .fill(palette.bg_card)
             .stroke(Stroke::new(1.0, stroke_col))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::same(14))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(card_shadow(palette))
+            .inner_margin(Margin::same(16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("🔑 API Key 接管").size(16.0).strong());
+                            section_header(ui, palette, Icon::Key, palette.primary, "API Key 接管", "");
                             let (badge_txt, badge_col) = if self
                                 .status
                                 .as_ref()
@@ -1677,7 +1676,7 @@ impl KeysViewState {
                             } else {
                                 ("未开启", palette.text_muted)
                             };
-                            badge_pill(ui, badge_txt, badge_col);
+                            status_dot_pill(ui, badge_txt, badge_col);
 
                             if self
                                 .status
@@ -1737,7 +1736,7 @@ impl KeysViewState {
                         let port_btn = ui
                             .add_enabled(
                                 !self.data.enabled && !busy,
-                                egui::Button::new("⚙ 本地端口"),
+                                egui::Button::new("本地端口"),
                             )
                             .on_disabled_hover_text("关闭接管后才能修改")
                             .on_hover_text("配置本地网关端口");
@@ -1748,10 +1747,9 @@ impl KeysViewState {
                         }
 
                         let toggle_btn = if self.data.enabled {
-                            egui::Button::new(RichText::new("⏻ 关闭网关").color(Color32::WHITE))
-                                .fill(palette.danger)
+                            danger_btn("关闭网关", palette)
                         } else {
-                            egui::Button::new("⏻ 开启网关")
+                            primary_btn("开启网关", palette)
                         };
                         if ui.add_enabled(!busy, toggle_btn).clicked() {
                             self.handle_toggle_gateway_click(first_listed_key);
@@ -1803,9 +1801,9 @@ impl KeysViewState {
         // 第一行：批量查询 + 搜索 + 添加/导入/导出
         ui.horizontal_wrapped(|ui| {
             let bq_btn = if !self.batch_query.is_empty() {
-                primary_button("🔍 批量查询", palette)
+                primary_button("批量查询", palette)
             } else {
-                egui::Button::new("🔍 批量查询")
+                egui::Button::new("批量查询")
             };
             if ui.add(bq_btn).on_hover_text("按多行关键字批量筛选").clicked() {
                 self.batch_query_text = self.batch_query.join("\n");
@@ -2049,7 +2047,7 @@ impl KeysViewState {
                 } else {
                     format!("（{}个）", self.selected_ids.len())
                 };
-                if ui.button(format!("🔄 刷新用量/积分{suffix}")).clicked() {
+                if ui.button(format!("刷新用量/积分{suffix}")).clicked() {
                     self.sync_batch_targets(batch_targets.to_vec());
                 }
             }
@@ -2115,7 +2113,7 @@ impl KeysViewState {
 
             // 回收站开关
             if trashed_cnt > 0 || self.trash_view {
-                let trash_lbl = format!("🗑 回收站 ({trashed_cnt})");
+                let trash_lbl = format!("回收站 ({trashed_cnt})");
                 let btn = if self.trash_view {
                     primary_button(trash_lbl, palette)
                 } else {
@@ -2143,7 +2141,7 @@ impl KeysViewState {
                         self.selected_ids.len()
                     ));
                     egui::Popup::menu(&batch_resp).show(|ui| {
-                        if ui.button("⚡ 批量测活").clicked() {
+                        if ui.button("批量测活").clicked() {
                             shared.push(UiAction::OpenKeyModal(KeyModalRequest::BatchTest(
                                 batch_targets.iter().map(|k| k.id.clone()).collect(),
                             )));
@@ -2155,7 +2153,7 @@ impl KeysViewState {
                             )));
                             ui.close();
                         }
-                        if ui.button("✎ 批量设置备注").clicked() {
+                        if ui.button("批量设置备注").clicked() {
                             shared.push(UiAction::OpenKeyModal(KeyModalRequest::BatchNote(
                                 self.selected_ids.clone(),
                             )));
@@ -2171,9 +2169,9 @@ impl KeysViewState {
                 }
 
                 let del_lbl = if self.trash_view {
-                    format!("🗑 彻底删除（{}个）", self.selected_ids.len())
+                    format!("彻底删除（{}个）", self.selected_ids.len())
                 } else {
-                    format!("🗑 删除（{}个）", self.selected_ids.len())
+                    format!("删除（{}个）", self.selected_ids.len())
                 };
                 if ui
                     .button(RichText::new(del_lbl).color(palette.danger))
@@ -2431,7 +2429,7 @@ impl KeysViewState {
                     if ui.small_button("收起").clicked() {
                         self.group_open = false;
                     }
-                    if ui.small_button("⚙ 管理分组").clicked() {
+                    if ui.small_button("管理分组").clicked() {
                         self.group_open = false;
                         shared.push(UiAction::OpenKeyModal(KeyModalRequest::GroupManage));
                     }
@@ -2659,8 +2657,9 @@ impl KeysViewState {
         let frame_resp = Frame::new()
             .fill(fill)
             .stroke(border)
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
+            .corner_radius(CornerRadius::same(12))
+            .shadow(card_shadow(palette))
+            .inner_margin(Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if mode == "list" {
@@ -2734,7 +2733,7 @@ impl KeysViewState {
                                 entry.region.as_str()
                             };
                             if ui
-                                .small_button(format!("🌐 {reg_txt}"))
+                                .small_button(reg_txt.to_string())
                                 .on_hover_text(format!(
                                     "{}，点击修改所属区域",
                                     region_label(reg_txt)
@@ -3042,25 +3041,25 @@ impl KeysViewState {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
-                    .small_button(RichText::new("🗑").color(palette.danger))
+                    .small_button(RichText::new("删除").color(palette.danger))
                     .on_hover_text("删除")
                     .clicked()
                 {
                     self.request_remove_single(entry, settings);
                 }
-                if ui.small_button("✎").on_hover_text("修改备注").clicked() {
+                if ui.small_button("备注").on_hover_text("修改备注").clicked() {
                     self.edit_note_id = Some(entry.id.clone());
                     self.edit_note_text = entry.note.clone().unwrap_or_default();
                 }
                 if ui
-                    .small_button("🔌")
+                    .small_button("CLI")
                     .on_hover_text("使用此 API Key 连接 Kiro CLI")
                     .clicked()
                 {
                     self.kiro_cli.open_for(entry.id.clone(), false);
                 }
                 if ui
-                    .small_button("📋")
+                    .small_button("复制")
                     .on_hover_text("复制完整 API Key")
                     .clicked()
                 {
@@ -3070,7 +3069,7 @@ impl KeysViewState {
                     }
                 }
                 if ui
-                    .small_button("⚡")
+                    .small_button("测活")
                     .on_hover_text("测活（发一次真实对话）")
                     .clicked()
                 {
@@ -3081,7 +3080,7 @@ impl KeysViewState {
                 if syncing {
                     ui.spinner();
                 } else if ui
-                    .small_button("🔄")
+                    .small_button("刷新")
                     .on_hover_text("刷新用量与积分")
                     .clicked()
                 {
@@ -3152,7 +3151,7 @@ impl KeysViewState {
             } else {
                 entry.region.as_str()
             };
-            if ui.small_button(format!("🌐 {reg_txt}")).clicked() {
+            if ui.small_button(reg_txt.to_string()).clicked() {
                 self.region_target_id = Some(entry.id.clone());
                 self.region_input = reg_txt.to_string();
             }
@@ -3241,9 +3240,9 @@ impl KeysViewState {
                 }
                 ui.separator();
                 let del_lbl = if multi {
-                    format!("🗑 彻底删除所选 API Key（{cnt}个）")
+                    format!("彻底删除所选 API Key（{cnt}个）")
                 } else {
-                    "🗑 彻底删除".to_string()
+                    "彻底删除".to_string()
                 };
                 if ui.button(RichText::new(del_lbl).color(palette.danger)).clicked() {
                     if multi {
@@ -3255,9 +3254,9 @@ impl KeysViewState {
                 }
             } else {
                 let note_lbl = if multi {
-                    format!("✎ 设置备注（{cnt}个）")
+                    format!("设置备注（{cnt}个）")
                 } else {
-                    "✎ 设置备注".to_string()
+                    "设置备注".to_string()
                 };
                 if ui.button(note_lbl).clicked() {
                     if multi {
@@ -3287,18 +3286,18 @@ impl KeysViewState {
                 }
                 ui.separator();
                 let trash_lbl = if multi {
-                    format!("🗑 放入回收站（{cnt}个）")
+                    format!("放入回收站（{cnt}个）")
                 } else {
-                    "🗑 放入回收站".to_string()
+                    "放入回收站".to_string()
                 };
                 if ui.button(trash_lbl).clicked() {
                     self.move_to_trash(ids.clone(), true);
                     ui.close();
                 }
                 let del_lbl = if multi {
-                    format!("🗑 删除所选 API Key（{cnt}个）")
+                    format!("删除所选 API Key（{cnt}个）")
                 } else {
-                    "🗑 删除该 API Key".to_string()
+                    "删除该 API Key".to_string()
                 };
                 if ui.button(RichText::new(del_lbl).color(palette.danger)).clicked() {
                     if multi {
@@ -3382,7 +3381,7 @@ impl KeysViewState {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("完整凭证").color(palette.text_muted));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("📋 复制").clicked() {
+                        if ui.small_button("复制").clicked() {
                             match copy_to_clipboard(&entry.key) {
                                 Ok(()) => toast("success", "完整 API Key 已复制"),
                                 Err(e) => toast("error", e),
@@ -3398,7 +3397,7 @@ impl KeysViewState {
                     if let Some(ref em) = entry.email.as_deref().filter(|s| !s.is_empty()) {
                         ui.label(display_email(em, mask_email));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("📋 复制").clicked() {
+                            if ui.small_button("复制").clicked() {
                                 match copy_to_clipboard(em) {
                                     Ok(()) => toast("success", "邮箱已复制"),
                                     Err(e) => toast("error", e),
@@ -3416,7 +3415,7 @@ impl KeysViewState {
                     if let Some(ref uid) = entry.user_id.as_deref().filter(|s| !s.is_empty()) {
                         ui.label(RichText::new(display_user_id(uid, mask_email)).monospace().size(12.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("📋 复制").clicked() {
+                            if ui.small_button("复制").clicked() {
                                 match copy_to_clipboard(uid) {
                                     Ok(()) => toast("success", "User ID 已复制"),
                                     Err(e) => toast("error", e),
@@ -3451,7 +3450,7 @@ impl KeysViewState {
                     ui.label(RichText::new("区域").color(palette.text_muted));
                     ui.label(region_label(&entry.region));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("🌐 修改").clicked() {
+                        if ui.small_button("修改").clicked() {
                             self.region_target_id = Some(entry.id.clone());
                             self.region_input = entry.region.clone();
                         }
@@ -3613,18 +3612,18 @@ impl KeysViewState {
                 if ui
                     .add_enabled(
                         !syncing,
-                        egui::Button::new(if syncing { "刷新中…" } else { "🔄 刷新用量" }),
+                        egui::Button::new(if syncing { "刷新中…" } else { "刷新用量" }),
                     )
                     .clicked()
                 {
                     self.sync_single(&entry.id);
                 }
-                if ui.button("⚡ 在线测活").clicked() {
+                if ui.button("在线测活").clicked() {
                     shared.push(UiAction::OpenKeyModal(KeyModalRequest::Test(
                         entry.id.clone(),
                     )));
                 }
-                if ui.button("✎ 修改备注").clicked() {
+                if ui.button("修改备注").clicked() {
                     self.edit_note_id = Some(entry.id.clone());
                     self.edit_note_text = entry.note.clone().unwrap_or_default();
                     self.detail_key_id = None;
@@ -3910,7 +3909,7 @@ impl KeysViewState {
                     if ui
                         .add_enabled(
                             !self.models_loading,
-                            primary_button("🔄 重新获取", palette),
+                            primary_button("重新获取", palette),
                         )
                         .clicked()
                     {
@@ -3969,7 +3968,7 @@ impl KeysViewState {
             });
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("📋 粘贴").clicked() {
+                if ui.button("粘贴").clicked() {
                     match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
                         Ok(clip) => {
                             let trimmed = clip.trim();
@@ -4398,7 +4397,7 @@ impl KeysViewState {
                     if ui
                         .add_enabled(
                             !self.restarting_ide,
-                            primary_button("🔄 立即重启 Kiro IDE", palette),
+                            primary_button("立即重启 Kiro IDE", palette),
                         )
                         .clicked()
                     {
