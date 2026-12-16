@@ -14,15 +14,22 @@ use crate::types::{
 use crate::ui::helpers::{
     copy_to_clipboard, display_email, display_key, format_bytes, format_full_datetime,
 };
+use crate::ui::icons::{paint_icon, Icon};
+use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::{UiAction, UiShared};
-use crate::ui::widgets::{badge_pill, chip_toggle, modal_window};
+use crate::ui::views::tools::solid_danger_button;
+use crate::ui::widgets::{
+    ant_button, ant_tag, chip_toggle, modal_window, strong, BtnKind, BtnSize,
+};
 use crate::updater::check_for_update;
 use crate::updater::installer::{
     cancel_update, download_update, get_update_progress, install_update,
 };
 use crate::utils::now_ms;
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui::{
+    pos2, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, Vec2,
+};
 use serde_json::{json, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -252,40 +259,40 @@ impl GlobalModalsState {
         let mut open = self.close_confirm_open;
         let mut choice: Option<&'static str> = None;
 
-        modal_window(ctx, "global_close_confirm", "关闭窗口", 430.0, &mut open, |ui| {
-            ui.label("关闭窗口后要如何处理？");
+        modal_window(ctx, "global_close_confirm", "关闭窗口", 420.0, &mut open, |ui| {
+            ui.label(RichText::new("关闭窗口后要如何处理？").size(14.0));
             ui.add_space(4.0);
             ui.label(
                 RichText::new("可以在「设置 - 系统托盘」里固定这个行为，不再每次询问。")
                     .size(12.0)
                     .color(pal.text_muted),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             ui.checkbox(&mut self.close_remember, "记住我的选择（不再询问）");
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("最小化到托盘").color(Color32::WHITE),
-                            )
-                            .fill(pal.primary),
-                        )
-                        .clicked()
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ant_button(
+                        ui,
+                        pal,
+                        "最小化到托盘",
+                        BtnKind::Primary,
+                        BtnSize::Middle,
+                        None,
+                    )
+                    .clicked()
                     {
                         choice = Some("minimize");
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("退出程序").color(Color32::WHITE))
-                                .fill(pal.danger),
-                        )
+                    if solid_danger_button(ui, pal, "退出程序", BtnSize::Middle, None, true)
                         .clicked()
                     {
                         choice = Some("quit");
                     }
-                    if ui.button("取消").clicked() {
+                    if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         choice = Some("cancel");
                     }
                 });
@@ -339,19 +346,18 @@ impl GlobalModalsState {
             &mut open,
             |ui| {
                 ui.label("退出后自动刷新与 IDE 主动续期都会停止，托盘图标也会一起关闭。");
-                ui.add_space(14.0);
+                ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("退出").color(Color32::WHITE))
-                                    .fill(pal.danger),
-                            )
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if solid_danger_button(ui, pal, "退出", BtnSize::Middle, None, true)
                             .clicked()
                         {
                             quit_now = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.quit_confirm_open = false;
                         }
                     });
@@ -381,29 +387,34 @@ impl GlobalModalsState {
             ctx,
             "global_update_available",
             "发现新版本",
-            640.0,
+            720.0,
             &mut open,
             |ui| {
                 if self.update_checking {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(12.0);
+                        ui.add_space(16.0);
                         ui.spinner();
                         ui.add_space(8.0);
                         ui.label("正在检查更新…");
-                        ui.add_space(12.0);
+                        ui.add_space(16.0);
                     });
                     return;
                 }
                 if let Some(ref err) = self.update_check_error {
                     ui.label(RichText::new(format!("检查更新失败：{err}")).color(pal.danger));
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
-                        if ui.button("重试").clicked() {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ant_button(ui, pal, "重试", BtnKind::Primary, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.update_info = None;
                             self.update_check_error = None;
                             self.open_update();
                         }
-                        if ui.button("关闭").clicked() {
+                        if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             close_req = true;
                         }
                     });
@@ -415,21 +426,24 @@ impl GlobalModalsState {
 
                 if !info.has_update {
                     ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("✓ 当前已是最新版本")
-                                .size(15.0)
-                                .strong()
-                                .color(pal.success),
-                        );
+                        ui.add_space(8.0);
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Check, pal.success);
+                        ui.add_space(8.0);
+                        ui.label(strong("当前已是最新版本", 16.0).color(pal.text_primary));
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!("当前版本 v{}", info.current))
+                                .size(13.0)
                                 .color(pal.text_muted),
                         );
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("关闭").clicked() {
+                            if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                                .clicked()
+                            {
                                 close_req = true;
                             }
                         });
@@ -438,21 +452,26 @@ impl GlobalModalsState {
                 }
 
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new("🚀 有新版本可以更新")
-                            .size(16.0)
-                            .strong()
-                            .color(pal.primary),
-                    );
+                    ui.add_space(6.0);
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, Icon::Sparkles, pal.primary);
+                    ui.add_space(8.0);
+                    ui.label(strong("有新版本可以更新", 16.0).color(pal.text_primary));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let avail = ui.available_width();
-                        ui.add_space(((avail - 160.0) * 0.5).max(0.0));
-                        badge_pill(ui, &format!("v{}", info.current), pal.text_muted);
-                        ui.label("→");
-                        badge_pill(ui, &format!("v{}", info.latest), pal.primary);
+                        ui.add_space(((avail - 170.0) * 0.5).max(0.0));
+                        version_chip(
+                            ui,
+                            &format!("v{}", info.current),
+                            pal.bg_block,
+                            pal.text_primary,
+                        );
+                        ui.label(RichText::new("→").color(pal.text_muted));
+                        version_chip(ui, &format!("v{}", info.latest), pal.primary, Color32::WHITE);
                     });
                     if !info.published_at.is_empty() {
+                        ui.add_space(4.0);
                         ui.label(
                             RichText::new(format!(
                                 "发布于 {}",
@@ -466,42 +485,63 @@ impl GlobalModalsState {
 
                 let notes = strip_download_section(&info.notes);
                 if !notes.is_empty() {
-                    ui.add_space(10.0);
+                    ui.add_space(14.0);
                     Frame::new()
                         .fill(pal.bg_block)
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.label(RichText::new("更新说明").size(12.0).color(pal.text_muted));
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("update_notes_scroll")
-                                .max_height(260.0)
+                                .max_height(280.0)
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
-                                    ui.label(notes);
+                                    ui.label(RichText::new(notes).size(13.0));
                                 });
                         });
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
-                    if ui.button("在 GitHub 查看发布页").clicked() {
+                    if ant_button(
+                        ui,
+                        pal,
+                        "在 GitHub 查看发布页",
+                        BtnKind::Default,
+                        BtnSize::Middle,
+                        Some(Icon::ExternalLink),
+                    )
+                    .clicked()
+                    {
                         let _ = open::that_detached(&info.release_url);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("⬇ 开始更新").color(Color32::WHITE),
-                                )
-                                .fill(pal.primary),
-                            )
-                            .clicked()
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ant_button(
+                            ui,
+                            pal,
+                            "开始更新",
+                            BtnKind::Primary,
+                            BtnSize::Middle,
+                            Some(Icon::Download),
+                        )
+                        .clicked()
                         {
                             start_download = true;
                         }
-                        if ui.button("稍后再说").clicked() {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "稍后再说",
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
+                        {
                             close_req = true;
                         }
                     });
@@ -574,8 +614,8 @@ impl GlobalModalsState {
                 } else {
                     format!("v{} · {}", p.version, p.file_name)
                 };
-                ui.label(RichText::new(sub).size(12.5).color(pal.text_muted));
-                ui.add_space(8.0);
+                ui.label(RichText::new(sub).size(12.0).color(pal.text_muted));
+                ui.add_space(10.0);
 
                 let frac = if phase == "ready" || phase == "installing" {
                     1.0
@@ -584,11 +624,17 @@ impl GlobalModalsState {
                 } else {
                     0.0
                 };
-                ui.add(egui::ProgressBar::new(frac).show_percentage());
-                ui.add_space(10.0);
+                let bar_col = match phase {
+                    "error" => pal.danger,
+                    "ready" | "installing" => pal.success,
+                    _ => pal.primary,
+                };
+                ant_progress_bar(ui, pal, frac, bar_col);
+                ui.add_space(12.0);
 
                 let eta = if phase == "downloading" && p.speed > 0.0 && p.total > 0 {
-                    let secs = ((p.total.saturating_sub(p.received)) as f64 / p.speed).round() as u64;
+                    let secs =
+                        ((p.total.saturating_sub(p.received)) as f64 / p.speed).round() as u64;
                     if secs < 60 {
                         format!("约 {secs} 秒")
                     } else {
@@ -620,24 +666,31 @@ impl GlobalModalsState {
                     (p.actual_sha256.as_deref(), p.expected_sha256.as_deref())
                 {
                     let matched = actual.eq_ignore_ascii_case(expected);
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     Frame::new()
                         .fill(pal.bg_block)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(10))
+                        .inner_margin(Margin::symmetric(12, 10))
                         .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("SHA-256 校验").strong().size(12.0));
-                                if matched {
-                                    badge_pill(ui, "一致", pal.success);
-                                } else {
-                                    badge_pill(ui, "不一致", pal.danger);
-                                }
+                                ui.label(strong("SHA-256 校验", 12.0));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if matched {
+                                            ant_tag(ui, pal, "一致", TagColor::Success);
+                                        } else {
+                                            ant_tag(ui, pal, "不一致", TagColor::Error);
+                                        }
+                                    },
+                                );
                             });
-                            ui.add_space(4.0);
-                            hash_row(ui, "GitHub", expected, pal.text_primary);
+                            ui.add_space(6.0);
+                            hash_row(ui, pal, "GitHub", expected, pal.text_primary);
                             hash_row(
                                 ui,
+                                pal,
                                 "本地文件",
                                 actual,
                                 if matched { pal.text_primary } else { pal.danger },
@@ -645,11 +698,11 @@ impl GlobalModalsState {
                         });
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 match phase {
                     "error" => {
                         let err = p.error.as_deref().unwrap_or("更新失败");
-                        ui.label(RichText::new(err).color(pal.danger));
+                        ui.label(RichText::new(err).size(12.5).color(pal.danger));
                     }
                     "ready" => {
                         let hint = if cfg!(target_os = "macos") {
@@ -678,52 +731,70 @@ impl GlobalModalsState {
                     _ => {}
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if phase == "error" {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("重试").color(Color32::WHITE),
-                                    )
-                                    .fill(pal.primary),
-                                )
+                            if ant_button(ui, pal, "重试", BtnKind::Primary, BtnSize::Middle, None)
                                 .clicked()
                             {
                                 retry_req = true;
                             }
-                            if ui.button("关闭").clicked() {
+                            if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                                .clicked()
+                            {
                                 close_req = true;
                             }
                             if let Some(ref info) = self.update_info {
-                                if ui.button("手动下载").clicked() {
+                                if ant_button(
+                                    ui,
+                                    pal,
+                                    "手动下载",
+                                    BtnKind::Default,
+                                    BtnSize::Middle,
+                                    Some(Icon::ExternalLink),
+                                )
+                                .clicked()
+                                {
                                     let _ = open::that_detached(&info.release_url);
                                 }
                             }
                         } else if phase == "ready" {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("安装并重启").color(Color32::WHITE),
-                                    )
-                                    .fill(pal.primary),
-                                )
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                "安装并重启",
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
                             {
                                 install_req = true;
                             }
-                            if ui.button("取消更新").clicked() {
+                            if ant_button(
+                                ui,
+                                pal,
+                                "取消更新",
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
                                 cancel_req = true;
                             }
                         } else if phase != "installing" {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("取消更新").color(pal.danger),
-                                    ),
-                                )
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                "取消更新",
+                                BtnKind::Danger,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
                             {
                                 cancel_req = true;
                             }
@@ -795,11 +866,12 @@ impl GlobalModalsState {
         modal_window(
             ctx,
             "global_refresh_logs",
-            "刷新任务管理",
-            860.0,
+            "任务管理",
+            880.0,
             &mut open,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     if chip_toggle(ui, pal, "账号刷新", !is_key).clicked() {
                         self.refresh_logs_scope = "account".to_string();
                         self.refresh_logs_clear_confirm = false;
@@ -814,43 +886,68 @@ impl GlobalModalsState {
                             .color(pal.text_muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if self.refresh_logs_clear_confirm {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("确认清空").color(Color32::WHITE),
-                                    )
-                                    .fill(pal.danger),
-                                )
-                                .clicked()
+                            if solid_danger_button(
+                                ui,
+                                pal,
+                                "确认清空",
+                                BtnSize::Small,
+                                None,
+                                true,
+                            )
+                            .clicked()
                             {
                                 let count = clear_refresh_task_logs(Some(&self.refresh_logs_scope));
                                 self.refresh_logs_cache = get_refresh_task_logs();
                                 self.refresh_logs_clear_confirm = false;
                                 toast("success", format!("已清空 {count} 条任务日志"));
                             }
-                            if ui.button("取消").clicked() {
+                            if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Small, None)
+                                .clicked()
+                            {
                                 self.refresh_logs_clear_confirm = false;
                             }
-                        } else if ui
-                            .add_enabled(
-                                !logs.is_empty(),
-                                egui::Button::new(RichText::new("清空").color(pal.danger)),
-                            )
-                            .clicked()
-                        {
-                            self.refresh_logs_clear_confirm = true;
+                        } else {
+                            ui.add_enabled_ui(!logs.is_empty(), |ui| {
+                                if ant_button(
+                                    ui,
+                                    pal,
+                                    "清空",
+                                    BtnKind::Danger,
+                                    BtnSize::Small,
+                                    Some(Icon::Trash),
+                                )
+                                .clicked()
+                                {
+                                    self.refresh_logs_clear_confirm = true;
+                                }
+                            });
                         }
 
-                        if ui.button("↻ 刷新").clicked() {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "刷新",
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            Some(Icon::Refresh),
+                        )
+                        .clicked()
+                        {
                             self.refresh_logs_cache = get_refresh_task_logs();
                         }
                     });
                 });
 
+                ui.add_space(10.0);
+                let (dr, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [dr.left_center(), dr.right_center()],
+                    Stroke::new(1.0, pal.border_secondary),
+                );
                 ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
 
                 egui::ScrollArea::vertical()
                     .id_salt("refresh_logs_scroll")
@@ -861,7 +958,9 @@ impl GlobalModalsState {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(40.0);
                                 ui.label(
-                                    RichText::new("暂无刷新任务记录").color(pal.text_muted),
+                                    RichText::new("暂无刷新任务记录")
+                                        .size(13.0)
+                                        .color(pal.text_muted),
                                 );
                                 ui.add_space(40.0);
                             });
@@ -873,10 +972,11 @@ impl GlobalModalsState {
                                 .fill(pal.bg_block)
                                 .stroke(Stroke::new(1.0, pal.border))
                                 .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 7))
+                                .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         ui.label(
                                             RichText::new(format_full_datetime(Some(
                                                 log.started_at,
@@ -885,24 +985,12 @@ impl GlobalModalsState {
                                             .size(12.0)
                                             .color(pal.text_muted),
                                         );
-                                        ui.label(
-                                            RichText::new(kind_label(&log.kind))
-                                                .strong()
-                                                .size(12.5),
-                                        );
-                                        badge_pill(
-                                            ui,
-                                            if log.trigger == "auto" {
-                                                "自动"
-                                            } else {
-                                                "手动"
-                                            },
-                                            if log.trigger == "auto" {
-                                                pal.info
-                                            } else {
-                                                pal.primary
-                                            },
-                                        );
+                                        ui.label(strong(kind_label(&log.kind), 12.5));
+                                        if log.trigger == "auto" {
+                                            ant_tag(ui, pal, "自动", TagColor::Processing);
+                                        } else {
+                                            ant_tag(ui, pal, "手动", TagColor::Purple);
+                                        }
 
                                         let unit = if is_key { "Key" } else { "账号" };
                                         ui.label(
@@ -938,24 +1026,34 @@ impl GlobalModalsState {
                                                 .color(pal.text_muted),
                                         );
 
-                                        let (st_text, st_col) = match log.status.as_str() {
+                                        let (st_text, st_tag) = match log.status.as_str() {
                                             "running" => (
                                                 format!(
                                                     "进行中 {}/{}",
                                                     log.success + log.failed,
                                                     log.total
                                                 ),
-                                                pal.info,
+                                                TagColor::Processing,
                                             ),
-                                            "done" => ("已完成".to_string(), pal.success),
-                                            _ => ("已中止".to_string(), pal.warning),
+                                            "done" => ("已完成".to_string(), TagColor::Success),
+                                            _ => ("已中止".to_string(), TagColor::Warning),
                                         };
-                                        badge_pill(ui, &st_text, st_col);
+                                        ant_tag(ui, pal, &st_text, st_tag);
 
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui.small_button("查看").clicked() {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if ant_button(
+                                                    ui,
+                                                    pal,
+                                                    "查看",
+                                                    BtnKind::Link,
+                                                    BtnSize::Small,
+                                                    None,
+                                                )
+                                                .clicked()
+                                                {
                                                     open_detail_id = Some(log.id.clone());
                                                 }
                                                 if log.status == "running" {
@@ -977,7 +1075,7 @@ impl GlobalModalsState {
                                                         if aborting {
                                                             ui.label(
                                                                 RichText::new("正在终止…")
-                                                                    .size(11.5)
+                                                                    .size(12.0)
                                                                     .color(pal.text_muted),
                                                             );
                                                         } else if self
@@ -985,16 +1083,15 @@ impl GlobalModalsState {
                                                             .as_deref()
                                                             == Some(log.id.as_str())
                                                         {
-                                                            if ui
-                                                                .add(
-                                                                    egui::Button::new(
-                                                                        RichText::new("确认终止")
-                                                                            .size(11.5)
-                                                                            .color(Color32::WHITE),
-                                                                    )
-                                                                    .fill(pal.danger),
-                                                                )
-                                                                .clicked()
+                                                            if solid_danger_button(
+                                                                ui,
+                                                                pal,
+                                                                "确认终止",
+                                                                BtnSize::Small,
+                                                                None,
+                                                                true,
+                                                            )
+                                                            .clicked()
                                                             {
                                                                 if is_key {
                                                                     cancel_sync();
@@ -1010,19 +1107,28 @@ impl GlobalModalsState {
                                                                     "已请求终止，等手上的请求返回后停止",
                                                                 );
                                                             }
-                                                            if ui.small_button("取消").clicked() {
+                                                            if ant_button(
+                                                                ui,
+                                                                pal,
+                                                                "取消",
+                                                                BtnKind::Default,
+                                                                BtnSize::Small,
+                                                                None,
+                                                            )
+                                                            .clicked()
+                                                            {
                                                                 self.refresh_logs_abort_confirm_id =
                                                                     None;
                                                             }
-                                                        } else if ui
-                                                            .add(
-                                                                egui::Button::new(
-                                                                    RichText::new("中止")
-                                                                        .size(11.5)
-                                                                        .color(pal.danger),
-                                                                ),
-                                                            )
-                                                            .clicked()
+                                                        } else if ant_button(
+                                                            ui,
+                                                            pal,
+                                                            "中止",
+                                                            BtnKind::Danger,
+                                                            BtnSize::Small,
+                                                            None,
+                                                        )
+                                                        .clicked()
                                                         {
                                                             self.refresh_logs_abort_confirm_id =
                                                                 Some(log.id.clone());
@@ -1033,7 +1139,7 @@ impl GlobalModalsState {
                                         );
                                     });
                                 });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                         }
                     });
             },
@@ -1108,6 +1214,7 @@ impl GlobalModalsState {
             &mut open,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.add(
                         egui::TextEdit::singleline(&mut self.refresh_detail_search)
                             .hint_text("搜索邮箱")
@@ -1144,12 +1251,12 @@ impl GlobalModalsState {
                         self.refresh_detail_filter = "fail";
                     }
 
-                    let (st_txt, st_col) = match log.status.as_str() {
-                        "running" => ("进行中", pal.info),
-                        "done" => ("已完成", pal.success),
-                        _ => ("已中止", pal.warning),
+                    let (st_txt, st_tag) = match log.status.as_str() {
+                        "running" => ("进行中", TagColor::Processing),
+                        "done" => ("已完成", TagColor::Success),
+                        _ => ("已中止", TagColor::Warning),
                     };
-                    badge_pill(ui, st_txt, st_col);
+                    ant_tag(ui, pal, st_txt, st_tag);
                     ui.label(
                         RichText::new(format!("计划 {} 个", log.total))
                             .size(12.0)
@@ -1157,100 +1264,117 @@ impl GlobalModalsState {
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(if self.refresh_detail_exporting {
-                            "导出中…"
-                        } else {
-                            "⬇ 导出 Excel"
-                        });
-                        if ui
-                            .add_enabled(!filtered.is_empty() && !self.refresh_detail_exporting, btn)
+                        ui.add_enabled_ui(!filtered.is_empty() && !self.refresh_detail_exporting, |ui| {
+                            if ant_button(
+                                ui,
+                                pal,
+                                if self.refresh_detail_exporting {
+                                    "导出中…"
+                                } else {
+                                    "导出 Excel"
+                                },
+                                BtnKind::Default,
+                                BtnSize::Small,
+                                Some(Icon::Download),
+                            )
                             .clicked()
-                        {
-                            let mut columns = vec![
-                                XlsxColumn {
-                                    title: "时间".to_string(),
-                                    width: Some(21.0),
-                                    format: Some("datetime".to_string()),
-                                    decimals: None,
-                                },
-                                XlsxColumn {
-                                    title: "邮箱".to_string(),
-                                    width: Some(36.0),
-                                    format: None,
-                                    decimals: None,
-                                },
-                            ];
-                            if has_key_step {
-                                columns.push(XlsxColumn {
-                                    title: "密钥刷新".to_string(),
-                                    width: Some(10.0),
-                                    format: None,
-                                    decimals: None,
-                                });
-                                columns.push(XlsxColumn {
-                                    title: "密钥刷新失败原因".to_string(),
-                                    width: Some(60.0),
-                                    format: None,
-                                    decimals: None,
-                                });
+                            {
+                                let mut columns = vec![
+                                    XlsxColumn {
+                                        title: "时间".to_string(),
+                                        width: Some(21.0),
+                                        format: Some("datetime".to_string()),
+                                        decimals: None,
+                                    },
+                                    XlsxColumn {
+                                        title: "邮箱".to_string(),
+                                        width: Some(36.0),
+                                        format: None,
+                                        decimals: None,
+                                    },
+                                ];
+                                if has_key_step {
+                                    columns.push(XlsxColumn {
+                                        title: "密钥刷新".to_string(),
+                                        width: Some(10.0),
+                                        format: None,
+                                        decimals: None,
+                                    });
+                                    columns.push(XlsxColumn {
+                                        title: "密钥刷新失败原因".to_string(),
+                                        width: Some(60.0),
+                                        format: None,
+                                        decimals: None,
+                                    });
+                                }
+                                if has_usage_step {
+                                    columns.push(XlsxColumn {
+                                        title: "用量积分刷新".to_string(),
+                                        width: Some(12.0),
+                                        format: None,
+                                        decimals: None,
+                                    });
+                                    columns.push(XlsxColumn {
+                                        title: "用量积分刷新失败原因".to_string(),
+                                        width: Some(60.0),
+                                        format: None,
+                                        decimals: None,
+                                    });
+                                }
+                                let rows = filtered
+                                    .iter()
+                                    .map(|r| {
+                                        let mut row = vec![
+                                            Value::from(r.at),
+                                            Value::String(r.email.clone()),
+                                        ];
+                                        if has_key_step {
+                                            row.push(Value::String(step_status_text(r.key.as_ref())));
+                                            row.push(Value::String(
+                                                r.key
+                                                    .as_ref()
+                                                    .and_then(|s| s.error.clone())
+                                                    .unwrap_or_default(),
+                                            ));
+                                        }
+                                        if has_usage_step {
+                                            row.push(Value::String(step_status_text(
+                                                r.usage.as_ref(),
+                                            )));
+                                            row.push(Value::String(
+                                                r.usage
+                                                    .as_ref()
+                                                    .and_then(|s| s.error.clone())
+                                                    .unwrap_or_default(),
+                                            ));
+                                        }
+                                        row
+                                    })
+                                    .collect();
+                                let sheet = XlsxSheet {
+                                    name: "刷新结果".to_string(),
+                                    columns,
+                                    rows,
+                                };
+                                let filename = format!(
+                                    "kiro-refresh-{}-{}.xlsx",
+                                    log.kind,
+                                    export_stamp()
+                                );
+                                export_rows_data = Some((sheet, filename));
                             }
-                            if has_usage_step {
-                                columns.push(XlsxColumn {
-                                    title: "用量积分刷新".to_string(),
-                                    width: Some(12.0),
-                                    format: None,
-                                    decimals: None,
-                                });
-                                columns.push(XlsxColumn {
-                                    title: "用量积分刷新失败原因".to_string(),
-                                    width: Some(60.0),
-                                    format: None,
-                                    decimals: None,
-                                });
-                            }
-                            let rows = filtered
-                                .iter()
-                                .map(|r| {
-                                    let mut row = vec![
-                                        Value::from(r.at),
-                                        Value::String(r.email.clone()),
-                                    ];
-                                    if has_key_step {
-                                        row.push(Value::String(step_status_text(r.key.as_ref())));
-                                        row.push(Value::String(
-                                            r.key
-                                                .as_ref()
-                                                .and_then(|s| s.error.clone())
-                                                .unwrap_or_default(),
-                                        ));
-                                    }
-                                    if has_usage_step {
-                                        row.push(Value::String(step_status_text(r.usage.as_ref())));
-                                        row.push(Value::String(
-                                            r.usage
-                                                .as_ref()
-                                                .and_then(|s| s.error.clone())
-                                                .unwrap_or_default(),
-                                        ));
-                                    }
-                                    row
-                                })
-                                .collect();
-                            let sheet = XlsxSheet {
-                                name: "刷新结果".to_string(),
-                                columns,
-                                rows,
-                            };
-                            let filename =
-                                format!("kiro-refresh-{}-{}.xlsx", log.kind, export_stamp());
-                            export_rows_data = Some((sheet, filename));
-                        }
+                        });
                     });
                 });
 
+                ui.add_space(10.0);
+                let (dr, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [dr.left_center(), dr.right_center()],
+                    Stroke::new(1.0, pal.border_secondary),
+                );
                 ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
 
                 egui::ScrollArea::vertical()
                     .id_salt("refresh_detail_scroll")
@@ -1271,18 +1395,19 @@ impl GlobalModalsState {
                             Frame::new()
                                 .fill(pal.bg_block)
                                 .stroke(Stroke::new(1.0, pal.border))
-                                .corner_radius(CornerRadius::same(7))
-                                .inner_margin(Margin::symmetric(10, 6))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 7))
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         ui.label(
                                             RichText::new(format_full_datetime(Some(item.at)))
                                                 .monospace()
                                                 .size(11.5)
                                                 .color(pal.text_muted),
                                         );
-                                        ui.label(RichText::new(&label).strong().size(12.5));
+                                        ui.label(strong(&label, 12.5));
 
                                         if has_key_step {
                                             ui.label(
@@ -1314,7 +1439,7 @@ impl GlobalModalsState {
                                         }
                                     });
                                 });
-                            ui.add_space(4.0);
+                            ui.add_space(5.0);
                         }
                     });
             },
@@ -1360,24 +1485,28 @@ impl GlobalModalsState {
                                     .desired_width(f32::INFINITY),
                             );
                         });
-                    ui.add_space(8.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("复制错误").color(Color32::WHITE),
-                                    )
-                                    .fill(pal.primary),
-                                )
-                                .clicked()
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ant_button(
+                                ui,
+                                pal,
+                                "复制错误",
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                Some(Icon::Copy),
+                            )
+                            .clicked()
                             {
                                 match copy_to_clipboard(&err_text) {
                                     Ok(()) => toast("success", "已复制错误信息"),
                                     Err(e) => toast("error", e),
                                 }
                             }
-                            if ui.button("关闭").clicked() {
+                            if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                                .clicked()
+                            {
                                 self.refresh_detail_error_view = None;
                             }
                         });
@@ -1391,34 +1520,82 @@ impl GlobalModalsState {
     }
 }
 
-fn stat_cell(
-    ui: &mut egui::Ui,
-    pal: &crate::ui::theme::ThemePalette,
-    label: &str,
-    value: &str,
-) {
+fn version_chip(ui: &mut egui::Ui, text: &str, fill: Color32, fg: Color32) {
+    let font = FontId::proportional(13.0);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
+    let w = galley.size().x + 20.0;
+    let h = 24.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), fill);
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        fg,
+    );
+}
+
+fn ant_progress_bar(ui: &mut egui::Ui, pal: &ThemePalette, frac: f32, fill_color: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let pct_text = format!("{:.0}%", (frac * 100.0).clamp(0.0, 100.0));
+        let bar_w = (ui.available_width() - 44.0).max(80.0);
+        let h = 10.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, h), Sense::hover());
+        let radius = CornerRadius::same(5);
+        ui.painter().rect_filled(rect, radius, pal.bar_off);
+        if frac > 0.0 {
+            let fw = (rect.width() * frac.clamp(0.0, 1.0)).max(h.min(rect.width()));
+            let frect = Rect::from_min_size(rect.min, Vec2::new(fw, rect.height()));
+            ui.painter().rect_filled(frect, radius, fill_color);
+        }
+        ui.label(
+            RichText::new(pct_text)
+                .size(12.5)
+                .color(pal.text_secondary),
+        );
+    });
+}
+
+fn stat_cell(ui: &mut egui::Ui, pal: &ThemePalette, label: &str, value: &str) {
     Frame::new()
         .fill(pal.bg_block)
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Margin::symmetric(8, 6))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(label).size(11.0).color(pal.text_muted));
-            ui.label(RichText::new(value).monospace().size(12.5).strong());
+            ui.label(RichText::new(label).size(12.0).color(pal.text_muted));
+            ui.add_space(2.0);
+            ui.label(strong(value, 13.0).monospace().color(pal.text_primary));
         });
 }
 
-fn hash_row(ui: &mut egui::Ui, label: &str, hash: &str, color: Color32) {
+fn hash_row(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    label: &str,
+    hash: &str,
+    color: Color32,
+) {
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(label).size(11.5));
-        if ui
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.add_sized(
+            [52.0, 18.0],
+            egui::Label::new(RichText::new(label).size(12.0).color(pal.text_muted)),
+        );
+        let resp = ui
             .add(
-                egui::Button::new(RichText::new(hash).monospace().size(11.0).color(color))
+                egui::Button::new(RichText::new(hash).monospace().size(11.5).color(color))
                     .frame(false),
             )
-            .on_hover_text("点击复制 SHA-256")
-            .clicked()
-        {
+            .on_hover_text("点击复制 SHA-256");
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
             match copy_to_clipboard(hash) {
                 Ok(()) => toast("success", format!("{label} SHA-256 已复制")),
                 Err(e) => toast("error", e),
@@ -1501,7 +1678,7 @@ fn mask_item_label(
 
 fn render_step_cell(
     ui: &mut egui::Ui,
-    pal: &crate::ui::theme::ThemePalette,
+    pal: &ThemePalette,
     step: Option<&RefreshStepResult>,
     who: &str,
     clicked_err: &mut Option<(String, String)>,

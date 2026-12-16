@@ -519,6 +519,7 @@ impl KiroApp {
         let width = if collapsed { 80.0 } else { 228.0 };
         let panel_resp = egui::Panel::left("app_sidebar")
             .resizable(false)
+            .show_separator_line(false)
             .exact_size(width)
             .frame(
                 Frame::new()
@@ -714,9 +715,12 @@ impl KiroApp {
                     );
                 });
 
-                // 右侧 1px 分割线
+                // 右侧 1px 分割线（画在 panel 内部避免溢出被裁切或露底）
                 ui.painter().line_segment(
-                    [panel_rect.right_top(), panel_rect.right_bottom()],
+                    [
+                        egui::pos2(panel_rect.max.x - 0.5, panel_rect.min.y),
+                        egui::pos2(panel_rect.max.x - 0.5, panel_rect.max.y),
+                    ],
                     Stroke::new(1.0, self.palette.border),
                 );
             });
@@ -725,6 +729,8 @@ impl KiroApp {
 
     fn render_top_nav(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::Panel::top("app_topnav")
+            .resizable(false)
+            .show_separator_line(false)
             .exact_size(56.0)
             .frame(
                 Frame::new()
@@ -870,8 +876,8 @@ impl KiroApp {
                 });
                 ui.painter().line_segment(
                     [
-                        egui::pos2(bar_rect.min.x, bar_rect.max.y),
-                        egui::pos2(bar_rect.max.x, bar_rect.max.y),
+                        egui::pos2(bar_rect.min.x, bar_rect.max.y - 0.5),
+                        egui::pos2(bar_rect.max.x, bar_rect.max.y - 0.5),
                     ],
                     Stroke::new(1.0, self.palette.border),
                 );
@@ -898,6 +904,8 @@ impl KiroApp {
 
     fn render_titlebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         egui::Panel::top("app_titlebar")
+            .resizable(false)
+            .show_separator_line(false)
             .exact_size(44.0)
             .frame(
                 Frame::new()
@@ -962,18 +970,23 @@ impl KiroApp {
                                         .size(12.0)
                                         .color(self.palette.text_muted),
                                 );
-                            } else if ant_button(
-                                ui,
-                                &self.palette,
-                                "终止",
-                                BtnKind::Link,
-                                BtnSize::Small,
-                                None,
-                            )
-                            .on_hover_text("终止本轮任务")
-                            .clicked()
-                            {
-                                crate::accounts::scheduler::cancel_task(lane);
+                            } else {
+                                let stop_resp = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("终止")
+                                                .size(12.0)
+                                                .color(self.palette.danger),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("终止本轮任务");
+                                if stop_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if stop_resp.clicked() {
+                                    crate::accounts::scheduler::cancel_task(lane);
+                                }
                             }
                         }
                     }
@@ -1026,18 +1039,23 @@ impl KiroApp {
                                     .size(12.0)
                                     .color(self.palette.text_muted),
                             );
-                        } else if ant_button(
-                            ui,
-                            &self.palette,
-                            "终止",
-                            BtnKind::Link,
-                            BtnSize::Small,
-                            None,
-                        )
-                        .on_hover_text("终止 API Key 刷新")
-                        .clicked()
-                        {
-                            crate::gateway::scheduler::cancel_sync();
+                        } else {
+                            let stop_resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("终止")
+                                            .size(12.0)
+                                            .color(self.palette.danger),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("终止 API Key 刷新");
+                            if stop_resp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if stop_resp.clicked() {
+                                crate::gateway::scheduler::cancel_sync();
+                            }
                         }
                     }
 
@@ -1117,8 +1135,8 @@ impl KiroApp {
                 });
                 ui.painter().line_segment(
                     [
-                        egui::pos2(bar_rect.min.x, bar_rect.max.y),
-                        egui::pos2(bar_rect.max.x, bar_rect.max.y),
+                        egui::pos2(bar_rect.min.x, bar_rect.max.y - 0.5),
+                        egui::pos2(bar_rect.max.x, bar_rect.max.y - 0.5),
                     ],
                     Stroke::new(1.0, self.palette.border),
                 );
@@ -1174,6 +1192,10 @@ impl KiroApp {
 }
 
 impl eframe::App for KiroApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.palette.bg_body.to_normalized_gamma_f32()
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         // 将字体图集纹理边长限制为 2048px（避免 Apple Silicon 16384px 分配 ~8.4MB 大块内存）
         raw_input.max_texture_side = Some(2048);

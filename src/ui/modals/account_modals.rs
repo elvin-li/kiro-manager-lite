@@ -27,10 +27,11 @@ use crate::types::{
     VerifyCredentialsInput, XlsxColumn, XlsxSheet, DEFAULT_REGION,
 };
 use crate::ui::helpers::{
-    copy_to_clipboard, format_bytes, format_credits, format_credits_pair, format_full_datetime,
-    format_rate, mask_key, subscription_badge, usage_color,
+    copy_to_clipboard, display_email, format_bytes, format_credits, format_credits_pair,
+    format_full_datetime, format_rate, mask_key, subscription_badge,
 };
-use crate::ui::theme::ThemePalette;
+use crate::ui::icons::{paint_icon, Icon};
+use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::transfer::{
     build_export_content, build_import_items_json, build_split_bundle, bundle_filename,
     default_export_fields, export_filename, export_stamp, failed_items_filename, is_social_idp,
@@ -42,9 +43,12 @@ use crate::ui::views::accounts::{
     KiroToolsMode,
 };
 use crate::ui::views::context::{AccountModalRequest, UiShared};
-use crate::ui::widgets::{badge_pill, chip_toggle, line_chart, modal_window, section_card, LinePoint};
+use crate::ui::widgets::{
+    ant_button, ant_switch, ant_tag, chip_toggle, hover_shadow, line_chart, modal_window,
+    section_card, strong, BtnKind, BtnSize, LinePoint,
+};
 use crate::utils::now_ms;
-use egui::{Align, Color32, Id, Layout, RichText};
+use egui::{Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, Sense, Shadow, Stroke, Vec2};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1970,7 +1974,12 @@ impl AccountModalsState {
                 if st.poll() == Some(true) {
                     open = false;
                 } else {
-                    modal_window(ctx, "acc_add_modal", "添加账号", 520.0, &mut open, |ui| {
+                    let w = if matches!(st.step, AddStep::Oidc | AddStep::Local) {
+                        600.0
+                    } else {
+                        480.0
+                    };
+                    modal_window(ctx, "acc_add_modal", "添加账号", w, &mut open, |ui| {
                         render_add_modal(ui, p, st, &mut switch_to);
                     });
                 }
@@ -2016,9 +2025,13 @@ impl AccountModalsState {
             }
             ActiveAccountModal::Test(st) => {
                 st.poll();
-                modal_window(ctx, "acc_test_modal", "账号对话测活", 640.0, &mut open, |ui| {
-                    render_test_modal(ui, p, st);
+                let mut should_close = false;
+                modal_window(ctx, "acc_test_modal", "账号测活", 640.0, &mut open, |ui| {
+                    should_close = render_test_modal(ui, p, st);
                 });
+                if should_close {
+                    open = false;
+                }
                 if st.show_raw_modal {
                     let mut raw_open = true;
                     modal_window(ctx, "acc_test_raw_modal", "完整响应追踪 (ChatRawTrace)", 700.0, &mut raw_open, |ui| {
@@ -2138,6 +2151,96 @@ impl AccountModalsState {
 
 // ============ 各模态窗具体渲染函数 ============
 
+fn modal_alert(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    color: TagColor,
+    title: &str,
+    desc: Option<&str>,
+) {
+    let (bg, border, fg) = p.tag(color);
+    let icon = match color {
+        TagColor::Success => Icon::Check,
+        TagColor::Warning | TagColor::Orange | TagColor::Error => Icon::AlertTriangle,
+        _ => Icon::Info,
+    };
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                paint_icon(ui.painter(), ir, icon, fg);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(title).size(13.5).color(p.text_primary));
+                    if let Some(d) = desc.filter(|s| !s.is_empty()) {
+                        ui.label(RichText::new(d).size(12.0).color(p.text_secondary));
+                    }
+                });
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn option_card(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    id_salt: &str,
+    icon: Icon,
+    icon_color: Color32,
+    title: &str,
+    tag: Option<&str>,
+    desc: &str,
+) -> bool {
+    let id = ui.make_persistent_id(id_salt);
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let border = if hovered { p.primary } else { p.border };
+    let shadow = if hovered { hover_shadow(p) } else { Shadow::NONE };
+
+    let frame = Frame::new()
+        .fill(p.bg_code)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(shadow)
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                Frame::new()
+                    .fill(p.bg_card)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, icon, icon_color);
+                    });
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(strong(title, 14.0).color(p.text_primary));
+                        if let Some(t) = tag {
+                            let _ = ant_tag(ui, p, t, TagColor::Success);
+                        }
+                    });
+                    ui.label(RichText::new(desc).size(12.0).color(p.text_muted));
+                });
+            });
+        });
+
+    let resp = ui.interact(frame.response.rect, id, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
 fn render_add_modal(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -2146,105 +2249,196 @@ fn render_add_modal(
 ) {
     match st.step {
         AddStep::Method => {
-            ui.label(RichText::new("选择添加账号方式").strong());
+            ui.label(RichText::new("选择一种方式来添加你的 Kiro 账号").size(13.0).color(p.text_muted));
+            ui.add_space(12.0);
+            if option_card(
+                ui,
+                p,
+                "add_opt_online",
+                Icon::Globe,
+                p.text_primary,
+                "在线登录",
+                Some("推荐"),
+                "打开浏览器授权，自动获取凭证",
+            ) {
+                st.step = AddStep::Online;
+            }
             ui.add_space(8.0);
-            for (title, desc, action_idx) in [
-                ("在线登录（推荐）", "通过浏览器完成 Google / GitHub / AWS Builder ID / Enterprise OAuth 登录", 0),
-                ("手动输入 OIDC 凭据", "填写 RefreshToken 与 ClientId / ClientSecret 验证导入", 1),
-                ("从本机 Kiro IDE / CLI 读取", "自动读取本机 ~/.aws/sso/cache 登录凭据并导入", 2),
-                ("从文件批量导入", "支持 JSON / 精简 JSON / 卡密 / CSV / TXT", 3),
-                ("从文本批量导入", "直接粘贴多行凭据或 JSON 内容", 4),
-            ] {
-                let resp = section_card(ui, p, |ui| {
-                    ui.label(RichText::new(title).strong().color(p.primary));
-                    ui.label(RichText::new(desc).small().color(p.text_muted));
-                })
-                .response
-                .interact(egui::Sense::click());
-                if resp.clicked() {
-                    match action_idx {
-                        0 => st.step = AddStep::Online,
-                        1 => {
-                            st.error = None;
-                            st.step = AddStep::Oidc;
-                        }
-                        2 => st.load_local(),
-                        3 => *switch_to = Some(AccountModalRequest::ImportFile),
-                        _ => *switch_to = Some(AccountModalRequest::ImportText),
-                    }
-                }
-                ui.add_space(6.0);
+            if option_card(
+                ui,
+                p,
+                "add_opt_oidc",
+                Icon::Key,
+                p.text_primary,
+                "OIDC 凭证",
+                None,
+                "手动填写 Refresh Token 等凭据",
+            ) {
+                st.error = None;
+                st.step = AddStep::Oidc;
+            }
+            ui.add_space(8.0);
+            if option_card(
+                ui,
+                p,
+                "add_opt_local",
+                Icon::Download,
+                p.text_primary,
+                "本地 Kiro 凭证",
+                None,
+                "读取 Kiro IDE 已登录的账号",
+            ) {
+                st.load_local();
+            }
+
+            ui.add_space(12.0);
+            ui.label(RichText::new("或批量导入已有账号").size(12.0).color(p.text_muted));
+            ui.add_space(6.0);
+            if option_card(
+                ui,
+                p,
+                "add_opt_file",
+                Icon::Folder,
+                p.text_primary,
+                "从文件导入",
+                None,
+                "支持 JSON / 精简 JSON / 卡密 / CSV / TXT",
+            ) {
+                *switch_to = Some(AccountModalRequest::ImportFile);
+            }
+            ui.add_space(8.0);
+            if option_card(
+                ui,
+                p,
+                "add_opt_text",
+                Icon::FileText,
+                p.text_primary,
+                "从文本导入",
+                None,
+                "直接粘贴多行凭据或 JSON 内容",
+            ) {
+                *switch_to = Some(AccountModalRequest::ImportText);
             }
         }
         AddStep::Online => {
             ui.horizontal(|ui| {
-                if ui.small_button("← 返回").clicked() {
+                if ant_button(ui, p, "← 返回", BtnKind::Text, BtnSize::Small, None).clicked() {
                     st.step = AddStep::Method;
                 }
-                ui.label(RichText::new("选择在线登录渠道").strong());
+                ui.label(strong("选择在线登录方式", 15.0).color(p.text_primary));
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            if ui
-                .checkbox(&mut st.private_mode, "使用无痕 / 隐私浏览器窗口登录")
-                .changed()
-            {
-                set_settings(json!({ "loginPrivateMode": st.private_mode }));
+            Frame::new()
+                .fill(p.bg_code)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Shield, p.text_primary);
+                        ui.label(RichText::new("隐私 / 无痕模式").size(13.0).color(p.text_primary));
+                        ui.label(
+                            RichText::new("用无痕窗口打开，避免复用已登录身份")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ant_switch(ui, p, &mut st.private_mode).changed() {
+                                set_settings(json!({ "loginPrivateMode": st.private_mode }));
+                            }
+                        });
+                    });
+                });
+
+            ui.add_space(10.0);
+            if option_card(
+                ui,
+                p,
+                "online_google",
+                Icon::Globe,
+                Color32::from_rgb(0xea, 0x43, 0x35),
+                "Google",
+                None,
+                "使用 Google 账号通过浏览器授权登录",
+            ) {
+                st.start_online(OnlineKind::Google);
             }
-            ui.label(
-                RichText::new("提示：Google / GitHub 登录依赖系统 kiro:// 协议回调；若未注册协议建议使用 AWS Builder ID。")
-                    .small()
-                    .color(p.text_muted),
-            );
-            ui.add_space(6.0);
-            region_selector(ui, "add_online_region", &mut st.region);
             ui.add_space(8.0);
+            if option_card(
+                ui,
+                p,
+                "online_github",
+                Icon::Terminal,
+                p.text_primary,
+                "GitHub",
+                None,
+                "使用 GitHub 账号通过浏览器授权登录",
+            ) {
+                st.start_online(OnlineKind::Github);
+            }
+            ui.add_space(8.0);
+            if option_card(
+                ui,
+                p,
+                "online_builder",
+                Icon::Server,
+                Color32::from_rgb(0xff, 0x99, 0x00),
+                "AWS Builder ID",
+                None,
+                "通过 AWS Builder ID 设备授权登录",
+            ) {
+                st.start_online(OnlineKind::BuilderId);
+            }
+            ui.add_space(8.0);
+            if option_card(
+                ui,
+                p,
+                "online_ent",
+                Icon::Users,
+                p.primary,
+                "AWS IAM Identity Center (Enterprise)",
+                None,
+                "使用企业 SSO Start URL 登录",
+            ) {
+                st.step = AddStep::Enterprise;
+            }
 
-            ui.columns(2, |cols| {
-                if cols[0].button("Google 登录").clicked() {
-                    st.start_online(OnlineKind::Google);
-                }
-                if cols[1].button("GitHub 登录").clicked() {
-                    st.start_online(OnlineKind::Github);
-                }
-            });
-            ui.add_space(6.0);
-            ui.columns(2, |cols| {
-                if cols[0]
-                    .add(egui::Button::new(RichText::new("AWS Builder ID").color(Color32::WHITE)).fill(p.primary))
-                    .clicked()
-                {
-                    st.start_online(OnlineKind::BuilderId);
-                }
-                if cols[1].button("AWS IAM Identity Center (Enterprise)").clicked() {
-                    st.step = AddStep::Enterprise;
-                }
-            });
+            ui.add_space(10.0);
+            modal_alert(
+                ui,
+                p,
+                TagColor::Warning,
+                "Google / GitHub 登录期间会临时接管 kiro:// 协议以接收回调，流程结束后自动归还给 Kiro IDE。",
+                None,
+            );
         }
         AddStep::Enterprise => {
             ui.horizontal(|ui| {
-                if ui.small_button("← 返回").clicked() {
+                if ant_button(ui, p, "← 返回", BtnKind::Text, BtnSize::Small, None).clicked() {
                     st.step = AddStep::Online;
                 }
-                ui.label(RichText::new("Enterprise SSO 登录配置").strong());
+                ui.label(strong("Enterprise SSO 登录配置", 15.0).color(p.text_primary));
             });
-            ui.add_space(8.0);
-            ui.label("Start URL:");
+            ui.add_space(10.0);
+            ui.label(RichText::new("SSO Start URL").size(13.0).color(p.text_primary));
+            ui.add_space(3.0);
             ui.add(
                 egui::TextEdit::singleline(&mut st.enterprise_start_url)
                     .desired_width(f32::INFINITY)
                     .hint_text("https://d-xxxxxxxxxx.awsapps.com/start"),
             );
-            ui.add_space(6.0);
-            region_selector(ui, "add_ent_region", &mut st.region);
             ui.add_space(10.0);
+            region_selector(ui, "add_ent_region", &mut st.region);
+            ui.add_space(14.0);
+            let valid = !st.enterprise_start_url.trim().is_empty();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let valid = !st.enterprise_start_url.trim().is_empty();
                 if ui
-                    .add_enabled(
-                        valid,
-                        egui::Button::new(RichText::new("开始授权").color(Color32::WHITE)).fill(p.primary),
-                    )
+                    .add_enabled_ui(valid, |ui| {
+                        ant_button(ui, p, "打开浏览器授权", BtnKind::Primary, BtnSize::Large, None)
+                    })
+                    .inner
                     .clicked()
                 {
                     set_settings(json!({
@@ -2256,49 +2450,56 @@ fn render_add_modal(
             });
         }
         AddStep::Waiting => {
-            ui.horizontal(|ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(8.0);
                 ui.spinner();
-                ui.label(RichText::new(&st.waiting_status).strong());
+                ui.add_space(8.0);
+                ui.label(strong(&st.waiting_status, 14.5).color(p.text_primary));
+                if let Some(browser) = &st.waiting_browser {
+                    ui.label(RichText::new(format!("浏览器: {browser}")).size(12.0).color(p.text_muted));
+                }
             });
-            ui.add_space(8.0);
-            if let Some(browser) = &st.waiting_browser {
-                ui.label(RichText::new(format!("浏览器: {browser}")).small().color(p.text_muted));
-            }
+            ui.add_space(10.0);
             if let Some(code) = &st.waiting_code {
-                section_card(ui, p, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("授权码:").color(p.text_muted));
-                        ui.label(RichText::new(code).size(20.0).strong().monospace().color(p.primary));
-                        if ui.small_button("复制").clicked() {
-                            let _ = copy_to_clipboard(code);
-                            toast("success", "已复制授权码");
-                        }
+                Frame::new()
+                    .fill(p.bg_code)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("授权码:").size(13.0).color(p.text_muted));
+                            ui.label(strong(code, 20.0).monospace().color(p.primary));
+                            if ant_button(ui, p, "复制", BtnKind::Text, BtnSize::Small, Some(Icon::Copy)).clicked() {
+                                let _ = copy_to_clipboard(code);
+                                toast("success", "已复制授权码");
+                            }
+                        });
                     });
-                });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
             if !st.waiting_url.is_empty() {
                 ui.horizontal(|ui| {
-                    if ui.button("重新打开授权链接").clicked() {
+                    if ant_button(ui, p, "重新打开浏览器", BtnKind::Default, BtnSize::Middle, Some(Icon::Refresh)).clicked() {
                         let url = st.waiting_url.clone();
                         let priv_mode = st.private_mode;
                         spawn(async move {
                             let _ = open_url(&url, Some(priv_mode)).await;
                         });
                     }
-                    if ui.button("复制链接").clicked() {
+                    if ant_button(ui, p, "复制链接", BtnKind::Default, BtnSize::Middle, Some(Icon::Copy)).clicked() {
                         let _ = copy_to_clipboard(&st.waiting_url);
                         toast("success", "已复制授权链接");
                     }
                 });
             }
             if let Some(err) = &st.waiting_error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).color(p.danger));
+                ui.add_space(8.0);
+                modal_alert(ui, p, TagColor::Error, err, Some("可以重试，或返回选择其它登录方式"));
             }
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("取消并返回").clicked() {
+                if ant_button(ui, p, "取消", BtnKind::Default, BtnSize::Middle, None).clicked() {
                     let k = st.waiting_kind;
                     st.cancel_waiting();
                     st.step = if k == OnlineKind::Enterprise {
@@ -2307,7 +2508,9 @@ fn render_add_modal(
                         AddStep::Online
                     };
                 }
-                if st.waiting_error.is_some() && ui.button("重试").clicked() {
+                if st.waiting_error.is_some()
+                    && ant_button(ui, p, "重试", BtnKind::Primary, BtnSize::Middle, None).clicked()
+                {
                     let k = st.waiting_kind;
                     st.start_online(k);
                 }
@@ -2316,18 +2519,24 @@ fn render_add_modal(
         AddStep::Oidc | AddStep::Local => {
             let is_local = st.step == AddStep::Local;
             ui.horizontal(|ui| {
-                if ui.small_button("← 返回").clicked() {
+                if ant_button(ui, p, "← 返回", BtnKind::Text, BtnSize::Small, None).clicked() {
                     st.step = AddStep::Method;
                 }
-                ui.label(RichText::new(if is_local { "从本机凭据导入" } else { "手动输入 OIDC 凭据" }).strong());
-                if is_local && ui.small_button("重新读取本机").clicked() {
+                ui.label(
+                    strong(
+                        if is_local { "本地 Kiro 凭证" } else { "OIDC 凭证" },
+                        15.0,
+                    )
+                    .color(p.text_primary),
+                );
+                if is_local && ant_button(ui, p, "重新读取本机", BtnKind::Link, BtnSize::Small, Some(Icon::Refresh)).clicked() {
                     st.load_local();
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
             ui.horizontal(|ui| {
-                ui.label("登录方式:");
+                ui.label(RichText::new("登录方式:").size(13.0));
                 egui::ComboBox::from_id_salt(Id::NULL.with("add_oidc_provider"))
                     .selected_text(&st.provider)
                     .show_ui(ui, |ui| {
@@ -2337,56 +2546,72 @@ fn render_add_modal(
                     });
                 region_selector(ui, "add_oidc_region", &mut st.region);
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
 
-            ui.label("RefreshToken (*):");
+            ui.label(RichText::new("Refresh Token *").size(13.0));
+            ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::multiline(&mut st.refresh_token)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
-                    .hint_text("粘贴 aor... RefreshToken"),
+                    .hint_text("请输入 Refresh Token"),
             );
 
             if !is_social_idp(&st.provider) {
-                ui.add_space(4.0);
-                ui.label("ClientId (*):");
-                ui.add(egui::TextEdit::singleline(&mut st.client_id).desired_width(f32::INFINITY));
-                ui.label("ClientSecret (*):");
-                ui.add(
-                    egui::TextEdit::singleline(&mut st.client_secret)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                );
+                ui.add_space(8.0);
+                ui.columns(2, |cols| {
+                    cols[0].label(RichText::new("Client ID *").size(13.0));
+                    cols[0].add(
+                        egui::TextEdit::singleline(&mut st.client_id)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("请输入 Client ID"),
+                    );
+                    cols[1].label(RichText::new("Client Secret *").size(13.0));
+                    cols[1].add(
+                        egui::TextEdit::singleline(&mut st.client_secret)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("请输入 Client Secret"),
+                    );
+                });
             }
 
-            ui.add_space(4.0);
+            ui.add_space(8.0);
             ui.columns(2, |cols| {
-                cols[0].label("昵称（可选）:");
-                cols[0].add(egui::TextEdit::singleline(&mut st.nickname).desired_width(f32::INFINITY));
-                cols[1].label("密码（可选，仅记录）:");
+                cols[0].label(RichText::new("昵称（可选）").size(13.0));
+                cols[0].add(
+                    egui::TextEdit::singleline(&mut st.nickname)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("留空则使用邮箱前缀"),
+                );
+                cols[1].label(RichText::new("注册密码（可选）").size(13.0));
                 cols[1].add(
                     egui::TextEdit::singleline(&mut st.password)
                         .password(true)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(f32::INFINITY)
+                        .hint_text("仅本地保存备查"),
                 );
             });
 
             if let Some(err) = &st.error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(err).small().color(p.danger));
+                ui.add_space(8.0);
+                modal_alert(ui, p, TagColor::Error, err, None);
             }
 
-            ui.add_space(10.0);
+            ui.add_space(14.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let lbl = if st.submitting { "正在校验并导入…" } else { "验证并导入" };
+                let lbl = if st.submitting { "正在校验…" } else { "校验并添加" };
                 if ui
-                    .add_enabled(
-                        !st.submitting,
-                        egui::Button::new(RichText::new(lbl).color(Color32::WHITE)).fill(p.primary),
-                    )
+                    .add_enabled_ui(!st.submitting, |ui| {
+                        ant_button(ui, p, lbl, BtnKind::Primary, BtnSize::Middle, Some(Icon::Check))
+                    })
+                    .inner
                     .clicked()
                 {
                     st.verify_and_save_manual();
+                }
+                if ant_button(ui, p, "返回", BtnKind::Default, BtnSize::Middle, None).clicked() {
+                    st.step = AddStep::Method;
                 }
             });
         }
@@ -2426,16 +2651,14 @@ fn render_edit_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut EditModalStat
     );
 
     if let Some(err) = &st.error {
-        ui.label(RichText::new(err).small().color(p.danger));
+        ui.add_space(6.0);
+        modal_alert(ui, p, TagColor::Error, err, None);
     }
 
-    ui.add_space(10.0);
+    ui.add_space(12.0);
     let mut saved = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui
-            .add(egui::Button::new(RichText::new("保存修改").color(Color32::WHITE)).fill(p.primary))
-            .clicked()
-        {
+        if ant_button(ui, p, "保存修改", BtnKind::Primary, BtnSize::Middle, None).clicked() {
             if st.refresh_token.trim().is_empty() {
                 st.error = Some("RefreshToken 不能为空".to_string());
                 return;
@@ -2461,10 +2684,10 @@ fn render_edit_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut EditModalStat
 fn render_import_file_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut ImportFileState) {
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(
-                !st.runner.running,
-                egui::Button::new(RichText::new("选择文件 (支持多选)").color(Color32::WHITE)).fill(p.primary),
-            )
+            .add_enabled_ui(!st.runner.running, |ui| {
+                ant_button(ui, p, "选择文件 (支持多选)", BtnKind::Primary, BtnSize::Middle, Some(Icon::Folder))
+            })
+            .inner
             .clicked()
         {
             if let Some(paths) = rfd::FileDialog::new()
@@ -2528,10 +2751,11 @@ fn render_import_file_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Import
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&f.name).strong());
                             ui.label(RichText::new(format_bytes(f.bytes)).small().color(p.text_muted));
-                            badge_pill(
+                            let _ = ant_tag(
                                 ui,
+                                p,
                                 &f.kind_label,
-                                if f.error.is_some() { p.danger } else { p.info },
+                                if f.error.is_some() { TagColor::Error } else { TagColor::Processing },
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if !st.runner.running && ui.small_button("移除").clicked() {
@@ -2573,14 +2797,17 @@ fn render_import_file_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Import
         } else {
             let can_go = total_items > 0 || total_full > 0;
             if ui
-                .add_enabled(
-                    can_go,
-                    egui::Button::new(
-                        RichText::new(format!("开始导入 ({} 项)", total_items + total_full))
-                            .color(Color32::WHITE),
+                .add_enabled_ui(can_go, |ui| {
+                    ant_button(
+                        ui,
+                        p,
+                        &format!("开始导入 ({} 项)", total_items + total_full),
+                        BtnKind::Primary,
+                        BtnSize::Middle,
+                        None,
                     )
-                    .fill(p.primary),
-                )
+                })
+                .inner
                 .clicked()
             {
                 let mut full_merged = 0usize;
@@ -2624,23 +2851,23 @@ fn render_import_text_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Import
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         if full_cnt > 0 {
-            badge_pill(ui, &format!("识别完整备份: {full_cnt} 个"), p.info);
+            let _ = ant_tag(ui, p, &format!("识别完整备份: {full_cnt} 个"), TagColor::Processing);
         }
         if item_cnt > 0 {
-            badge_pill(ui, &format!("识别凭据条目: {item_cnt} 条"), p.primary);
+            let _ = ant_tag(ui, p, &format!("识别凭据条目: {item_cnt} 条"), TagColor::Purple);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if st.runner.running {
-                if ui.button("停止导入").clicked() {
+                if ant_button(ui, p, "停止导入", BtnKind::Danger, BtnSize::Middle, None).clicked() {
                     st.runner.cancel.store(true, Ordering::Relaxed);
                 }
             } else {
                 let can_go = full_cnt > 0 || item_cnt > 0;
                 if ui
-                    .add_enabled(
-                        can_go,
-                        egui::Button::new(RichText::new("开始导入").color(Color32::WHITE)).fill(p.primary),
-                    )
+                    .add_enabled_ui(can_go, |ui| {
+                        ant_button(ui, p, "开始导入", BtnKind::Primary, BtnSize::Middle, None)
+                    })
+                    .inner
                     .clicked()
                 {
                     if let Some(accs) = parsed.full_accounts {
@@ -2779,11 +3006,17 @@ fn render_export_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut ExportModal
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if st.format != ExportFormat::Clipboard {
             if ui
-                .add_enabled(
-                    !targets.is_empty(),
-                    egui::Button::new(RichText::new(if st.split_zip && targets.len() > 1 { "导出 ZIP" } else { "保存文件" }).color(Color32::WHITE))
-                        .fill(p.primary),
-                )
+                .add_enabled_ui(!targets.is_empty(), |ui| {
+                    ant_button(
+                        ui,
+                        p,
+                        if st.split_zip && targets.len() > 1 { "导出 ZIP" } else { "保存文件" },
+                        BtnKind::Primary,
+                        BtnSize::Middle,
+                        None,
+                    )
+                })
+                .inner
                 .clicked()
             {
                 if st.split_zip && targets.len() > 1 {
@@ -2841,104 +3074,202 @@ fn render_export_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut ExportModal
     done
 }
 
-fn render_test_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut AccountTestState) {
+fn render_test_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut AccountTestState) -> bool {
+    let store = get_account_data_arc();
+    let settings = get_settings();
+    let account_label = store
+        .accounts
+        .iter()
+        .find(|a| a.id == st.account_id)
+        .map(|a| display_email(&a.email, settings.privacy_mode))
+        .unwrap_or_else(|| st.account_id.clone());
+
+    modal_alert(
+        ui,
+        p,
+        TagColor::Processing,
+        &format!("当前账号：{account_label}"),
+        None,
+    );
+    ui.add_space(12.0);
+
     if st.loading_models {
-        ui.horizontal(|ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(48.0);
             ui.spinner();
-            ui.label("正在加载可用模型列表…");
+            ui.add_space(8.0);
+            ui.label(RichText::new("正在拉取该账号可用的模型…").size(13.0).color(p.text_muted));
+            ui.add_space(48.0);
         });
-    } else if let Some(err) = st.models_error.clone() {
-        let mut retry_models = false;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("模型加载失败: {err}")).small().color(p.danger));
-            if ui.small_button("重试").clicked() {
-                retry_models = true;
-            }
-        });
-        if retry_models {
-            st.load_models();
-        }
-    } else {
-        ui.horizontal(|ui| {
-            ui.label("搜索模型:");
-            ui.add(
-                egui::TextEdit::singleline(&mut st.model_search)
-                    .desired_width(140.0)
-                    .hint_text("过滤模型…"),
-            );
-            let needle = st.model_search.trim().to_lowercase();
-            let filtered_models: Vec<KiroModelInfo> = st
-                .models
-                .iter()
-                .filter(|m| {
-                    needle.is_empty()
-                        || m.model_id.to_lowercase().contains(&needle)
-                        || m.model_name
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_lowercase()
-                            .contains(&needle)
-                })
-                .cloned()
-                .collect();
-
-            let mut changed_model: Option<KiroModelInfo> = None;
-            egui::ComboBox::from_id_salt(Id::NULL.with("acc_test_model_cb"))
-                .selected_text(if st.selected_model_id.is_empty() {
-                    "选择模型"
-                } else {
-                    &st.selected_model_id
-                })
-                .width(240.0)
-                .show_ui(ui, |ui| {
-                    for m in &filtered_models {
-                        let lbl = match &m.model_name {
-                            Some(n) if n != &m.model_id => format!("{n} ({})", m.model_id),
-                            _ => m.model_id.clone(),
-                        };
-                        if ui
-                            .selectable_value(&mut st.selected_model_id, m.model_id.clone(), lbl)
-                            .clicked()
-                        {
-                            changed_model = Some(m.clone());
-                        }
-                    }
-                });
-            if let Some(m) = changed_model {
-                st.sync_effort_default(&m);
-            }
-
-            if let Some(eff) = st
-                .models
-                .iter()
-                .find(|m| m.model_id == st.selected_model_id)
-                .and_then(|m| m.effort.clone())
-            {
-                egui::ComboBox::from_id_salt(Id::NULL.with("acc_test_effort_cb"))
-                    .selected_text(&st.selected_effort)
-                    .width(90.0)
-                    .show_ui(ui, |ui| {
-                        for opt in &eff.options {
-                            ui.selectable_value(&mut st.selected_effort, opt.clone(), opt);
-                        }
-                    });
-            }
-        });
+        return false;
     }
 
-    ui.add_space(6.0);
-    ui.label("测试提示词:");
+    if let Some(err) = st.models_error.clone() {
+        modal_alert(ui, p, TagColor::Error, "模型列表拉取失败", Some(&err));
+        ui.add_space(12.0);
+        let mut close_now = false;
+        let mut retry = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ant_button(ui, p, "重试", BtnKind::Primary, BtnSize::Middle, Some(Icon::Refresh)).clicked() {
+                retry = true;
+            }
+            if ant_button(ui, p, "关闭", BtnKind::Default, BtnSize::Middle, None).clicked() {
+                close_now = true;
+            }
+        });
+        if retry {
+            st.load_models();
+        }
+        return close_now;
+    }
+
+    ui.label(RichText::new(format!("模型（{}个）", st.models.len())).size(13.0).color(p.text_primary));
+    ui.add_space(4.0);
+    let mut reload_models = false;
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut st.model_search)
+                .desired_width(130.0)
+                .hint_text("搜索模型…"),
+        );
+        let needle = st.model_search.trim().to_lowercase();
+        let filtered_models: Vec<KiroModelInfo> = st
+            .models
+            .iter()
+            .filter(|m| {
+                needle.is_empty()
+                    || m.model_id.to_lowercase().contains(&needle)
+                    || m.model_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&needle)
+            })
+            .cloned()
+            .collect();
+
+        let selected_label = st
+            .models
+            .iter()
+            .find(|m| m.model_id == st.selected_model_id)
+            .map(|m| match &m.model_name {
+                Some(n) if n != &m.model_id => format!("{n} ({})", m.model_id),
+                _ => m.model_id.clone(),
+            })
+            .unwrap_or_else(|| "选择模型".to_string());
+
+        let mut changed_model: Option<KiroModelInfo> = None;
+        egui::ComboBox::from_id_salt(Id::NULL.with("acc_test_model_cb"))
+            .selected_text(selected_label)
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for m in &filtered_models {
+                    let lbl = match &m.model_name {
+                        Some(n) if n != &m.model_id => format!("{n} ({})", m.model_id),
+                        _ => m.model_id.clone(),
+                    };
+                    if ui
+                        .selectable_value(&mut st.selected_model_id, m.model_id.clone(), lbl)
+                        .clicked()
+                    {
+                        changed_model = Some(m.clone());
+                    }
+                }
+            });
+        if let Some(m) = changed_model {
+            st.sync_effort_default(&m);
+        }
+
+        if let Some(eff) = st
+            .models
+            .iter()
+            .find(|m| m.model_id == st.selected_model_id)
+            .and_then(|m| m.effort.clone())
+        {
+            egui::ComboBox::from_id_salt(Id::NULL.with("acc_test_effort_cb"))
+                .selected_text(&st.selected_effort)
+                .width(86.0)
+                .show_ui(ui, |ui| {
+                    for opt in &eff.options {
+                        ui.selectable_value(&mut st.selected_effort, opt.clone(), opt);
+                    }
+                });
+        }
+
+        if ui
+            .add_enabled_ui(!st.running, |ui| {
+                ant_button(ui, p, "", BtnKind::Default, BtnSize::Middle, Some(Icon::Refresh))
+            })
+            .inner
+            .on_hover_text("重新从 Kiro 官方拉取模型列表")
+            .clicked()
+        {
+            reload_models = true;
+        }
+    });
+    if reload_models {
+        st.load_models();
+    }
+
+    ui.add_space(10.0);
+    ui.label(RichText::new("发送内容").size(13.0).color(p.text_primary));
+    ui.add_space(4.0);
     ui.add(
         egui::TextEdit::multiline(&mut st.prompt)
             .desired_rows(3)
             .desired_width(f32::INFINITY),
     );
 
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.add_space(10.0);
+    Frame::new()
+        .fill(p.bg_card)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt(Id::NULL.with("acc_test_output"))
+                .max_height(170.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if st.stream_output.is_empty() {
+                        let hint = if st.running {
+                            "等待模型返回…"
+                        } else {
+                            "点击「开始测试」后这里会实时显示流式回复"
+                        };
+                        ui.label(RichText::new(hint).size(12.5).color(p.text_muted));
+                    } else {
+                        ui.label(RichText::new(&st.stream_output).size(13.0).color(p.text_primary));
+                    }
+                });
+        });
+
+    if let Some(res) = &st.result {
+        ui.add_space(10.0);
+        let summary = format!(
+            "账号可用：{} · 首字 {} ms · 总耗时 {} ms · 共 {} 字",
+            res.endpoint,
+            res.first_byte_ms,
+            res.total_ms,
+            res.text.chars().count()
+        );
+        let detail = res
+            .thinking_chars
+            .filter(|&c| c > 0)
+            .map(|c| format!("含思考过程 {c} 字"));
+        modal_alert(ui, p, TagColor::Success, &summary, detail.as_deref());
+    } else if let Some(err) = &st.error {
+        ui.add_space(10.0);
+        modal_alert(ui, p, TagColor::Error, err, None);
+    }
+
+    ui.add_space(14.0);
+    let mut close_now = false;
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if st.running {
-            ui.spinner();
-            if ui.button("停止生成").clicked() {
+            if ant_button(ui, p, "中止", BtnKind::Danger, BtnSize::Middle, None).clicked() {
                 if let Some(tok) = &st.cancel_token {
                     tok.cancel();
                 }
@@ -2946,55 +3277,30 @@ fn render_test_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut AccountTestSt
         } else {
             let can_run = !st.selected_model_id.is_empty() && !st.prompt.trim().is_empty();
             if ui
-                .add_enabled(
-                    can_run,
-                    egui::Button::new(RichText::new("开始对话测活").color(Color32::WHITE)).fill(p.primary),
-                )
+                .add_enabled_ui(can_run, |ui| {
+                    ant_button(ui, p, "开始测试", BtnKind::Primary, BtnSize::Middle, Some(Icon::Zap))
+                })
+                .inner
                 .clicked()
             {
                 st.start_test();
             }
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if st.raw_trace.is_some() && ui.button("查看完整响应").clicked() {
-                st.show_raw_modal = true;
-            }
-        });
-    });
-
-    if let Some(res) = &st.result {
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            badge_pill(ui, &res.endpoint, p.info);
-            badge_pill(ui, &format!("首字 {}ms", res.first_byte_ms), p.success);
-            badge_pill(ui, &format!("总耗时 {}ms", res.total_ms), p.primary);
-            badge_pill(ui, &format!("{} 字", res.text.chars().count()), p.text_muted);
-            if let Some(tc) = res.thinking_chars {
-                if tc > 0 {
-                    badge_pill(ui, &format!("思考 {tc} 字"), p.warning);
+        if ant_button(ui, p, "关闭", BtnKind::Default, BtnSize::Middle, None).clicked() {
+            if st.running {
+                if let Some(tok) = &st.cancel_token {
+                    tok.cancel();
                 }
             }
-        });
-    }
-    if let Some(err) = &st.error {
-        ui.add_space(4.0);
-        ui.label(RichText::new(err).small().color(p.danger));
-    }
-
-    ui.add_space(6.0);
-    section_card(ui, p, |ui| {
-        egui::ScrollArea::vertical()
-            .id_salt(Id::NULL.with("acc_test_output"))
-            .max_height(180.0)
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                if st.stream_output.is_empty() {
-                    ui.label(RichText::new("等待输出…").small().color(p.text_muted));
-                } else {
-                    ui.label(&st.stream_output);
-                }
-            });
+            close_now = true;
+        }
+        if st.raw_trace.is_some()
+            && ant_button(ui, p, "查看完整响应", BtnKind::Default, BtnSize::Middle, None).clicked()
+        {
+            st.show_raw_modal = true;
+        }
     });
+    close_now
 }
 
 fn render_raw_trace_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut AccountTestState) {
@@ -3031,15 +3337,16 @@ fn render_raw_trace_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut AccountT
                 section_card(ui, p, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(format!("Attempt #{}", idx + 1)).strong());
-                        badge_pill(
+                        let _ = ant_tag(
                             ui,
+                            p,
                             &att.outcome,
-                            if att.outcome == "success" { p.success } else { p.danger },
+                            if att.outcome == "success" { TagColor::Success } else { TagColor::Error },
                         );
                         if let Some(code) = att.status {
-                            badge_pill(ui, &format!("HTTP {code}"), p.info);
+                            let _ = ant_tag(ui, p, &format!("HTTP {code}"), TagColor::Processing);
                         }
-                        badge_pill(ui, &format!("{}ms", att.duration_ms), p.text_muted);
+                        let _ = ant_tag(ui, p, &format!("{}ms", att.duration_ms), TagColor::Default);
                     });
                     ui.label(RichText::new(&att.url).small().monospace());
                     if let Some(err) = &att.error {
@@ -3132,11 +3439,17 @@ fn render_create_api_key_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Cre
         ui.label("Key 名称:");
         ui.add(egui::TextEdit::singleline(&mut st.label).desired_width(200.0));
         if ui
-            .add_enabled(
-                !st.creating && !st.label.trim().is_empty(),
-                egui::Button::new(RichText::new(if st.creating { "生成中…" } else { "生成 API Key" }).color(Color32::WHITE))
-                    .fill(p.primary),
-            )
+            .add_enabled_ui(!st.creating && !st.label.trim().is_empty(), |ui| {
+                ant_button(
+                    ui,
+                    p,
+                    if st.creating { "生成中…" } else { "生成 API Key" },
+                    BtnKind::Primary,
+                    BtnSize::Middle,
+                    Some(Icon::Key),
+                )
+            })
+            .inner
             .clicked()
         {
             st.creating = true;
@@ -3238,10 +3551,10 @@ fn render_batch_create_api_key_modal(
                 st.cancel.store(true, Ordering::Relaxed);
             }
         } else if ui
-            .add_enabled(
-                !st.label.trim().is_empty(),
-                egui::Button::new(RichText::new("开始生成").color(Color32::WHITE)).fill(p.primary),
-            )
+            .add_enabled_ui(!st.label.trim().is_empty(), |ui| {
+                ant_button(ui, p, "开始生成", BtnKind::Primary, BtnSize::Middle, Some(Icon::Key))
+            })
+            .inner
             .clicked()
         {
             st.start();
@@ -3282,10 +3595,10 @@ fn render_batch_create_api_key_modal(
         let err_cnt = st.rows.len() - ok_cnt;
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            badge_pill(ui, &format!("进度 {}/{}", st.done, st.account_ids.len()), p.info);
-            badge_pill(ui, &format!("成功 {ok_cnt}"), p.success);
+            let _ = ant_tag(ui, p, &format!("进度 {}/{}", st.done, st.account_ids.len()), TagColor::Processing);
+            let _ = ant_tag(ui, p, &format!("成功 {ok_cnt}"), TagColor::Success);
             if err_cnt > 0 {
-                badge_pill(ui, &format!("失败 {err_cnt}"), p.danger);
+                let _ = ant_tag(ui, p, &format!("失败 {err_cnt}"), TagColor::Error);
             }
             if ok_cnt > 0 && ui.small_button("复制全部 Key").clicked() {
                 let txt: Vec<String> = st.rows.iter().filter(|r| r.ok).map(|r| r.api_key.clone()).collect();
@@ -3348,15 +3661,15 @@ fn render_batch_create_api_key_modal(
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&r.email).strong());
                             if r.ok {
-                                badge_pill(ui, "成功", p.success);
+                                let _ = ant_tag(ui, p, "成功", TagColor::Success);
                                 ui.label(RichText::new(mask_key(&r.api_key)).small().monospace());
-                                if ui.small_button("复制").clicked() {
+                                if ant_button(ui, p, "复制", BtnKind::Link, BtnSize::Small, Some(Icon::Copy)).clicked() {
                                     let _ = copy_to_clipboard(&r.api_key);
                                     st.saved_or_copied = true;
                                     toast("success", "已复制 API Key");
                                 }
                             } else {
-                                badge_pill(ui, "失败", p.danger);
+                                let _ = ant_tag(ui, p, "失败", TagColor::Error);
                                 if let Some(err) = &r.error {
                                     ui.label(RichText::new(err).small().color(p.danger));
                                 }
@@ -3427,11 +3740,10 @@ fn render_subscription_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Subsc
                 ui.add_space(4.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
-                        .add_enabled(
-                            !st.creating,
-                            egui::Button::new(RichText::new("订阅此方案").color(Color32::WHITE))
-                                .fill(p.primary),
-                        )
+                        .add_enabled_ui(!st.creating, |ui| {
+                            ant_button(ui, p, "订阅此方案", BtnKind::Primary, BtnSize::Middle, None)
+                        })
+                        .inner
                         .clicked()
                     {
                         st.creating = true;
@@ -3515,10 +3827,10 @@ fn render_batch_subscription_modal(
                 st.cancel.store(true, Ordering::Relaxed);
             }
         } else if ui
-            .add_enabled(
-                !st.selected_plan_type.is_empty(),
-                egui::Button::new(RichText::new("批量生成结账链接").color(Color32::WHITE)).fill(p.primary),
-            )
+            .add_enabled_ui(!st.selected_plan_type.is_empty(), |ui| {
+                ant_button(ui, p, "批量生成结账链接", BtnKind::Primary, BtnSize::Middle, None)
+            })
+            .inner
             .clicked()
         {
             st.start();
@@ -3529,8 +3841,8 @@ fn render_batch_subscription_modal(
         let ok_cnt = st.rows.iter().filter(|r| r.ok).count();
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            badge_pill(ui, &format!("进度 {}/{}", st.done, st.account_ids.len()), p.info);
-            badge_pill(ui, &format!("成功 {ok_cnt}"), p.success);
+            let _ = ant_tag(ui, p, &format!("进度 {}/{}", st.done, st.account_ids.len()), TagColor::Processing);
+            let _ = ant_tag(ui, p, &format!("成功 {ok_cnt}"), TagColor::Success);
             if ok_cnt > 0 && !st.running {
                 if ui.small_button("导出 TXT").clicked() {
                     let txt: String = st
@@ -3594,19 +3906,19 @@ fn render_batch_subscription_modal(
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&r.email).strong());
                             if r.ok {
-                                badge_pill(ui, "成功", p.success);
-                                if ui.small_button("复制").clicked() {
+                                let _ = ant_tag(ui, p, "成功", TagColor::Success);
+                                if ant_button(ui, p, "复制", BtnKind::Link, BtnSize::Small, None).clicked() {
                                     let _ = copy_to_clipboard(&r.url);
                                     toast("success", "已复制链接");
                                 }
-                                if ui.small_button("打开").clicked() {
+                                if ant_button(ui, p, "打开", BtnKind::Link, BtnSize::Small, None).clicked() {
                                     let u = r.url.clone();
                                     spawn(async move {
                                         let _ = open_url(&u, None).await;
                                     });
                                 }
                             } else {
-                                badge_pill(ui, "失败", p.danger);
+                                let _ = ant_tag(ui, p, "失败", TagColor::Error);
                                 if let Some(err) = &r.error {
                                     ui.label(RichText::new(err).small().color(p.danger));
                                 }
@@ -3626,18 +3938,27 @@ fn render_usage_history_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Usag
     let mut want_refresh = false;
 
     ui.horizontal_wrapped(|ui| {
-        badge_pill(ui, &format!("记录 {} 条", st.entries.len()), p.info);
+        let _ = ant_tag(ui, p, &format!("记录 {} 条", st.entries.len()), TagColor::Processing);
         if let Some(ref l) = latest {
-            badge_pill(
+            let c = if l.percent_used >= 0.9 {
+                TagColor::Error
+            } else if l.percent_used >= 0.7 {
+                TagColor::Warning
+            } else {
+                TagColor::Success
+            };
+            let _ = ant_tag(
                 ui,
+                p,
                 &format!("最新 {}", format_credits_pair(Some(l.current), Some(l.limit), precision, true)),
-                usage_color(l.percent_used),
+                c,
             );
         }
-        badge_pill(
+        let _ = ant_tag(
             ui,
+            p,
             &format!("累计增量 {}", format_credits(Some(total_delta), precision)),
-            p.primary,
+            TagColor::Purple,
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
@@ -3782,8 +4103,8 @@ fn render_batch_models_modal(
                 st.cancel.store(true, Ordering::Relaxed);
             }
         } else {
-            badge_pill(ui, &format!("完成 {}/{}", st.done, st.account_ids.len()), p.info);
-            if ui.small_button("重新查询").clicked() {
+            let _ = ant_tag(ui, p, &format!("完成 {}/{}", st.done, st.account_ids.len()), TagColor::Processing);
+            if ant_button(ui, p, "重新查询", BtnKind::Default, BtnSize::Small, Some(Icon::Refresh)).clicked() {
                 st.start();
             }
         }
@@ -3922,9 +4243,9 @@ fn render_batch_models_modal(
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&r.email).strong());
                         if r.ok {
-                            badge_pill(ui, &format!("{} 个模型", r.models.len()), p.success);
+                            let _ = ant_tag(ui, p, &format!("{} 个模型", r.models.len()), TagColor::Success);
                         } else {
-                            badge_pill(ui, "失败", p.danger);
+                            let _ = ant_tag(ui, p, "失败", TagColor::Error);
                         }
                     });
                     if r.ok {
@@ -3955,14 +4276,11 @@ fn render_batch_note_modal(
     ui.add_space(10.0);
     let mut done = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui
-            .add(egui::Button::new(RichText::new("应用备注").color(Color32::WHITE)).fill(p.primary))
-            .clicked()
-        {
+        if ant_button(ui, p, "应用备注", BtnKind::Primary, BtnSize::Middle, None).clicked() {
             apply_batch_note(account_ids, (!note.trim().is_empty()).then(|| note.trim().to_string()));
             done = true;
         }
-        if ui.button("清空备注").clicked() {
+        if ant_button(ui, p, "清空备注", BtnKind::Default, BtnSize::Middle, None).clicked() {
             apply_batch_note(account_ids, None);
             done = true;
         }
@@ -4011,14 +4329,11 @@ fn render_batch_query_modal(ui: &mut egui::Ui, p: &ThemePalette, text: &mut Stri
     ui.add_space(8.0);
     let mut done = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui
-            .add(egui::Button::new(RichText::new("应用筛选").color(Color32::WHITE)).fill(p.primary))
-            .clicked()
-        {
+        if ant_button(ui, p, "应用筛选", BtnKind::Primary, BtnSize::Middle, None).clicked() {
             set_pending_batch_query(lines);
             done = true;
         }
-        if ui.button("清空条件").clicked() {
+        if ant_button(ui, p, "清空条件", BtnKind::Default, BtnSize::Middle, None).clicked() {
             set_pending_batch_query(Vec::new());
             done = true;
         }
@@ -4034,10 +4349,10 @@ fn render_group_manage_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Group
                 .hint_text("新分组名称…"),
         );
         if ui
-            .add_enabled(
-                !st.new_name.trim().is_empty(),
-                egui::Button::new(RichText::new("+ 新建分组").color(Color32::WHITE)).fill(p.primary),
-            )
+            .add_enabled_ui(!st.new_name.trim().is_empty(), |ui| {
+                ant_button(ui, p, "新建分组", BtnKind::Primary, BtnSize::Middle, Some(Icon::Plus))
+            })
+            .inner
             .clicked()
         {
             let mut store = get_account_data();
@@ -4110,8 +4425,8 @@ fn render_group_manage_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Group
                                 st.renaming_id = None;
                             }
                         } else {
-                            ui.label(RichText::new(&g.name).strong());
-                            badge_pill(ui, &format!("{member_count} 个账号"), p.info);
+                            ui.label(strong(&g.name, 13.5));
+                            let _ = ant_tag(ui, p, &format!("{member_count} 个账号"), TagColor::Processing);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button(RichText::new("删除").color(p.danger)).clicked() {
                                     delete_groups(std::slice::from_ref(&g.id));
@@ -4206,10 +4521,7 @@ fn render_group_picker_modal(
     ui.add_space(10.0);
     let mut done = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui
-            .add(egui::Button::new(RichText::new("应用分组").color(Color32::WHITE)).fill(p.primary))
-            .clicked()
-        {
+        if ant_button(ui, p, "应用分组", BtnKind::Primary, BtnSize::Middle, None).clicked() {
             let target_ids: HashSet<&str> = st.account_ids.iter().map(String::as_str).collect();
             let chosen: Vec<String> = st.selected_groups.iter().cloned().collect();
             let mut s = get_account_data();
@@ -4257,9 +4569,9 @@ fn render_model_list_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut ModelLi
     }
 
     ui.horizontal(|ui| {
-        badge_pill(ui, &format!("共 {} 个模型", st.models.len()), p.info);
+        let _ = ant_tag(ui, p, &format!("共 {} 个模型", st.models.len()), TagColor::Processing);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("刷新").clicked() {
+            if ant_button(ui, p, "刷新", BtnKind::Default, BtnSize::Small, Some(Icon::Refresh)).clicked() {
                 st.load();
             }
         });
@@ -4277,18 +4589,19 @@ fn render_model_list_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut ModelLi
                         ui.label(RichText::new(&m.model_id).small().monospace().color(p.text_muted));
                         if m.rate.is_some() {
                             let r_col = match m.rate.unwrap_or(1.0) {
-                                r if r >= 2.0 => p.warning,
-                                r if r <= 0.5 => p.success,
-                                _ => p.info,
+                                r if r >= 2.0 => TagColor::Warning,
+                                r if r <= 0.5 => TagColor::Success,
+                                _ => TagColor::Processing,
                             };
-                            badge_pill(
+                            let _ = ant_tag(
                                 ui,
+                                p,
                                 &format!("{} {}", format_rate(m.rate), m.rate_unit.as_deref().unwrap_or("")),
                                 r_col,
                             );
                         }
                         if m.prompt_caching == Some(true) {
-                            badge_pill(ui, "缓存", p.primary);
+                            let _ = ant_tag(ui, p, "缓存", TagColor::Purple);
                         }
                     });
                     if let Some(desc) = m.description.as_deref().filter(|s| !s.is_empty()) {

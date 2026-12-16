@@ -1,4 +1,4 @@
-// 主页视图：问候横幅、5 项总览卡片、双栏额度统计、3 端当前使用卡片（IDE / CLI / API Key 网关）
+// 主页视图：问候横幅、5 项凭据统计卡、双栏额度统计、当前使用（IDE / CLI / 网关 API Key）
 use crate::events::{toast, AppEvent};
 use crate::kiro::auth::read_kiro_auth_token;
 use crate::kiro::cli_auth::read_kiro_cli_active;
@@ -7,27 +7,36 @@ use crate::store::{
     get_account_data, get_account_data_arc, get_key_data, get_settings, set_account_data,
 };
 use crate::types::{
-    is_account_trashed, is_key_trashed, Account, AppSettings, KeyEntry, KiroCliActive,
+    is_account_trashed, is_key_trashed, Account, AccountGroup, AppSettings, KeyEntry, KiroCliActive,
 };
 use crate::ui::helpers::{
-    display_key, format_checked_at, format_countdown, format_credits, format_credits_pair,
-    idp_badge, key_status_badge, key_status_of, status_badge, subscription_badge, token_life_label,
-    usage_color,
+    display_email, display_key, display_name, display_note, format_checked_at,
+    format_credits_grouped, format_credits_pair, format_full_datetime, idp_badge, key_status_badge,
+    key_status_of, status_badge, subscription_badge, usage_color,
 };
-use crate::ui::icons::{draw_icon, icon_badge, Icon};
-use crate::ui::theme::ThemePalette;
+use crate::ui::icons::{draw_icon, Icon};
+use crate::ui::modals::key_modals::region_label;
+use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::views::accounts::{
-    account_display_email, account_display_title, render_segmented_bar, request_filter_reset,
-    AccountLoginDrawerState,
+    account_display_email, account_display_note, privacy_enabled_for, render_segmented_bar,
+    request_filter_reset, AccountLoginDrawerState,
 };
 use crate::ui::views::context::{AppRoute, UiAction, UiShared};
 use crate::ui::widgets::{
-    badge_pill, card_shadow, quota_bar, section_card, section_header, stat_tile_clickable,
-    status_dot_pill,
+    ant_button, ant_tag, hover_shadow, section_card, strong, BtnKind, BtnSize,
 };
+use crate::utils::now_ms;
 use chrono::Timelike;
-use egui::{pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Stroke};
+use egui::{
+    pos2, vec2, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Shadow,
+    Stroke, Vec2,
+};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
+
+static APP_LOGO_PNG: &[u8] = include_bytes!("../../../resources/tray/app.png");
+
+const APP_TAGLINE: &str = "Kiro 多账号 / APIKey管理 · 快捷登录 Kiro IDE / CLI / Crew · 本地反代与客户端接入 · 本地网关与调用统计 · 自动刷新密钥/积分 · 常用工具 · 内置隐私浏览器 · 托盘常驻";
 
 struct DetectOutcome {
     manual: bool,
@@ -40,21 +49,10 @@ struct QuotaAggregate {
     valid_count: usize,
     total_limit: f64,
     total_used: f64,
-    has_over: bool,
-}
-
-impl QuotaAggregate {
-    fn available(&self) -> f64 {
-        (self.total_limit - self.total_used).max(0.0)
-    }
-
-    fn percent(&self) -> f64 {
-        if self.total_limit > 0.0 {
-            (self.total_used / self.total_limit * 100.0).clamp(0.0, 100.0)
-        } else {
-            0.0
-        }
-    }
+    available: f64,
+    excess: f64,
+    percent_used: f64,
+    over_quota_count: usize,
 }
 
 #[derive(Default)]
@@ -64,6 +62,8 @@ pub struct HomeViewState {
     cli_external: Option<KiroCliActive>,
     detect_queue: Arc<Mutex<Option<DetectOutcome>>>,
     drawer: AccountLoginDrawerState,
+    logo_tex: Option<egui::TextureHandle>,
+    logo_loaded: bool,
 }
 
 impl HomeViewState {
@@ -71,6 +71,19 @@ impl HomeViewState {
         if matches!(event, AppEvent::AccountsChanged) {
             // 账号变更后会在下帧从 Store 自动读取最新状态
         }
+    }
+
+    fn ensure_logo(&mut self, ctx: &egui::Context) {
+        if self.logo_loaded {
+            return;
+        }
+        self.logo_loaded = true;
+        self.logo_tex = image::load_from_memory(APP_LOGO_PNG).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let ci = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture("home_kiro_logo", ci, egui::TextureOptions::LINEAR)
+        });
     }
 
     fn trigger_detect(&mut self, manual: bool) {
@@ -176,6 +189,7 @@ impl HomeViewState {
             self.initialized = true;
             self.trigger_detect(false);
         }
+        self.ensure_logo(ui.ctx());
         self.poll_detect();
         self.drawer.poll_async();
 
@@ -195,22 +209,22 @@ impl HomeViewState {
             .filter(|k| !is_key_trashed(k))
             .collect();
 
-        // 1. 问候横幅
-        self.render_greeting_banner(ui, p, active_accounts.len(), active_keys.len());
+        // 1. 欢迎横幅
+        self.render_greeting_banner(ui, p);
         ui.add_space(12.0);
 
-        // 2. 5 项统计卡片
+        // 2. 5 项凭据统计卡片
         let normal_acc = active_accounts
             .iter()
             .filter(|a| a.status == "active")
             .count();
         let abnormal_acc = active_accounts
             .iter()
-            .filter(|a| matches!(a.status.as_str(), "error" | "banned" | "expired"))
+            .filter(|a| matches!(a.status.as_str(), "error" | "banned"))
             .count();
         let normal_key = active_keys
             .iter()
-            .filter(|k| key_status_of(k) == "active")
+            .filter(|k| key_status_of(k) == "normal")
             .count();
         let abnormal_key = active_keys
             .iter()
@@ -221,279 +235,417 @@ impl HomeViewState {
         let total_normal = normal_acc + normal_key;
         let total_abnormal = abnormal_acc + abnormal_key;
 
+        let purple = Color32::from_rgb(0x72, 0x2e, 0xd1);
+        let cyan = Color32::from_rgb(0x13, 0xc2, 0xc2);
+
         ui.columns(5, |cols| {
-            stat_tile_clickable(
+            render_stat_card(
                 &mut cols[0],
                 p,
-                Icon::Activity,
+                "home_stat_total",
+                Icon::Shield,
+                purple,
                 "凭据总数",
-                &total_creds.to_string(),
-                "账号 + API Key",
-                p.primary,
+                total_creds,
                 false,
             );
 
-            if stat_tile_clickable(
+            if render_stat_card(
                 &mut cols[1],
                 p,
+                "home_stat_accounts",
                 Icon::Users,
-                "账号数",
-                &active_accounts.len().to_string(),
-                "查看全部账号 →",
                 p.info,
+                "账号数",
+                active_accounts.len(),
                 true,
             ) {
                 request_filter_reset();
                 shared.push(UiAction::Navigate(AppRoute::Accounts));
             }
 
-            if stat_tile_clickable(
+            if render_stat_card(
                 &mut cols[2],
                 p,
+                "home_stat_keys",
                 Icon::Key,
+                cyan,
                 "API Key 数",
-                &active_keys.len().to_string(),
-                "进入 Key 管理 →",
-                p.primary,
+                active_keys.len(),
                 true,
             ) {
                 shared.push(UiAction::Navigate(AppRoute::Keys));
             }
 
-            stat_tile_clickable(
+            render_stat_card(
                 &mut cols[3],
                 p,
+                "home_stat_normal",
                 Icon::Check,
-                "正常",
-                &total_normal.to_string(),
-                &format!("账号 {normal_acc} · Key {normal_key}"),
                 p.success,
+                "正常",
+                total_normal,
                 false,
             );
-            stat_tile_clickable(
+
+            render_stat_card(
                 &mut cols[4],
                 p,
+                "home_stat_abnormal",
                 Icon::AlertTriangle,
+                p.danger,
                 "异常",
-                &total_abnormal.to_string(),
-                &format!("账号 {abnormal_acc} · Key {abnormal_key}"),
-                if total_abnormal > 0 { p.danger } else { p.text_muted },
+                total_abnormal,
                 false,
             );
         });
 
-        // 3. 双栏额度统计（账户 & API Key）
+        // 3. 双栏额度统计（账户与 API Key 左右排列，两边都没有数据时整行不显示）
         let acc_quota = aggregate_account_quota(&active_accounts);
         let key_quota = aggregate_key_quota(&active_keys);
         if acc_quota.valid_count > 0 || key_quota.valid_count > 0 {
+            let quota_min_h = if acc_quota.over_quota_count > 0 || key_quota.over_quota_count > 0
+            {
+                268.0
+            } else {
+                214.0
+            };
             ui.add_space(12.0);
             ui.columns(2, |cols| {
                 render_quota_stats_card(
                     &mut cols[0],
                     p,
                     "账户额度统计",
+                    Icon::Users,
+                    p.info,
+                    "账号",
                     &acc_quota,
                     settings.usage_precision,
+                    quota_min_h,
                 );
                 render_quota_stats_card(
                     &mut cols[1],
                     p,
                     "API Key 额度统计",
+                    Icon::Key,
+                    cyan,
+                    "API Key",
                     &key_quota,
                     settings.usage_precision,
+                    quota_min_h,
                 );
             });
         }
 
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        // 4. 当前使用（IDE / CLI / API Key 网关）
-        ui.horizontal(|ui| {
-            draw_icon(ui, Icon::Zap, 16.0, p.primary);
-            ui.label(
-                RichText::new("当前使用")
-                    .size(16.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let lbl = if self.detecting { "检测中…" } else { "重新检测" };
-                if ui
-                    .add_enabled(!self.detecting, egui::Button::new(lbl))
-                    .clicked()
-                {
-                    self.trigger_detect(true);
-                }
-            });
-        });
-        ui.add_space(8.0);
-
+        // 4. 当前使用（外层分区卡片 + 内部三栏等高卡片）
         let ide_acc = active_accounts.iter().copied().find(|a| a.is_active);
         let cli_acc = active_accounts
             .iter()
             .copied()
             .find(|a| a.is_active_cli == Some(true));
-        let active_key = key_data
-            .active_key_id
-            .as_deref()
-            .and_then(|id| active_keys.iter().copied().find(|k| k.id == id));
+        let gateway_key = if key_data.enabled {
+            key_data
+                .active_key_id
+                .as_deref()
+                .and_then(|id| active_keys.iter().copied().find(|k| k.id == id))
+        } else {
+            None
+        };
 
-        ui.columns(3, |cols| {
-            // Card 1: Kiro IDE
-            if let Some(acc) = ide_acc {
-                let clicked = render_active_account_card(
+        let acc_groups = store.groups.as_deref().unwrap_or(&[]);
+        let key_groups = key_data.groups.as_deref().unwrap_or(&[]);
+
+        section_card(ui, p, |ui| {
+            // 卡片标题栏（左侧图标+标题，右侧重新检测按钮）
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                pastel_icon_box(ui, p, Icon::Zap, p.primary, 24.0, 14.0, 6);
+                ui.label(strong("当前使用", 15.0).color(p.text_primary));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let lbl = if self.detecting { "检测中…" } else { "重新检测" };
+                    let resp = ant_button(
+                        ui,
+                        p,
+                        lbl,
+                        BtnKind::Default,
+                        BtnSize::Small,
+                        Some(Icon::Refresh),
+                    );
+                    if !self.detecting && resp.clicked() {
+                        self.trigger_detect(true);
+                    }
+                });
+            });
+
+            draw_card_head_divider(ui, p);
+            ui.add_space(8.0);
+
+            let card_min_h = 186.0;
+            ui.columns(3, |cols| {
+                // Card 1: Kiro IDE
+                if let Some(acc) = ide_acc {
+                    if render_active_account_card(
+                        &mut cols[0],
+                        p,
+                        "home_active_ide",
+                        "Kiro IDE",
+                        acc,
+                        acc_groups,
+                        &settings,
+                        card_min_h,
+                    ) {
+                        self.drawer.open_detail(acc.id.clone());
+                    }
+                } else if render_empty_active_card(
                     &mut cols[0],
                     p,
                     "Kiro IDE",
-                    acc,
-                    &settings,
-                );
-                if clicked {
-                    self.drawer.open_detail(acc.id.clone());
-                }
-            } else if render_empty_active_card(
-                &mut cols[0],
-                p,
-                "Kiro IDE",
-                "当前未检测到已激活的 Kiro IDE 账号",
-                "前往账户管理切换 →",
-            ) {
-                request_filter_reset();
-                shared.push(UiAction::Navigate(AppRoute::Accounts));
-            }
-
-            // Card 2: Kiro CLI · Crew
-            if let Some(acc) = cli_acc {
-                let clicked = render_active_account_card(
-                    &mut cols[1],
-                    p,
-                    "Kiro CLI · Crew",
-                    acc,
-                    &settings,
-                );
-                if clicked {
-                    self.drawer.open_detail(acc.id.clone());
-                }
-            } else if let Some(ext) = &self.cli_external {
-                if render_external_cli_card(&mut cols[1], p, ext) {
+                    "Kiro IDE 当前登录的不是已管理的账号",
+                    "去账户管理",
+                    card_min_h,
+                ) {
                     request_filter_reset();
                     shared.push(UiAction::Navigate(AppRoute::Accounts));
                 }
-            } else if render_empty_active_card(
-                &mut cols[1],
-                p,
-                "Kiro CLI · Crew",
-                "当前未检测到本机 Kiro CLI 登录凭据",
-                "前往账户管理登录 CLI →",
-            ) {
-                request_filter_reset();
-                shared.push(UiAction::Navigate(AppRoute::Accounts));
-            }
 
-            // Card 3: Kiro API Key (网关)
-            if let Some(key) = active_key {
-                if render_active_key_card(
+                // Card 2: Kiro CLI · Crew
+                if let Some(acc) = cli_acc {
+                    if render_active_account_card(
+                        &mut cols[1],
+                        p,
+                        "home_active_cli",
+                        "Kiro CLI · Crew",
+                        acc,
+                        acc_groups,
+                        &settings,
+                        card_min_h,
+                    ) {
+                        self.drawer.open_detail(acc.id.clone());
+                    }
+                } else if let Some(ext) = &self.cli_external {
+                    if render_external_cli_card(&mut cols[1], p, ext, card_min_h) {
+                        request_filter_reset();
+                        shared.push(UiAction::Navigate(AppRoute::Accounts));
+                    }
+                } else if render_empty_active_card(
+                    &mut cols[1],
+                    p,
+                    "Kiro CLI · Crew",
+                    "Kiro CLI / Crew 未登录已管理的账号",
+                    "去账户管理",
+                    card_min_h,
+                ) {
+                    request_filter_reset();
+                    shared.push(UiAction::Navigate(AppRoute::Accounts));
+                }
+
+                // Card 3: Kiro API Key（网关）
+                if let Some(key) = gateway_key {
+                    if render_active_key_card(
+                        &mut cols[2],
+                        p,
+                        "home_active_key",
+                        key,
+                        key_groups,
+                        &settings,
+                        card_min_h,
+                    ) {
+                        shared.push(UiAction::Navigate(AppRoute::Keys));
+                    }
+                } else if render_empty_active_card(
                     &mut cols[2],
                     p,
-                    key,
-                    key_data.enabled,
-                    &settings,
+                    "Kiro API Key（网关）",
+                    "本地网关未开启，或还没有选中 API Key",
+                    "去 API Key 管理",
+                    card_min_h,
                 ) {
                     shared.push(UiAction::Navigate(AppRoute::Keys));
                 }
-            } else if render_empty_active_card(
-                &mut cols[2],
-                p,
-                "Kiro API Key（网关）",
-                "尚未绑定当前激活的网关 API Key",
-                "前往 API Key 管理激活 →",
-            ) {
-                shared.push(UiAction::Navigate(AppRoute::Keys));
-            }
+            });
         });
 
         // 5. 账号详情抽屉 / 切号弹窗 / 工具检查
         self.drawer.show_overlays(ui.ctx(), shared, &settings, &store);
     }
 
-    fn render_greeting_banner(
-        &self,
-        ui: &mut egui::Ui,
-        p: &ThemePalette,
-        acc_count: usize,
-        key_count: usize,
-    ) {
+    fn render_greeting_banner(&self, ui: &mut egui::Ui, p: &ThemePalette) {
         let hour = chrono::Local::now().hour();
-        let greeting = match hour {
-            5..=11 => "早上好",
-            12..=13 => "中午好",
-            14..=17 => "下午好",
-            18..=22 => "晚上好",
-            _ => "夜深了",
+        let greeting = if hour < 5 {
+            "夜深了"
+        } else if hour < 9 {
+            "早上好"
+        } else if hour < 12 {
+            "上午好"
+        } else if hour < 14 {
+            "中午好"
+        } else if hour < 18 {
+            "下午好"
+        } else {
+            "晚上好"
         };
-        let hero_bg = Color32::from_rgba_unmultiplied(p.primary.r(), p.primary.g(), p.primary.b(), 14);
-        let hero_resp = Frame::new()
+
+        Frame::new()
             .fill(p.bg_card)
-            .stroke(Stroke::new(1.0, p.primary_border))
-            .corner_radius(CornerRadius::same(12))
-            .shadow(card_shadow(p))
-            .inner_margin(Margin::symmetric(18, 16))
+            .stroke(Stroke::new(1.0, p.border))
+            .corner_radius(CornerRadius::same(10))
+            .shadow(Shadow::NONE)
+            .inner_margin(Margin::symmetric(20, 14))
             .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    icon_badge(ui, Icon::Sparkles, p.primary, 40.0);
-                    ui.add_space(6.0);
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    if let Some(ref tex) = self.logo_tex {
+                        ui.add(
+                            egui::Image::new(tex)
+                                .fit_to_exact_size(Vec2::splat(44.0))
+                                .corner_radius(CornerRadius::same(11)),
+                        );
+                    }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.label(
-                            RichText::new(format!("{greeting}，欢迎回到 Kiro Manager Lite"))
-                                .size(19.5)
-                                .strong()
-                                .color(p.text_primary),
+                            strong(format!("{greeting}，欢迎使用 Kiro Manager Lite"), 19.0)
+                                .color(p.primary),
                         );
                         ui.label(
-                            RichText::new(format!(
-                                "统一管理 {acc_count} 个 Kiro 账号与 {key_count} 个 API Key 凭据 · 实时掌握额度与本地反代状态"
-                            ))
-                            .size(12.5)
-                            .color(p.text_muted),
+                            RichText::new(APP_TAGLINE)
+                                .size(12.5)
+                                .color(p.text_muted),
                         );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        badge_pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), p.primary);
-                        badge_pill(ui, "Pure Rust", p.success);
                     });
                 });
             });
-        if ui.is_rect_visible(hero_resp.response.rect) {
-            let wash_w = (hero_resp.response.rect.width() * 0.28).min(240.0);
-            let wash_rect = Rect::from_min_size(
-                hero_resp.response.rect.min,
-                vec2(wash_w, hero_resp.response.rect.height()),
-            );
-            ui.painter()
-                .rect_filled(wash_rect, CornerRadius::same(12), hero_bg);
-        }
     }
+}
+
+fn pastel_icon_box(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: Icon,
+    accent: Color32,
+    box_sz: f32,
+    icon_sz: f32,
+    radius: u8,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(box_sz), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let bg = mix_rgb(p.bg_card, accent, if p.is_dark { 0.16 } else { 0.10 });
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(radius), bg);
+        let ir = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_sz));
+        crate::ui::icons::paint_icon(ui.painter(), ir, icon, accent);
+    }
+}
+
+fn draw_card_head_divider(ui: &mut egui::Ui, p: &ThemePalette) {
+    ui.add_space(6.0);
+    let rect = ui.available_rect_before_wrap();
+    let y = rect.min.y;
+    ui.painter().line_segment(
+        [pos2(rect.min.x - 16.0, y), pos2(rect.max.x + 16.0, y)],
+        Stroke::new(1.0, p.border_secondary),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stat_card(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    id_salt: &str,
+    icon: Icon,
+    icon_color: Color32,
+    label: &str,
+    value: usize,
+    clickable: bool,
+) -> bool {
+    let id = ui.make_persistent_id(id_salt);
+    let hovered = clickable && ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let (fill, stroke, shadow) = if hovered {
+        (
+            mix_rgb(p.bg_card, p.primary, 0.08),
+            Stroke::new(1.0, mix_rgb(p.border, p.primary, 0.32)),
+            hover_shadow(p),
+        )
+    } else {
+        (p.bg_card, Stroke::new(1.0, p.border), Shadow::NONE)
+    };
+
+    let inner = Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(10))
+        .shadow(shadow)
+        .inner_margin(Margin::symmetric(14, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                pastel_icon_box(ui, p, icon, icon_color, 36.0, 17.0, 8);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(label).size(13.0).color(p.text_muted));
+                    ui.label(strong(value.to_string(), 20.0).color(p.text_primary));
+                });
+            });
+        });
+
+    if !clickable {
+        return false;
+    }
+    let resp = ui.interact(inner.response.rect, id, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp.clicked()
+}
+
+fn mix_rgb(base: Color32, tint: Color32, t: f32) -> Color32 {
+    let k = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| -> u8 {
+        ((a as f32) * (1.0 - k) + (b as f32) * k)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(
+        mix(base.r(), tint.r()),
+        mix(base.g(), tint.g()),
+        mix(base.b(), tint.b()),
+    )
 }
 
 fn aggregate_account_quota(accounts: &[&Account]) -> QuotaAggregate {
     let mut agg = QuotaAggregate::default();
+    let mut effective_used = 0.0;
     for acc in accounts {
-        if acc.status == "banned" || acc.usage.limit <= 0.0 {
+        if acc.status != "active" || acc.usage.limit <= 0.0 {
             continue;
         }
+        let limit = acc.usage.limit;
+        let used = acc.usage.current;
         agg.valid_count += 1;
-        agg.total_limit += acc.usage.limit;
-        if acc.usage.current > acc.usage.limit {
-            agg.has_over = true;
+        agg.total_limit += limit;
+        agg.total_used += used;
+        effective_used += used.min(limit);
+        agg.available += (limit - used).max(0.0);
+        if used > limit {
+            agg.over_quota_count += 1;
         }
-        agg.total_used += acc.usage.current.clamp(0.0, acc.usage.limit);
     }
+    agg.excess = agg.total_used - effective_used;
+    agg.percent_used = if agg.total_limit > 0.0 {
+        (effective_used / agg.total_limit) * 100.0
+    } else {
+        0.0
+    };
     agg
 }
 
 fn aggregate_key_quota(keys: &[&KeyEntry]) -> QuotaAggregate {
     let mut agg = QuotaAggregate::default();
+    let mut effective_used = 0.0;
     for key in keys {
         if key_status_of(key) == "error" {
             continue;
@@ -505,203 +657,581 @@ fn aggregate_key_quota(keys: &[&KeyEntry]) -> QuotaAggregate {
         let used = key.used_credits.unwrap_or(0.0);
         agg.valid_count += 1;
         agg.total_limit += limit;
+        agg.total_used += used;
+        effective_used += used.min(limit);
+        agg.available += (limit - used).max(0.0);
         if used > limit {
-            agg.has_over = true;
+            agg.over_quota_count += 1;
         }
-        agg.total_used += used.clamp(0.0, limit);
     }
+    agg.excess = agg.total_used - effective_used;
+    agg.percent_used = if agg.total_limit > 0.0 {
+        (effective_used / agg.total_limit) * 100.0
+    } else {
+        0.0
+    };
     agg
 }
 
+fn render_quota_progress_bar(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    percent_0_to_100: f64,
+    fill_color: Color32,
+    height: f32,
+) {
+    let pct = (percent_0_to_100 / 100.0).clamp(0.0, 1.0) as f32;
+    let avail_w = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
+    let painter = ui.painter();
+    let radius = CornerRadius::same((height * 0.5).ceil() as u8);
+    painter.rect_filled(rect, radius, p.bar_off);
+    if pct > 0.0 {
+        let fill_w = (rect.width() * pct).max(height.min(rect.width()));
+        let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
+        painter.rect_filled(fill_rect, radius, fill_color);
+    }
+}
+
+fn quota_bar_color(percent: f64) -> Color32 {
+    if percent > 100.0 {
+        Color32::from_rgb(0xf5, 0x22, 0x2d)
+    } else if percent >= 80.0 {
+        Color32::from_rgb(0xfa, 0x8c, 0x16)
+    } else if percent >= 50.0 {
+        Color32::from_rgb(0xfa, 0xdb, 0x14)
+    } else {
+        Color32::from_rgb(0x52, 0xc4, 0x1a)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_quota_stats_card(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     title: &str,
+    icon: Icon,
+    icon_color: Color32,
+    noun: &str,
     agg: &QuotaAggregate,
     precision: bool,
+    min_h: f32,
 ) {
     section_card(ui, p, |ui| {
+        ui.set_min_height(min_h);
         ui.horizontal(|ui| {
-            section_header(ui, p, Icon::Activity, p.primary, title, "");
+            ui.spacing_mut().item_spacing.x = 8.0;
+            pastel_icon_box(ui, p, icon, icon_color, 24.0, 14.0, 6);
+            ui.label(strong(title, 15.0).color(p.text_primary));
+            ui.label(
+                RichText::new(format!("基于 {} 个有效{noun}", agg.valid_count))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+        });
+        draw_card_head_divider(ui, p);
+        ui.add_space(8.0);
+
+        if agg.valid_count == 0 {
+            ui.add_space(48.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new(format!("暂无有额度的{noun}"))
+                        .size(13.0)
+                        .color(p.text_muted),
+                );
+            });
+            return;
+        }
+
+        let no_quota_left = agg.valid_count > 0 && agg.available <= 0.0;
+        let pct_text = if precision {
+            format!("{:.2}", agg.percent_used)
+        } else {
+            format!("{:.1}", agg.percent_used)
+        };
+        let avail_col = if no_quota_left {
+            p.danger
+        } else {
+            Color32::from_rgb(0x52, 0xc4, 0x1a)
+        };
+
+        let tiles = [
+            (
+                Icon::Activity,
+                Color32::from_rgb(0x16, 0x77, 0xff),
+                "总额度",
+                format_credits_grouped(Some(agg.total_limit), false),
+                p.text_primary,
+            ),
+            (
+                Icon::Activity,
+                Color32::from_rgb(0xfa, 0x8c, 0x16),
+                "已使用",
+                format_credits_grouped(Some(agg.total_used), precision),
+                p.text_primary,
+            ),
+            (
+                Icon::Zap,
+                Color32::from_rgb(0x52, 0xc4, 0x1a),
+                "可用额度",
+                format_credits_grouped(Some(agg.available), precision),
+                avail_col,
+            ),
+            (
+                Icon::Activity,
+                Color32::from_rgb(0x72, 0x2e, 0xd1),
+                "使用率",
+                format!("{pct_text}%"),
+                p.text_primary,
+            ),
+        ];
+
+        if ui.available_width() >= 715.0 {
+            ui.columns(4, |cols| {
+                for (idx, (ic, ic_col, lbl, val, val_col)) in tiles.iter().enumerate() {
+                    quota_tile(&mut cols[idx], p, *ic, *ic_col, lbl, val, *val_col);
+                }
+            });
+        } else {
+            ui.columns(2, |cols| {
+                quota_tile(
+                    &mut cols[0],
+                    p,
+                    tiles[0].0,
+                    tiles[0].1,
+                    tiles[0].2,
+                    &tiles[0].3,
+                    tiles[0].4,
+                );
+                quota_tile(
+                    &mut cols[1],
+                    p,
+                    tiles[1].0,
+                    tiles[1].1,
+                    tiles[1].2,
+                    &tiles[1].3,
+                    tiles[1].4,
+                );
+            });
+            ui.add_space(10.0);
+            ui.columns(2, |cols| {
+                quota_tile(
+                    &mut cols[0],
+                    p,
+                    tiles[2].0,
+                    tiles[2].1,
+                    tiles[2].2,
+                    &tiles[2].3,
+                    tiles[2].4,
+                );
+                quota_tile(
+                    &mut cols[1],
+                    p,
+                    tiles[3].0,
+                    tiles[3].1,
+                    tiles[3].2,
+                    &tiles[3].3,
+                    tiles[3].4,
+                );
+            });
+        }
+
+        ui.add_space(10.0);
+        let bar_col = quota_bar_color(agg.percent_used);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("总体使用进度").size(12.0).color(p.text_muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                badge_pill(ui, &format!("{} 个有效凭据", agg.valid_count), p.info);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // 使用率胶囊 pill
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(
+                        bar_col.r(),
+                        bar_col.g(),
+                        bar_col.b(),
+                        38,
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(strong(format!("{pct_text}%"), 12.0).color(bar_col));
+                    });
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {}",
+                        format_credits_grouped(Some(agg.total_used), precision),
+                        format_credits_grouped(Some(agg.total_limit), false)
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(4.0);
+        render_quota_progress_bar(ui, p, agg.percent_used, bar_col, 10.0);
 
-        let pct = agg.percent();
-        quota_bar(ui, p, agg.total_used, agg.total_limit, 10.0);
-        ui.add_space(10.0);
-
-        ui.columns(4, |cols| {
-            mini_stat(
-                &mut cols[0],
-                p,
-                "总额度",
-                &format_credits(Some(agg.total_limit), precision),
-                p.text_primary,
-            );
-            mini_stat(
-                &mut cols[1],
-                p,
-                "已使用",
-                &format_credits(Some(agg.total_used), precision),
-                p.warning,
-            );
-            mini_stat(
-                &mut cols[2],
-                p,
-                "可用额度",
-                &format_credits(Some(agg.available()), precision),
-                p.success,
-            );
-            mini_stat(
-                &mut cols[3],
-                p,
-                "使用率",
-                &format!("{pct:.1}%"),
-                usage_color(pct / 100.0),
-            );
-        });
-
-        if agg.has_over {
-            ui.add_space(8.0);
+        if agg.over_quota_count > 0 {
+            ui.add_space(10.0);
+            let (bg, border, fg) = p.tag(TagColor::Warning);
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(
-                    p.warning.r(),
-                    p.warning.g(),
-                    p.warning.b(),
-                    22,
-                ))
+                .fill(bg)
+                .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 5))
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("存在超额或降级凭据，统计中已按单账号上限截断超额部分")
-                            .small()
-                            .color(p.warning),
-                    );
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        draw_icon(ui, Icon::AlertTriangle, 14.0, fg);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} 个{noun}的已用积分超过当前额度（合计 {}），多为订阅降档所致，其可用额度按 0 计算",
+                                agg.over_quota_count,
+                                format_credits_grouped(Some(agg.excess), precision)
+                            ))
+                            .size(12.0)
+                            .color(p.text_primary),
+                        );
+                    });
                 });
         }
     });
 }
 
-fn mini_stat(ui: &mut egui::Ui, p: &ThemePalette, label: &str, value: &str, color: Color32) {
+fn quota_tile(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: Icon,
+    icon_color: Color32,
+    label: &str,
+    value: &str,
+    value_color: Color32,
+) {
     Frame::new()
-        .fill(p.bg_block)
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
+        .fill(p.bg_code)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(label).small().color(p.text_muted));
-            ui.add_space(2.0);
-            ui.label(RichText::new(value).size(14.5).strong().color(color));
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                draw_icon(ui, icon, 12.0, icon_color);
+                ui.label(RichText::new(label).size(12.0).color(p.text_muted));
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(strong(value, 18.0).color(value_color)).truncate(),
+            );
         });
 }
 
+fn color_to_tag(color: Color32) -> TagColor {
+    if color == Color32::from_rgb(0x52, 0xc4, 0x1a) {
+        TagColor::Success
+    } else if color == Color32::from_rgb(0xfa, 0x8c, 0x16) {
+        TagColor::Orange
+    } else if color == Color32::from_rgb(0xfa, 0xad, 0x14) {
+        TagColor::Warning
+    } else if color == Color32::from_rgb(0xff, 0x4d, 0x4f)
+        || color == Color32::from_rgb(0xf5, 0x22, 0x2d)
+    {
+        TagColor::Error
+    } else if color == Color32::from_rgb(0x16, 0x77, 0xff)
+        || color == Color32::from_rgb(0x2f, 0x54, 0xeb)
+    {
+        TagColor::Processing
+    } else if color == Color32::from_rgb(0x72, 0x2e, 0xd1)
+        || color == Color32::from_rgb(0xeb, 0x2f, 0x96)
+    {
+        TagColor::Purple
+    } else if color == Color32::from_rgb(0x13, 0xc2, 0xc2) {
+        TagColor::Cyan
+    } else {
+        TagColor::Default
+    }
+}
+
+fn item_group_names(
+    group_id: Option<&str>,
+    group_ids: Option<&[String]>,
+    all_groups: &[AccountGroup],
+) -> Vec<String> {
+    let mut ids = HashSet::new();
+    if let Some(id) = group_id.filter(|s| !s.is_empty()) {
+        ids.insert(id);
+    }
+    if let Some(list) = group_ids {
+        for id in list {
+            if !id.is_empty() {
+                ids.insert(id.as_str());
+            }
+        }
+    }
+    all_groups
+        .iter()
+        .filter(|g| ids.contains(g.id.as_str()))
+        .map(|g| g.name.clone())
+        .collect()
+}
+
+fn token_foot_text(expires_at: i64) -> (String, bool) {
+    if expires_at <= 0 {
+        return ("Token 未知".to_string(), true);
+    }
+    let rem = expires_at - now_ms();
+    if rem <= 0 {
+        return ("Token 已过期".to_string(), true);
+    }
+    let mins = (rem as f64 / 60_000.0).round() as i64;
+    if mins <= 0 {
+        return ("Token 已过期".to_string(), true);
+    }
+    if mins < 60 {
+        return (format!("Token {mins} 分钟"), mins < 10);
+    }
+    (format!("Token {} 小时", mins / 60), false)
+}
+
+fn format_percent_home(ratio_0_to_1: f64) -> String {
+    let v = (ratio_0_to_1 * 100.0).clamp(0.0, 100.0);
+    if v <= 0.0 {
+        "0".to_string()
+    } else if v >= 100.0 {
+        "100".to_string()
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_active_account_card(
     ui: &mut egui::Ui,
     p: &ThemePalette,
-    kind_title: &str,
+    id_salt: &str,
+    card_title: &str,
     acc: &Account,
+    groups: &[AccountGroup],
     settings: &AppSettings,
+    min_h: f32,
 ) -> bool {
-    let resp = Frame::new()
+    let border_col = if acc.is_active {
+        Color32::from_rgb(0x52, 0xc4, 0x1a)
+    } else {
+        Color32::from_rgb(0x16, 0x77, 0xff)
+    };
+    let id = ui.make_persistent_id(id_salt);
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+
+    let primary_text = account_display_email(acc, settings);
+    let secondary_text = display_name(acc, privacy_enabled_for(settings, "nickname"));
+    let note_raw = account_display_note(acc, settings);
+    let note_text = if note_raw.is_empty() {
+        "备注：-".to_string()
+    } else {
+        format!("备注：{note_raw}")
+    };
+
+    let (st_text, st_col) = status_badge(&acc.status);
+    let (sub_text, sub_col) =
+        subscription_badge(&acc.subscription.sub_type, acc.subscription.title.as_deref());
+    let (idp_text, idp_col) = idp_badge(&acc.idp);
+    let mask_group = privacy_enabled_for(settings, "group");
+    let group_names = item_group_names(acc.group_id.as_deref(), acc.group_ids.as_deref(), groups);
+
+    let ratio = acc.usage.percent_used.clamp(0.0, 1.0);
+    let pct_str = format_percent_home(ratio);
+    let bar_col = usage_color(ratio);
+    let (foot_text, foot_warn) = token_foot_text(acc.credentials.expires_at);
+    let foot_extra = acc
+        .subscription
+        .days_remaining
+        .map(|d| format!("订阅剩 {d} 天"));
+
+    let inner = Frame::new()
         .fill(p.bg_card)
-        .stroke(Stroke::new(1.2, p.primary_border))
-        .corner_radius(CornerRadius::same(12))
-        .shadow(card_shadow(p))
-        .inner_margin(Margin::same(14))
+        .stroke(Stroke::new(1.0, border_col))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(if hovered {
+            hover_shadow(p)
+        } else {
+            Shadow::NONE
+        })
+        .inner_margin(Margin {
+            left: 16,
+            right: 16,
+            top: 16,
+            bottom: 8,
+        })
         .show(ui, |ui| {
-            let top = ui.max_rect();
-            ui.painter().rect_filled(
-                Rect::from_min_size(pos2(top.min.x + 12.0, top.min.y - 14.0), vec2(42.0, 3.0)),
-                CornerRadius::same(2),
-                p.primary,
-            );
-            let (st_text, st_col) = status_badge(&acc.status);
-            let (sub_text, sub_col) =
-                subscription_badge(&acc.subscription.sub_type, acc.subscription.title.as_deref());
-            let (idp_text, idp_col) = idp_badge(&acc.idp);
-            let (tok_text, tok_col) = token_life_label(acc.credentials.expires_at);
-            let pct = (acc.usage.percent_used * 100.0).clamp(0.0, 100.0);
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(min_h);
+
+            // 头部：左身份信息 + 右上角使用中/状态标签（先量测右侧标签实际总宽，杜绝截断重叠）
+            let tag_font = egui::FontId::proportional(12.0);
+            let mut tags_w = ui
+                .painter()
+                .layout_no_wrap(st_text.to_string(), tag_font.clone(), p.text_primary)
+                .size()
+                .x
+                + 14.0;
+            if acc.is_active_cli == Some(true) {
+                tags_w += ui
+                    .painter()
+                    .layout_no_wrap("CLI 使用中".to_string(), tag_font.clone(), p.text_primary)
+                    .size()
+                    .x
+                    + 18.0;
+            }
+            if acc.is_active {
+                tags_w += ui
+                    .painter()
+                    .layout_no_wrap("IDE 使用中".to_string(), tag_font, p.text_primary)
+                    .size()
+                    .x
+                    + 18.0;
+            }
+            let id_w = (ui.available_width() - tags_w - 8.0).max(52.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new(kind_title).small().strong().color(p.primary));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_dot_pill(ui, st_text, st_col);
-                    badge_pill(ui, &sub_text, sub_col);
-                });
-            });
-            ui.add_space(4.0);
-
-            ui.label(
-                RichText::new(account_display_title(acc, settings))
-                    .size(15.0)
-                    .strong()
-                    .color(p.text_primary),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(account_display_email(acc, settings))
-                        .small()
-                        .color(p.text_muted),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(id_w, 0.0),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_max_width(id_w);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let primary_col = if hovered { p.primary } else { p.text_primary };
+                        ui.add(
+                            egui::Label::new(strong(&primary_text, 13.5).color(primary_col))
+                                .truncate(),
+                        );
+                        if !secondary_text.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&secondary_text)
+                                        .size(12.0)
+                                        .color(p.text_muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&note_text).size(12.0).color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    },
                 );
-                badge_pill(ui, idp_text, idp_col);
+
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let _ = ant_tag(ui, p, st_text, color_to_tag(st_col));
+                    if acc.is_active_cli == Some(true) {
+                        let _ = ant_tag(ui, p, "CLI 使用中", TagColor::Processing);
+                    }
+                    if acc.is_active {
+                        let _ = ant_tag(ui, p, "IDE 使用中", TagColor::Success);
+                    }
+                });
             });
 
             ui.add_space(6.0);
-            render_segmented_bar(
-                ui,
-                p,
-                pct,
-                32,
-                8.0,
-                usage_color(acc.usage.percent_used),
-            );
-            ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format_credits_pair(
-                        Some(acc.usage.current),
-                        Some(acc.usage.limit),
-                        settings.usage_precision,
-                        true,
-                    ))
-                    .small()
-                    .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{pct:.1}%"))
-                            .small()
-                            .color(usage_color(acc.usage.percent_used)),
-                    );
-                });
+            // 标签行：订阅、登录方式、分组
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                let _ = ant_tag(ui, p, &sub_text, color_to_tag(sub_col));
+                let _ = ant_tag(ui, p, idp_text, color_to_tag(idp_col));
+                for g in &group_names {
+                    let lbl = if mask_group { "***" } else { g.as_str() };
+                    let _ = ant_tag(ui, p, lbl, TagColor::Purple);
+                }
             });
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(tok_text).small().color(tok_col));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("检查: {}", format_checked_at(acc.last_checked_at)))
-                            .small()
-                            .color(p.text_muted),
-                    );
+            ui.add_space(6.0);
+
+            // 用量块
+            Frame::new()
+                .fill(p.bg_block)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let bar_w = (ui.available_width() - 62.0).max(60.0);
+                        ui.allocate_ui(vec2(bar_w, 14.0), |ui| {
+                            render_segmented_bar(ui, p, ratio * 100.0, 28, 14.0, bar_col);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(strong(format!("{pct_str}%"), 16.0).color(bar_col));
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            strong(
+                                format_credits_pair(
+                                    Some(acc.usage.current),
+                                    Some(acc.usage.limit),
+                                    settings.usage_precision,
+                                    false,
+                                ),
+                                12.5,
+                            )
+                            .color(p.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                RichText::new(format_checked_at(acc.last_checked_at))
+                                    .size(12.5)
+                                    .color(p.text_muted),
+                            )
+                            .on_hover_text(format!(
+                                "用量与积分更新于 {}",
+                                format_full_datetime(acc.last_checked_at)
+                            ));
+                            draw_icon(ui, Icon::Clock, 12.0, p.text_muted);
+                        });
+                    });
                 });
-            });
 
             if let Some(err) = acc.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
-                let short: String = err.chars().take(48).collect();
-                ui.label(RichText::new(short).small().color(p.danger))
-                    .on_hover_text(err);
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(0xff, 0x4d, 0x4f, 20))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).size(11.5).color(p.danger),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(err);
+                    });
             }
-        })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_text("点击打开账号详情抽屉");
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let foot_col = if foot_warn { p.warning } else { p.text_muted };
+                draw_icon(ui, Icon::Clock, 11.5, foot_col);
+                ui.label(RichText::new(foot_text).size(11.5).color(foot_col));
+                if let Some(extra) = foot_extra {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new(extra).size(11.5).color(p.text_muted));
+                    });
+                }
+            });
+        });
+
+    let resp = ui
+        .interact(inner.response.rect, id, Sense::click())
+        .on_hover_text(format!("查看{card_title}详情"));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -712,158 +1242,256 @@ fn render_external_cli_card(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     cli: &KiroCliActive,
+    min_h: f32,
 ) -> bool {
-    let resp = Frame::new()
+    let id = ui.make_persistent_id("home_active_cli_ext");
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let inner = Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.info))
-        .corner_radius(CornerRadius::same(12))
-        .shadow(card_shadow(p))
-        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(if hovered {
+            hover_shadow(p)
+        } else {
+            Shadow::NONE
+        })
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(min_h - 16.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Kiro CLI · Crew").small().strong().color(p.info));
+                ui.label(strong("Kiro CLI · Crew", 13.5).color(p.info));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_dot_pill(ui, "本机已登录", p.info);
+                    let _ = ant_tag(ui, p, "本机已登录", TagColor::Processing);
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let email = cli.email.as_deref().unwrap_or("未绑定到账本的 CLI 会话");
-            ui.label(RichText::new(email).strong().color(p.text_primary));
+            ui.label(strong(email, 14.0).color(p.text_primary));
             if let Some(at) = &cli.account_type {
-                ui.label(RichText::new(format!("类型: {at}")).small().color(p.text_muted));
+                ui.label(RichText::new(format!("类型: {at}")).size(12.0).color(p.text_muted));
             }
-            ui.add_space(6.0);
+            ui.add_space(10.0);
             ui.label(
-                RichText::new("该 CLI 登录会话不在当前账号列表中，点击前往账户管理同步或切换 →")
-                    .small()
+                RichText::new("该 CLI 登录会话不在当前账号列表中，点击前往账户管理同步或切换")
+                    .size(12.0)
                     .color(p.text_muted),
             );
-        })
-        .response
-        .interact(egui::Sense::click());
+        });
+    let resp = ui.interact(inner.response.rect, id, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
     resp.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_active_key_card(
     ui: &mut egui::Ui,
     p: &ThemePalette,
+    id_salt: &str,
     key: &KeyEntry,
-    gateway_enabled: bool,
+    groups: &[AccountGroup],
     settings: &AppSettings,
+    min_h: f32,
 ) -> bool {
-    let border_col = if gateway_enabled {
-        Color32::from_rgba_unmultiplied(p.success.r(), p.success.g(), p.success.b(), 120)
+    let border_col = Color32::from_rgb(0x72, 0x2e, 0xd1);
+    let id = ui.make_persistent_id(id_salt);
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+
+    let mask_key =
+        settings.privacy_mode && settings.key_privacy_fields.iter().any(|f| f == "apiKey");
+    let mask_email =
+        settings.privacy_mode && settings.key_privacy_fields.iter().any(|f| f == "email");
+    let mask_note =
+        settings.privacy_mode && settings.key_privacy_fields.iter().any(|f| f == "note");
+    let mask_group =
+        settings.privacy_mode && settings.key_privacy_fields.iter().any(|f| f == "group");
+
+    let primary_text = display_key(&key.key, mask_key);
+    let secondary_text = key
+        .email
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|e| display_email(e, mask_email));
+    let note_raw = display_note(key.note.as_deref(), mask_note);
+    let note_text = if note_raw.is_empty() {
+        "备注：-".to_string()
     } else {
-        p.border
+        format!("备注：{note_raw}")
     };
-    let resp = Frame::new()
+
+    let (st_text, st_col) = key_status_badge(key);
+    let tier_raw = key.tier.as_deref().or(key.subscription.as_deref()).unwrap_or("Free");
+    let (_, tier_col) = subscription_badge(tier_raw, None);
+    let tier_label = key
+        .subscription
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("等级未知");
+    let reg_label = region_label(&key.region);
+    let group_names = item_group_names(key.group_id.as_deref(), key.group_ids.as_deref(), groups);
+
+    let total = key.total_credits.unwrap_or(0.0);
+    let used = key.used_credits.unwrap_or(0.0);
+    let ratio = if total > 0.0 {
+        (used / total).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pct_str = format_percent_home(ratio);
+    let bar_col = usage_color(ratio);
+
+    let updated_text = if key.last_checked_at.is_some() {
+        format_checked_at(key.last_checked_at)
+    } else {
+        "尚未同步".to_string()
+    };
+
+    let foot_text = if let Some(reset_at) = key.next_reset_at {
+        let days = ((reset_at - now_ms()) as f64 / 86_400_000.0).ceil().max(0.0) as i64;
+        format!("额度 {days} 天后重置")
+    } else {
+        "重置时间未知".to_string()
+    };
+
+    let err_opt = key
+        .last_error
+        .as_deref()
+        .or(key.last_chat_error.as_deref())
+        .filter(|s| !s.trim().is_empty());
+
+    let inner = Frame::new()
         .fill(p.bg_card)
-        .stroke(Stroke::new(1.2, border_col))
-        .corner_radius(CornerRadius::same(12))
-        .shadow(card_shadow(p))
-        .inner_margin(Margin::same(14))
+        .stroke(Stroke::new(1.0, border_col))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(if hovered {
+            hover_shadow(p)
+        } else {
+            Shadow::NONE
+        })
+        .inner_margin(Margin {
+            left: 16,
+            right: 16,
+            top: 16,
+            bottom: 8,
+        })
         .show(ui, |ui| {
-            let (st_text, st_col) = key_status_badge(key);
-            let total = key.total_credits.unwrap_or(0.0);
-            let used = key.used_credits.unwrap_or(0.0);
-            let ratio = if total > 0.0 {
-                (used / total).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(min_h);
 
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Kiro API Key（网关）")
-                        .small()
-                        .strong()
-                        .color(p.primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    badge_pill(ui, st_text, st_col);
-                    status_dot_pill(
-                        ui,
-                        if gateway_enabled { "网关已启用" } else { "网关未启用" },
-                        if gateway_enabled { p.success } else { p.text_muted },
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 130.0).max(80.0));
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let primary_col = if hovered { p.primary } else { p.text_primary };
+                    ui.add(
+                        egui::Label::new(strong(&primary_text, 13.5).color(primary_col)).truncate(),
+                    );
+                    if let Some(ref sec) = secondary_text {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(sec).size(12.0).color(p.text_muted),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(RichText::new(&note_text).size(12.0).color(p.text_muted))
+                            .truncate(),
                     );
                 });
-            });
-            ui.add_space(4.0);
 
-            let shown_key = display_key(&key.key, settings.privacy_mode);
-            ui.label(RichText::new(shown_key).strong().monospace().color(p.text_primary));
-            let sub_meta = [
-                key.email.as_deref().unwrap_or(""),
-                key.tier.as_deref().or(key.subscription.as_deref()).unwrap_or(""),
-                &key.region,
-            ]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
-            if !sub_meta.is_empty() {
-                ui.label(RichText::new(sub_meta).small().color(p.text_muted));
-            }
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let _ = ant_tag(ui, p, st_text, color_to_tag(st_col));
+                    let _ = ant_tag(ui, p, "网关使用中", TagColor::Purple);
+                });
+            });
 
             ui.add_space(6.0);
-            render_segmented_bar(ui, p, ratio * 100.0, 32, 8.0, usage_color(ratio));
-            ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format_credits_pair(
-                        key.used_credits,
-                        key.total_credits,
-                        settings.usage_precision,
-                        true,
-                    ))
-                    .small()
-                    .strong(),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{:.1}%", ratio * 100.0))
-                            .small()
-                            .color(usage_color(ratio)),
-                    );
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if key.next_reset_at.is_some() {
-                    ui.label(
-                        RichText::new(format!("重置: {}", format_countdown(key.next_reset_at)))
-                            .small()
-                            .color(p.text_muted),
-                    );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                let _ = ant_tag(ui, p, tier_label, color_to_tag(tier_col));
+                let _ = ant_tag(ui, p, &reg_label, TagColor::Default);
+                for g in &group_names {
+                    let lbl = if mask_group { "***" } else { g.as_str() };
+                    let _ = ant_tag(ui, p, lbl, TagColor::Purple);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("检查: {}", format_checked_at(key.last_checked_at)))
-                            .small()
-                            .color(p.text_muted),
-                    );
-                });
             });
 
-            if let Some(err) = key
-                .last_error
-                .as_deref()
-                .or(key.last_chat_error.as_deref())
-                .filter(|s| !s.trim().is_empty())
-            {
-                let short: String = err.chars().take(48).collect();
-                ui.label(RichText::new(short).small().color(p.danger))
-                    .on_hover_text(err);
+            ui.add_space(6.0);
+
+            Frame::new()
+                .fill(p.bg_block)
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let bar_w = (ui.available_width() - 62.0).max(60.0);
+                        ui.allocate_ui(vec2(bar_w, 14.0), |ui| {
+                            render_segmented_bar(ui, p, ratio * 100.0, 28, 14.0, bar_col);
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(strong(format!("{pct_str}%"), 16.0).color(bar_col));
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            strong(
+                                format_credits_pair(
+                                    key.used_credits,
+                                    key.total_credits,
+                                    settings.usage_precision,
+                                    false,
+                                ),
+                                12.5,
+                            )
+                            .color(p.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label(
+                                RichText::new(&updated_text).size(12.5).color(p.text_muted),
+                            );
+                            draw_icon(ui, Icon::Clock, 12.0, p.text_muted);
+                        });
+                    });
+                });
+
+            if let Some(err) = err_opt {
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(0xff, 0x4d, 0x4f, 20))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).size(11.5).color(p.danger),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(err);
+                    });
             }
-        })
-        .response
-        .interact(egui::Sense::click())
-        .on_hover_text("点击前往 API Key 管理");
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                draw_icon(ui, Icon::Clock, 11.5, p.text_muted);
+                ui.label(RichText::new(foot_text).size(11.5).color(p.text_muted));
+            });
+        });
+
+    let resp = ui
+        .interact(inner.response.rect, id, Sense::click())
+        .on_hover_text("查看 Kiro API Key（网关）详情");
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -875,30 +1503,29 @@ fn render_empty_active_card(
     p: &ThemePalette,
     title: &str,
     empty_desc: &str,
-    action_hint: &str,
+    action_label: &str,
+    min_h: f32,
 ) -> bool {
-    let resp = Frame::new()
+    let mut clicked = false;
+    Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(12))
-        .shadow(card_shadow(p))
-        .inner_margin(Margin::same(14))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(Shadow::NONE)
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(title).small().strong().color(p.text_muted));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_dot_pill(ui, "未激活", p.text_muted);
-                });
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(min_h - 8.0);
+            ui.label(strong(title, 12.0).color(p.text_muted));
+            ui.add_space(36.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(empty_desc).size(13.0).color(p.text_muted));
+                ui.add_space(12.0);
+                if ant_button(ui, p, action_label, BtnKind::Primary, BtnSize::Small, None).clicked()
+                {
+                    clicked = true;
+                }
             });
-            ui.add_space(16.0);
-            ui.label(RichText::new(empty_desc).small().color(p.text_muted));
-            ui.add_space(12.0);
-            ui.label(RichText::new(action_hint).small().strong().color(p.primary));
-        })
-        .response
-        .interact(egui::Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    resp.clicked()
+        });
+    clicked
 }

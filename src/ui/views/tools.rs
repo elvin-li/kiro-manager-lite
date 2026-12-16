@@ -17,14 +17,17 @@ use crate::types::{
     XlsxSheet, DEFAULT_AWS_SDK_VERSION, DEFAULT_KIRO_IDE_VERSION, KIRO_SDK_VERSIONS_JSON,
 };
 use crate::ui::helpers::{copy_to_clipboard, format_full_datetime};
+use crate::ui::icons::{paint_icon, Icon};
+use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::{UiAction, UiShared};
-use crate::ui::icons::Icon;
 use crate::ui::widgets::{
-    badge_pill, chip_toggle, danger_btn, modal_window, primary_btn, section_card, section_header,
-    status_dot_pill,
+    ant_button, ant_switch, ant_tag, modal_window, section_card, strong, BtnKind, BtnSize,
 };
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui::{
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense,
+    Shape, Stroke, Vec2,
+};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
@@ -555,15 +558,15 @@ impl ToolsViewState {
         ui.ctx().request_repaint_after(Duration::from_secs(2));
 
         self.show_shell_auto_approve_card(ui, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_gateway_retry_card(ui, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_machine_id_card(ui, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_kiro_version_card(ui, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_outbound_domains_card(ui, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_network_check_card(ui, shared);
 
         self.show_shell_confirm_modal(ui.ctx(), shared);
@@ -582,138 +585,186 @@ impl ToolsViewState {
         let external_allow = status.as_ref().is_some_and(|s| s.external_allow);
 
         section_card(ui, pal, |ui| {
-            ui.horizontal(|ui| {
-                section_header(
-                    ui,
-                    pal,
-                    Icon::Terminal,
-                    pal.primary,
-                    "自动同意 AI 操作（命令 / 文件 / 网络）",
-                    "",
-                );
-                if enabled {
-                    status_dot_pill(ui, "已开启", pal.success);
-                } else if partial {
-                    status_dot_pill(ui, "部分生效", pal.warning);
-                } else {
-                    status_dot_pill(ui, "未开启", pal.text_muted);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let is_on = enabled || partial;
-                    let can_toggle = !self.shell_busy
-                        && !self.shell_loading
-                        && (blocked.is_none() || is_on);
-                    let btn_label = if self.shell_busy {
-                        "处理中…"
-                    } else if is_on {
-                        "关闭自动同意"
-                    } else {
-                        "开启自动同意"
-                    };
-                    let btn = if is_on {
-                        egui::Button::new(RichText::new(btn_label).color(Color32::WHITE))
-                            .fill(pal.primary)
-                    } else {
-                        egui::Button::new(btn_label)
-                    };
-                    if ui.add_enabled(can_toggle, btn).clicked() {
-                        if is_on {
-                            self.disable_shell();
-                        } else if let Some(reason) = blocked {
-                            toast("warn", reason);
-                        } else {
-                            self.shell_confirm_open = true;
-                        }
-                    }
-                });
-            });
+            let is_on = enabled || partial;
+            let can_toggle =
+                !self.shell_busy && !self.shell_loading && (blocked.is_none() || is_on);
+            let mut switch_val = is_on;
+            let mut switch_clicked = false;
 
-            ui.add_space(4.0);
-            ui.label("开启后 Kiro 执行终端命令、读写文件、发起网络请求与网络搜索都不再逐条弹出确认框，直接放行。");
-            ui.label(
-                RichText::new(
-                    "Kiro 不同版本用了两套机制，本工具同时写入以覆盖两者：0.x 走 IDE 设置 kiroAgent.trustedCommands（加入通配项 *，并临时清空优先级更高的 commandDenylist，仅对终端命令生效）；1.0+ 走 permissions.yaml（追加不带 match 的 shell / fs_read / fs_write / web_fetch / web_search allow 规则）。原有配置会完整备份，关闭即还原。",
-                )
-                .size(12.0)
-                .color(pal.text_muted),
+            tool_row_header(
+                ui,
+                56.0,
+                |ui| {
+                    tool_title_bar(
+                        ui,
+                        pal,
+                        Icon::Zap,
+                        "自动同意 AI 操作（命令 / 文件 / 网络）",
+                        |ui| {
+                            let (lbl, tc) = if enabled {
+                                ("已开启", TagColor::Success)
+                            } else if partial {
+                                ("部分生效", TagColor::Warning)
+                            } else {
+                                ("未开启", TagColor::Default)
+                            };
+                            ant_tag(ui, pal, lbl, tc);
+                        },
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "开启后 Kiro 执行终端命令、读写文件、发起网络请求与网络搜索都不再逐条弹出确认框，直接放行。",
+                        )
+                        .size(13.5)
+                        .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Kiro 不同版本用了两套机制，本工具同时写入以覆盖两者：0.x 走 IDE 设置 kiroAgent.trustedCommands（加入通配项 *，并临时清空优先级更高的 commandDenylist，仅对终端命令生效）；1.0+ 走 permissions.yaml（追加不带 match 的 shell / fs_read / fs_write / web_fetch / web_search allow 规则）。你原有的配置会被完整备份，关闭开关即还原。",
+                        )
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    );
+                },
+                |ui| {
+                    ui.add_enabled_ui(can_toggle, |ui| {
+                        if ant_switch(ui, pal, &mut switch_val).clicked() {
+                            switch_clicked = true;
+                        }
+                    });
+                },
             );
 
+            if switch_clicked {
+                if !is_on {
+                    if let Some(reason) = blocked {
+                        toast("warn", reason);
+                    } else {
+                        self.shell_confirm_open = true;
+                    }
+                } else {
+                    self.disable_shell();
+                }
+            }
+
             if let Some(reason) = blocked {
-                ui.add_space(8.0);
-                alert_box(ui, pal.warning, &format!("⚠ {reason}"));
+                ui.add_space(12.0);
+                ant_alert(ui, pal, pal.warning, Icon::AlertTriangle, reason, None);
             } else if deny_conflict {
-                ui.add_space(8.0);
+                ui.add_space(12.0);
                 let detail = status
                     .as_ref()
-                    .and_then(|s| s.deny_conflict_reason.as_deref())
-                    .unwrap_or("");
-                alert_box(
+                    .and_then(|s| s.deny_conflict_reason.as_deref());
+                ant_alert(
                     ui,
+                    pal,
                     pal.warning,
-                    &format!("⚠ 存在优先级更高的拒绝规则，命令仍可能被拦下：{detail}"),
+                    Icon::AlertTriangle,
+                    "存在优先级更高的拒绝规则，命令仍可能被拦下",
+                    detail,
                 );
             } else if external_allow {
-                ui.add_space(8.0);
-                alert_box(
+                ui.add_space(12.0);
+                ant_alert(
                     ui,
+                    pal,
                     pal.info,
-                    "ℹ 检测到你自己已配置了放行规则（shell、文件读写、网络请求与搜索均为不带 match 的 allow），这些操作本来就不会弹窗。这些规则不属于本应用，关闭开关时不会改动它们。",
+                    Icon::Info,
+                    "检测到你自己已配置了放行规则（shell、文件读写、网络请求与搜索均为不带 match 的 allow），这些操作本来就不会弹窗。这些规则不属于本应用，关闭开关时不会改动它们。",
+                    None,
                 );
             }
 
             if let Some(ref st) = status {
                 if !st.targets.is_empty() {
-                    ui.add_space(10.0);
-                    ui.separator();
-                    ui.add_space(6.0);
-                    for target in &st.targets {
-                        ui.horizontal_wrapped(|ui| {
-                            let (dot, dot_col) = if target.applied {
-                                ("●", pal.success)
-                            } else {
-                                ("○", pal.text_muted)
-                            };
-                            ui.label(RichText::new(dot).color(dot_col));
-                            ui.label(RichText::new(&target.label).size(13.0));
-                            if !target.writable {
-                                badge_pill(ui, "不可用", pal.text_muted);
-                            } else if target.applied {
-                                badge_pill(ui, "已生效", pal.success);
-                            } else {
-                                badge_pill(ui, "未写入", pal.text_muted);
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.add_space(16.0);
-                            ui.label(
-                                RichText::new(&target.path)
-                                    .monospace()
-                                    .size(11.5)
-                                    .color(pal.text_muted),
-                            );
-                            if ui.small_button("打开目录").clicked() {
-                                let p = shell_approve_target_path(&target.kind);
-                                reveal_or_parent(&p, !target.file_exists);
-                            }
-                            if ui.small_button("复制路径").clicked() {
-                                match copy_to_clipboard(&target.path) {
-                                    Ok(()) => toast("success", "路径已复制"),
-                                    Err(e) => toast("error", e),
-                                }
-                            }
-                        });
-                        if let Some(ref note) = target.note {
-                            ui.horizontal(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(RichText::new(note).size(11.5).color(pal.warning));
-                            });
+                    ui.add_space(14.0);
+                    subtle_divider(ui, pal);
+                    ui.add_space(12.0);
+
+                    for (idx, target) in st.targets.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(10.0);
                         }
-                        ui.add_space(4.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (ir, _) =
+                                ui.allocate_exact_size(Vec2::new(16.0, 18.0), Sense::hover());
+                            paint_status_circle(ui.painter(), ir.center(), target.applied, pal);
+
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 3.0;
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new(&target.label)
+                                            .size(13.0)
+                                            .color(pal.text_primary),
+                                    );
+                                    if !target.writable {
+                                        ant_tag(ui, pal, "不可用", TagColor::Default);
+                                    } else if target.applied {
+                                        ant_tag(ui, pal, "已生效", TagColor::Success);
+                                    } else {
+                                        ant_tag(ui, pal, "未写入", TagColor::Default);
+                                    }
+                                });
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        RichText::new(&target.path)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(pal.text_muted),
+                                    );
+                                    if ant_button(
+                                        ui,
+                                        pal,
+                                        "复制路径",
+                                        BtnKind::Link,
+                                        BtnSize::Small,
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        match copy_to_clipboard(&target.path) {
+                                            Ok(()) => toast("success", "路径已复制"),
+                                            Err(e) => toast("error", e),
+                                        }
+                                    }
+                                    if ant_button(
+                                        ui,
+                                        pal,
+                                        "打开所在目录",
+                                        BtnKind::Link,
+                                        BtnSize::Small,
+                                        Some(Icon::Folder),
+                                    )
+                                    .clicked()
+                                    {
+                                        let p = shell_approve_target_path(&target.kind);
+                                        reveal_or_parent(&p, !target.file_exists);
+                                    }
+                                });
+
+                                if let Some(ref note) = target.note {
+                                    ui.label(
+                                        RichText::new(note)
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(0xd4, 0x88, 0x06)),
+                                    );
+                                }
+                            });
+                        });
                     }
                 }
             }
 
-            ui.separator();
+            ui.add_space(12.0);
+            subtle_divider(ui, pal);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("修改后 Kiro 立即生效，无需重启")
@@ -721,12 +772,20 @@ impl ToolsViewState {
                         .color(pal.text_muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!self.shell_loading, egui::Button::new("↻ 重新检测"))
+                    ui.add_enabled_ui(!self.shell_loading, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "重新检测",
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            Some(Icon::Refresh),
+                        )
                         .clicked()
-                    {
-                        self.refresh_shell(true);
-                    }
+                        {
+                            self.refresh_shell(true);
+                        }
+                    });
                 });
             });
         });
@@ -741,39 +800,63 @@ impl ToolsViewState {
         modal_window(
             ctx,
             "tools_shell_confirm",
-            "⚠ 开启前请确认风险",
-            540.0,
+            "开启前请确认风险",
+            560.0,
             &mut open,
             |ui| {
-                ui.label("开启后，Kiro 执行终端命令、读写文件、发起网络请求与网络搜索都不再需要你逐条确认。");
-                ui.add_space(8.0);
-                alert_box(
-                    ui,
-                    pal.danger,
-                    "这等于把终端、文件系统和网络访问都交给 AI\n包括 rm -rf、del、Remove-Item 等破坏性命令，以及任意文件的读写、任意网址的请求都会直接执行，并且开启期间会临时清空你的命令拒绝名单。若 AI 被网页等外部内容里的指令误导，也没有人工关卡。",
+                ui.label(
+                    RichText::new(
+                        "开启后，Kiro 执行终端命令、读写文件、发起网络请求与网络搜索都不再需要你逐条确认。",
+                    )
+                    .size(13.5),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
+                ant_alert(
+                    ui,
+                    pal,
+                    pal.danger,
+                    Icon::AlertTriangle,
+                    "这等于把终端、文件系统和网络访问都交给 AI",
+                    Some(
+                        "包括 rm -rf、del、Remove-Item 等破坏性命令，以及任意文件的读写、任意网址的请求都会直接执行，并且开启期间会临时清空你的命令拒绝名单。若 AI 被网页等外部内容里的指令误导，也没有人工关卡。",
+                    ),
+                );
+                ui.add_space(10.0);
                 for line in [
                     "• 写入 Kiro IDE 设置的 kiroAgent.trustedCommands 与 ~/.kiro/settings/permissions.yaml（放行 shell、文件读写、网络请求与搜索），均为追加方式，你原有条目保持不变。",
                     "• 开启前的原值会被完整备份，关闭开关时原样还原（原本没有的键或文件会被删除）。",
                     "• Kiro 实时读取设置并监听权限文件，无需重启。",
                     "• 建议只在自己信任的项目里临时开启，用完及时关闭。",
                 ] {
-                    ui.label(RichText::new(line).size(12.0).color(pal.text_muted));
+                    ui.label(RichText::new(line).size(12.5).color(pal.text_muted));
+                    ui.add_space(2.0);
                 }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ok_btn = egui::Button::new(
-                            RichText::new("我已了解风险，仍要开启").color(Color32::WHITE),
+                        if solid_danger_button(
+                            ui,
+                            pal,
+                            if self.shell_busy {
+                                "开启中…"
+                            } else {
+                                "我已了解风险，仍要开启"
+                            },
+                            BtnSize::Middle,
+                            Some(Icon::Check),
+                            !self.shell_busy,
                         )
-                        .fill(pal.danger);
-                        if ui.add_enabled(!self.shell_busy, ok_btn).clicked() {
+                        .clicked()
+                        {
                             confirm_req = true;
                         }
-                        if ui.add_enabled(!self.shell_busy, egui::Button::new("取消")).clicked() {
-                            close_req = true;
-                        }
+                        ui.add_enabled_ui(!self.shell_busy, |ui| {
+                            if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
+                                .clicked()
+                            {
+                                close_req = true;
+                            }
+                        });
                     });
                 });
             },
@@ -800,60 +883,78 @@ impl ToolsViewState {
         let selected = normalize_retry_statuses(&settings.gateway_retry_statuses);
 
         section_card(ui, pal, |ui| {
-            ui.horizontal(|ui| {
-                section_header(ui, pal, Icon::Zap, pal.warning, "网关错误自动续接", "");
-                if auto_retry {
-                    status_dot_pill(ui, "已开启", pal.success);
-                } else {
-                    status_dot_pill(ui, "未开启", pal.text_muted);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut next = auto_retry;
-                    let chk_label = if next { "已开启" } else { "启用" };
-                    if ui
-                        .checkbox(&mut next, chk_label)
-                        .changed()
-                    {
-                        let mut patch = serde_json::Map::new();
-                        patch.insert("gatewayAutoRetryThrottle".into(), Value::Bool(next));
-                        if next && selected.is_empty() {
-                            patch.insert(
-                                "gatewayRetryStatuses".into(),
-                                json!(RECOMMENDED_RETRY_STATUSES),
-                            );
-                        }
-                        set_settings(Value::Object(patch));
-                        shared.push(UiAction::ApplyThemeSettings);
-                        toast(
-                            "success",
-                            if next {
-                                "已开启：命中所选错误时网关会自动重试，不会更换 Key"
-                            } else {
-                                "已关闭：错误会直接透传给 Kiro IDE"
-                            },
-                        );
-                    }
-                });
-            });
+            let mut next = auto_retry;
+            let mut switch_changed = false;
 
-            ui.add_space(4.0);
-            ui.label("开启后 API Key 网关遇到 Kiro 限流会自己等待并重发，对话不会中断，无需手动点继续。");
-            ui.label(
-                RichText::new(
-                    "Kiro 风控限流时会返回 Too many requests, please wait before trying again，IDE 收到后就中断当前回答。网关在把响应交给 IDE 之前拦下这类错误，用同一个 API Key 重发，不会替换成别的 Key，额度消耗仍然记在当前 Key 上。本周期额度已用尽的情况不会重试，会直接透传让你及时发现。",
-                )
-                .size(12.0)
-                .color(pal.text_muted),
+            tool_row_header(
+                ui,
+                56.0,
+                |ui| {
+                    tool_title_bar(ui, pal, Icon::Zap, "网关错误自动续接", |ui| {
+                        let (lbl, tc) = if auto_retry {
+                            ("已开启", TagColor::Success)
+                        } else {
+                            ("未开启", TagColor::Default)
+                        };
+                        ant_tag(ui, pal, lbl, tc);
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "开启后 API Key 网关遇到 Kiro 限流会自己等待并重发，对话不会中断，无需手动点继续。",
+                        )
+                        .size(13.5)
+                        .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Kiro 风控限流时会返回 Too many requests, please wait before trying again，IDE 收到后就中断当前回答。网关在把响应交给 IDE 之前拦下这类错误，用同一个 API Key 重发，不会替换成别的 Key，额度消耗仍然记在当前 Key 上。本周期额度已用尽的情况不会重试，会直接透传让你及时发现。",
+                        )
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    );
+                },
+                |ui| {
+                    if ant_switch(ui, pal, &mut next).changed() {
+                        switch_changed = true;
+                    }
+                },
             );
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
+            if switch_changed {
+                let mut patch = serde_json::Map::new();
+                patch.insert("gatewayAutoRetryThrottle".into(), Value::Bool(next));
+                if next && selected.is_empty() {
+                    patch.insert(
+                        "gatewayRetryStatuses".into(),
+                        json!(RECOMMENDED_RETRY_STATUSES),
+                    );
+                }
+                set_settings(Value::Object(patch));
+                shared.push(UiAction::ApplyThemeSettings);
+                toast(
+                    "success",
+                    if next {
+                        "已开启：命中所选错误时网关会自动重试，不会更换 Key"
+                    } else {
+                        "已关闭：错误会直接透传给 Kiro IDE"
+                    },
+                );
+            }
+
+            ui.add_space(14.0);
+            subtle_divider(ui, pal);
+            ui.add_space(12.0);
 
             ui.add_enabled_ui(auto_retry, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("最多重试");
-                    let resp_att = ui.add(
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(strong("最多重试", 13.0));
+                    let resp_att = ant_number_box(
+                        ui,
+                        pal,
+                        72.0,
                         egui::DragValue::new(&mut self.max_attempts_draft)
                             .range(1..=100)
                             .speed(0.2),
@@ -867,8 +968,20 @@ impl ToolsViewState {
                             shared.push(UiAction::ApplyThemeSettings);
                         }
                     }
-                    ui.label("次   |   间隔");
-                    let resp_delay = ui.add(
+                    ui.label(RichText::new("次").size(12.0).color(pal.text_muted));
+
+                    let (div_r, _) =
+                        ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [div_r.center_top(), div_r.center_bottom()],
+                        Stroke::new(1.0, pal.border),
+                    );
+
+                    ui.label(strong("间隔", 13.0));
+                    let resp_delay = ant_number_box(
+                        ui,
+                        pal,
+                        86.0,
                         egui::DragValue::new(&mut self.retry_delay_draft)
                             .range(0..=60_000)
                             .speed(10.0),
@@ -882,34 +995,47 @@ impl ToolsViewState {
                             shared.push(UiAction::ApplyThemeSettings);
                         }
                     }
-                    ui.label("ms");
-                    if ui.button("恢复推荐").clicked() {
-                        set_settings(json!({ "gatewayRetryStatuses": RECOMMENDED_RETRY_STATUSES }));
-                        shared.push(UiAction::ApplyThemeSettings);
-                        toast("success", "已恢复为推荐的状态码");
-                    }
+                    ui.label(RichText::new("ms").size(12.0).color(pal.text_muted));
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "恢复推荐",
+                            BtnKind::Link,
+                            BtnSize::Small,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            set_settings(
+                                json!({ "gatewayRetryStatuses": RECOMMENDED_RETRY_STATUSES }),
+                            );
+                            shared.push(UiAction::ApplyThemeSettings);
+                            toast("success", "已恢复为推荐的状态码");
+                        }
+                    });
                 });
 
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(strong("遇到哪些错误时自动重试", 13.0));
+                    ui.label(
+                        RichText::new(format!("已选 {} 项", selected.len()))
+                            .size(12.0)
+                            .color(pal.text_muted),
+                    );
+                });
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "遇到哪些错误时自动重试（已选 {} 项）",
-                        selected.len()
-                    ))
-                    .size(12.5)
-                    .strong(),
-                );
-                ui.add_space(4.0);
 
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                     for opt in RETRYABLE_STATUS_OPTIONS {
                         let is_on = selected.contains(&opt.status);
-                        let lbl = if opt.recommended {
-                            format!("{} {} ★", opt.status, opt.label)
-                        } else {
-                            format!("{} {}", opt.status, opt.label)
-                        };
-                        let resp = chip_toggle(ui, pal, &lbl, is_on).on_hover_text(opt.desc);
+                        let resp =
+                            retry_status_chip(ui, pal, opt.status, opt.label, is_on, auto_retry)
+                                .on_hover_text(opt.desc);
                         if resp.clicked() {
                             let mut next = selected.clone();
                             if is_on {
@@ -935,28 +1061,39 @@ impl ToolsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal_wrapped(|ui| {
-                section_header(ui, pal, Icon::Sliders, pal.info, "机器码重置与恢复", "");
-                match (&status, backup) {
-                    (None, _) => badge_pill(ui, "读取中", pal.text_muted),
-                    (Some(_), None) => badge_pill(ui, "未备份", pal.text_muted),
-                    (Some(st), Some(_)) if st.matches_backup => {
-                        status_dot_pill(ui, "原始机器码", pal.success)
+                tool_title_bar(ui, pal, Icon::Sliders, "机器码重置与恢复", |ui| {
+                    match (&status, backup) {
+                        (None, _) => {
+                            ant_tag(ui, pal, "读取中", TagColor::Default);
+                        }
+                        (Some(_), None) => {
+                            ant_tag(ui, pal, "未备份", TagColor::Default);
+                        }
+                        (Some(st), Some(_)) if st.matches_backup => {
+                            ant_tag(ui, pal, "原始机器码", TagColor::Success);
+                        }
+                        (Some(_), Some(_)) => {
+                            ant_tag(ui, pal, "已重置", TagColor::Processing);
+                        }
                     }
-                    (Some(_), Some(_)) => status_dot_pill(ui, "已重置", pal.info),
-                }
+                });
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let kiro_missing = status.as_ref().is_some_and(|s| s.kiro_missing);
-                    let reset_btn = danger_btn(
+                    if solid_danger_button(
+                        ui,
+                        pal,
                         if self.machine_busy == Some("reset") {
                             "重置中…"
                         } else {
                             "重置机器码"
                         },
-                        pal,
-                    );
-                    if ui
-                        .add_enabled(!busy && !kiro_missing && status.is_some(), reset_btn)
-                        .clicked()
+                        BtnSize::Small,
+                        Some(Icon::Refresh),
+                        !busy && !kiro_missing && status.is_some(),
+                    )
+                    .clicked()
                     {
                         self.machine_reset_confirm_open = true;
                     }
@@ -964,139 +1101,182 @@ impl ToolsViewState {
                     let can_restore = !busy
                         && backup.is_some()
                         && !status.as_ref().is_some_and(|s| s.matches_backup);
-                    if ui
-                        .add_enabled(
-                            can_restore,
-                            egui::Button::new(if self.machine_busy == Some("restore") {
+                    ui.add_enabled_ui(can_restore, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            if self.machine_busy == Some("restore") {
                                 "恢复中…"
                             } else {
-                                "↩ 恢复原始"
-                            }),
+                                "恢复原始"
+                            },
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            None,
                         )
                         .clicked()
-                    {
-                        self.machine_restore_confirm_open = true;
-                    }
+                        {
+                            self.machine_restore_confirm_open = true;
+                        }
+                    });
 
-                    if ui
-                        .add_enabled(
-                            !busy && !self.machine_loading,
-                            egui::Button::new("↻ 重新读取"),
+                    ui.add_enabled_ui(!busy && !self.machine_loading, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "重新读取",
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            Some(Icon::Refresh),
                         )
                         .clicked()
-                    {
-                        self.refresh_machine_id(true);
-                    }
+                        {
+                            self.refresh_machine_id(true);
+                        }
+                    });
                 });
             });
 
-            ui.add_space(4.0);
+            ui.add_space(6.0);
             let backup_note = match backup {
                 Some(b) => format!("原始备份：{}", format_full_datetime(Some(b.saved_at))),
                 None => "暂无备份，首次重置前会自动备份".to_string(),
             };
-            ui.label(format!(
-                "为 Kiro IDE 生成一整套新的设备标识，或写回备份的原始机器码。  {backup_note}"
-            ));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new("为 Kiro IDE 生成一整套新的设备标识，或写回备份的原始机器码。")
+                        .size(13.5)
+                        .color(pal.text_primary),
+                );
+                ui.label(RichText::new(backup_note).size(12.0).color(pal.text_muted));
+            });
+
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Kiro 的设备标识分散在 storage.json、machineid 文件、state.vscdb 与 Microsoft DeveloperTools 的共享 deviceid 四处，只改一处 IDE 启动时会从别处读回来，所以这里一起改。IDE 退出时会把内存里的值写回磁盘，因此写入前会先关闭正在运行的 Kiro IDE。",
+                    "Kiro 的设备标识分散在 storage.json、machineid 文件、state.vscdb 与 Microsoft DeveloperTools 的共享 deviceid 四处，只改一处 IDE 启动时会从别处读回来，所以这里一起改。共享 deviceid 同时被 VS Code 等工具使用，重置后它们的设备标识也会跟着变。IDE 退出时会把内存里的值写回磁盘，因此写入前会先关闭正在运行的 Kiro IDE。",
                 )
                 .size(12.0)
                 .color(pal.text_muted),
             );
 
             if status.as_ref().is_some_and(|s| s.kiro_missing) {
-                ui.add_space(8.0);
-                alert_box(
+                ui.add_space(12.0);
+                ant_alert(
                     ui,
+                    pal,
                     pal.warning,
-                    "⚠ 没有找到 Kiro 数据目录，请先安装并启动一次 Kiro IDE",
+                    Icon::AlertTriangle,
+                    "没有找到 Kiro 数据目录，请先安装并启动一次 Kiro IDE",
+                    None,
                 );
             }
 
             if let Some(ref st) = status {
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-                for loc in &st.locations {
-                    let cur_val = machine_field_value(&st.current, &loc.field);
-                    let orig_val = backup.and_then(|b| machine_field_value(&b.ids, &loc.field));
-                    let changed = backup.is_some()
-                        && cur_val.unwrap_or("") != orig_val.unwrap_or("");
-                    let revealable = !loc.path.starts_with("HKCU\\");
+                ui.add_space(14.0);
+                subtle_divider(ui, pal);
+                ui.add_space(12.0);
 
-                    let border = if changed {
-                        pal.primary
-                    } else {
-                        pal.border
-                    };
-                    Frame::new()
-                        .fill(pal.bg_block)
-                        .stroke(Stroke::new(1.0, border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(&loc.label)
-                                        .monospace()
-                                        .size(12.0)
-                                        .color(pal.text_muted),
-                                );
-                                match cur_val {
-                                    Some(v) if !v.is_empty() => {
-                                        ui.label(RichText::new(v).monospace().size(12.0));
-                                    }
-                                    Some(_) => {
-                                        ui.label(
-                                            RichText::new("（空）")
-                                                .size(12.0)
-                                                .color(pal.text_muted),
-                                        );
-                                    }
-                                    None => {
-                                        ui.label(
-                                            RichText::new("（不存在）")
-                                                .size(12.0)
-                                                .color(pal.text_muted),
-                                        );
-                                    }
-                                }
-                                if changed {
-                                    badge_pill(ui, "已变更", pal.primary);
-                                }
-                                if let Some(v) = cur_val.filter(|s| !s.is_empty()) {
-                                    if ui.small_button("复制").clicked() {
-                                        match copy_to_clipboard(v) {
-                                            Ok(()) => toast("success", "已复制"),
-                                            Err(e) => toast("error", e),
-                                        }
-                                    }
-                                }
-                                if revealable {
-                                    if ui
-                                        .small_button("目录")
-                                        .on_hover_text(&loc.path)
-                                        .clicked()
-                                    {
-                                        if let Some(p) = machine_id_location_file(&loc.field) {
-                                            let path = Path::new(&p);
-                                            reveal_or_parent(path, !path.exists());
-                                        }
-                                    }
-                                } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    for loc in &st.locations {
+                        let cur_val = machine_field_value(&st.current, &loc.field);
+                        let orig_val =
+                            backup.and_then(|b| machine_field_value(&b.ids, &loc.field));
+                        let changed = backup.is_some()
+                            && cur_val.unwrap_or("") != orig_val.unwrap_or("");
+                        let revealable = !loc.path.starts_with("HKCU\\");
+
+                        let border = if changed {
+                            pal.primary_border
+                        } else {
+                            pal.border
+                        };
+
+                        Frame::new()
+                            .fill(pal.bg_block)
+                            .stroke(Stroke::new(1.0, border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin {
+                                left: 10,
+                                right: 6,
+                                top: 4,
+                                bottom: 4,
+                            })
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
                                     ui.label(
-                                        RichText::new("注册表")
-                                            .size(11.5)
+                                        RichText::new(&loc.label)
+                                            .monospace()
+                                            .size(12.0)
                                             .color(pal.text_muted),
-                                    )
-                                    .on_hover_text(&loc.path);
-                                }
+                                    );
+                                    match cur_val {
+                                        Some(v) if !v.is_empty() => {
+                                            ui.label(
+                                                RichText::new(v)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(pal.text_primary),
+                                            );
+                                        }
+                                        Some(_) => {
+                                            ui.label(
+                                                RichText::new("（空）")
+                                                    .size(12.0)
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
+                                        None => {
+                                            ui.label(
+                                                RichText::new("（不存在）")
+                                                    .size(12.0)
+                                                    .color(pal.text_muted),
+                                            );
+                                        }
+                                    }
+                                    if changed {
+                                        let (dr, _) = ui.allocate_exact_size(
+                                            Vec2::splat(6.0),
+                                            Sense::hover(),
+                                        );
+                                        ui.painter()
+                                            .circle_filled(dr.center(), 3.0, pal.primary);
+                                        ui.allocate_rect(dr, Sense::hover())
+                                            .on_hover_text("与原始备份不同");
+                                    }
+                                    if let Some(v) = cur_val.filter(|s| !s.is_empty()) {
+                                        if tiny_icon_button(ui, pal, Icon::Copy, "复制").clicked()
+                                        {
+                                            match copy_to_clipboard(v) {
+                                                Ok(()) => toast("success", "已复制"),
+                                                Err(e) => toast("error", e),
+                                            }
+                                        }
+                                    }
+                                    if revealable {
+                                        if tiny_icon_button(ui, pal, Icon::Folder, &loc.path)
+                                            .clicked()
+                                        {
+                                            if let Some(p) = machine_id_location_file(&loc.field) {
+                                                let path = Path::new(&p);
+                                                reveal_or_parent(path, !path.exists());
+                                            }
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("注册表")
+                                                .size(11.5)
+                                                .color(pal.text_muted),
+                                        )
+                                        .on_hover_text(&loc.path);
+                                    }
+                                });
                             });
-                        });
-                    ui.add_space(4.0);
-                }
+                    }
+                });
             }
         });
     }
@@ -1124,19 +1304,17 @@ impl ToolsViewState {
                     "将生成一整套新的设备标识。首次重置前会自动备份当前机器码，之后可随时恢复。Kiro IDE 正在运行时会先关闭它，写入后再重新打开。"
                 };
                 ui.label(msg);
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("重置").color(Color32::WHITE))
-                                    .fill(pal.danger),
-                            )
+                        if solid_danger_button(ui, pal, "重置", BtnSize::Middle, None, true)
                             .clicked()
                         {
                             reset_go = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.machine_reset_confirm_open = false;
                         }
                     });
@@ -1170,21 +1348,31 @@ impl ToolsViewState {
                         "将写回 {} 备份的机器码。Kiro IDE 正在运行时会先关闭它，写入后再重新打开。",
                         format_full_datetime(Some(saved_at))
                     ));
-                    ui.add_space(12.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("恢复").color(Color32::WHITE),
-                                    )
-                                    .fill(pal.primary),
-                                )
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                "恢复",
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
                             {
                                 restore_go = true;
                             }
-                            if ui.button("取消").clicked() {
+                            if ant_button(
+                                ui,
+                                pal,
+                                "取消",
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
                                 self.machine_restore_confirm_open = false;
                             }
                         });
@@ -1223,34 +1411,57 @@ impl ToolsViewState {
         let pairs = kiro_version_pairs();
 
         section_card(ui, pal, |ui| {
-            ui.horizontal(|ui| {
-                section_header(ui, pal, Icon::Shield, pal.primary, "Kiro UA 请求头版本号", "");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!is_default, egui::Button::new("恢复默认"))
-                        .clicked()
-                    {
-                        self.ver_reset_open = true;
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.label("自定义对外请求 UA 里上报的 Kiro IDE 版本与 AWS SDK 版本，反代、测活、用量、令牌刷新与网关共用。");
-            ui.label(
-                RichText::new(
-                    "先选 IDE 版本，再选该版本官方安装包里实际打包的 @aws/codewhisperer-streaming-client 版本，保证两者始终成对。服务端会按 UA 版本号做准入，过旧的版本对 Builder ID / IdC 账号会返回 403。",
-                )
-                .size(12.0)
-                .color(pal.text_muted),
+            tool_row_header(
+                ui,
+                96.0,
+                |ui| {
+                    tool_title_bar(ui, pal, Icon::Shield, "Kiro UA 请求头版本号", |_| {});
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "自定义对外请求 UA 里上报的 Kiro IDE 版本与 AWS SDK 版本，反代、测活、用量、令牌刷新与网关共用。",
+                        )
+                        .size(13.5)
+                        .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "先选 IDE 版本，再选该版本官方安装包里实际打包的 @aws/codewhisperer-streaming-client 版本，保证两者始终成对，不会拼出官方从未发布过的组合。服务端会按 UA 版本号做准入，过旧的版本对 Builder ID / IdC 账号会返回 403。",
+                        )
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    );
+                },
+                |ui| {
+                    ui.add_enabled_ui(!is_default, |ui| {
+                        let resp = ant_button(
+                            ui,
+                            pal,
+                            "恢复默认",
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            Some(Icon::Refresh),
+                        );
+                        let resp = if is_default {
+                            resp.on_hover_text("当前已是默认版本号")
+                        } else {
+                            resp
+                        };
+                        if resp.clicked() {
+                            self.ver_reset_open = true;
+                        }
+                    });
+                },
             );
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
+            ui.add_space(14.0);
+            subtle_divider(ui, pal);
+            ui.add_space(12.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("IDE / AWS SDK").strong());
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(strong("IDE / AWS SDK", 13.0));
                 ui.add_enabled_ui(self.ver_editing, |ui| {
                     egui::ComboBox::from_id_salt("tools_kiro_ide_ver")
                         .selected_text(&self.ver_draft_ide)
@@ -1279,7 +1490,7 @@ impl ToolsViewState {
 
                     egui::ComboBox::from_id_salt("tools_kiro_sdk_ver")
                         .selected_text(&self.ver_draft_sdk)
-                        .width(135.0)
+                        .width(145.0)
                         .show_ui(ui, |ui| {
                             for (idx, sdk) in sdk_choices.iter().enumerate() {
                                 let label = if sdk_choices.len() > 1 && idx == 0 {
@@ -1298,25 +1509,28 @@ impl ToolsViewState {
                 });
 
                 if !self.ver_editing {
-                    if ui.button("修改").clicked() {
+                    if ant_button(ui, pal, "修改", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         self.ver_draft_ide = ide_cur.clone();
                         self.ver_draft_sdk = sdk_cur.clone();
                         self.ver_editing = true;
                     }
                 } else {
-                    let dirty =
-                        self.ver_draft_ide != ide_cur || self.ver_draft_sdk != sdk_cur;
+                    let dirty = self.ver_draft_ide != ide_cur || self.ver_draft_sdk != sdk_cur;
                     let complete =
                         !self.ver_draft_ide.is_empty() && !self.ver_draft_sdk.is_empty();
-                    let ok_btn = egui::Button::new(
-                        RichText::new("确定").color(Color32::WHITE),
-                    )
-                    .fill(pal.primary);
-                    if ui.add_enabled(dirty && complete, ok_btn).clicked() {
-                        self.ver_acknowledged = false;
-                        self.ver_confirm_open = true;
-                    }
-                    if ui.button("取消").clicked() {
+                    ui.add_enabled_ui(dirty && complete, |ui| {
+                        if ant_button(ui, pal, "确定", BtnKind::Primary, BtnSize::Middle, None)
+                            .clicked()
+                        {
+                            self.ver_acknowledged = false;
+                            self.ver_confirm_open = true;
+                        }
+                    });
+                    if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         self.ver_draft_ide = ide_cur.clone();
                         self.ver_draft_sdk = sdk_cur.clone();
                         self.ver_editing = false;
@@ -1324,15 +1538,17 @@ impl ToolsViewState {
                 }
             });
 
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!(
-                    "当前生效：aws-sdk-js/{sdk_cur} KiroIDE-{ide_cur}-<机器码>"
-                ))
-                .monospace()
-                .size(12.0)
-                .color(pal.text_muted),
-            );
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(RichText::new("当前生效：").size(12.0).color(pal.text_muted));
+                ui.label(
+                    RichText::new(format!("aws-sdk-js/{sdk_cur} KiroIDE-{ide_cur}-<机器码>"))
+                        .monospace()
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+            });
         });
     }
 
@@ -1356,8 +1572,8 @@ impl ToolsViewState {
         modal_window(
             ctx,
             "tools_kiro_ver_confirm",
-            "⚠ 确认更换 Kiro UA 请求头版本号",
-            540.0,
+            "确认更换 Kiro UA 请求头版本号",
+            560.0,
             &mut open_confirm,
             |ui| {
                 let is_downgrade =
@@ -1368,26 +1584,26 @@ impl ToolsViewState {
                     .is_some_and(|p| p.sdks.len() > 1 && p.sdks[0] != self.ver_draft_sdk);
 
                 if ide_cur != self.ver_draft_ide {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Kiro IDE 版本：").strong());
-                        ui.label(RichText::new(&ide_cur).strikethrough().color(pal.text_muted));
-                        ui.label("→");
-                        ui.label(RichText::new(&self.ver_draft_ide).strong().color(pal.primary));
-                        if is_downgrade {
-                            badge_pill(ui, "降级", pal.warning);
-                        }
-                    });
+                    version_change_box(
+                        ui,
+                        pal,
+                        "Kiro IDE 版本",
+                        &ide_cur,
+                        &self.ver_draft_ide,
+                        is_downgrade.then_some(("降级", TagColor::Orange)),
+                    );
+                    ui.add_space(6.0);
                 }
                 if sdk_cur != self.ver_draft_sdk {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("AWS SDK 版本：").strong());
-                        ui.label(RichText::new(&sdk_cur).strikethrough().color(pal.text_muted));
-                        ui.label("→");
-                        ui.label(RichText::new(&self.ver_draft_sdk).strong().color(pal.primary));
-                        if not_recommended {
-                            badge_pill(ui, "非推荐", pal.text_muted);
-                        }
-                    });
+                    version_change_box(
+                        ui,
+                        pal,
+                        "AWS SDK 版本",
+                        &sdk_cur,
+                        &self.ver_draft_sdk,
+                        not_recommended.then_some(("非推荐", TagColor::Default)),
+                    );
+                    ui.add_space(6.0);
                 }
                 ui.label(
                     RichText::new(format!(
@@ -1398,16 +1614,21 @@ impl ToolsViewState {
                     .size(12.0)
                     .color(pal.text_muted),
                 );
-                ui.add_space(8.0);
-                alert_box(
+                ui.add_space(10.0);
+                ant_alert(
                     ui,
+                    pal,
                     pal.warning,
-                    "修改 Kiro UA 请求头版本号可能导致账号请求失败\n该值会写入反代、账号测活、模型列表、用量查询、令牌刷新与 API Key 网关的全部请求头，保存后立即对后续请求生效。",
+                    Icon::AlertTriangle,
+                    "修改 Kiro UA 请求头版本号可能导致账号请求失败",
+                    Some(
+                        "该值会写入反代、账号测活、模型列表、用量查询、令牌刷新与 API Key 网关的全部请求头，保存后立即对后续请求生效。",
+                    ),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "• 服务端按 UA 版本号做准入：版本过旧时 Builder ID / IdC 账号会被拒绝，返回 403。",
+                        "• 服务端按 UA 版本号做准入：版本过旧时 Builder ID / IdC 账号会被拒绝，返回 403 \"User is not authorized to make this call.\"。",
                     )
                     .size(12.0)
                     .color(pal.text_muted),
@@ -1416,29 +1637,38 @@ impl ToolsViewState {
                     ui.label(
                         RichText::new("• 本次是降级操作，触发上述 403 的可能性更高。")
                             .size(12.0)
-                            .color(pal.warning),
+                            .color(Color32::from_rgb(0xd4, 0x88, 0x06)),
                     );
                 }
                 if not_recommended {
                     ui.label(
-                        RichText::new("• 该 IDE 版本同时打包了多份 SDK，你选的不是推荐的最高版本。")
-                            .size(12.0)
-                            .color(pal.warning),
+                        RichText::new(
+                            "• 该 IDE 版本同时打包了多份 SDK，你选的不是推荐的最高版本。",
+                        )
+                        .size(12.0)
+                        .color(Color32::from_rgb(0xd4, 0x88, 0x06)),
                     );
                 }
-                ui.add_space(8.0);
-                ui.checkbox(&mut self.ver_acknowledged, "我已了解上述风险，确认更换");
                 ui.add_space(10.0);
+                ui.checkbox(&mut self.ver_acknowledged, "我已了解上述风险，确认更换");
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            RichText::new("确认更换").color(Color32::WHITE),
+                        if solid_danger_button(
+                            ui,
+                            pal,
+                            "确认更换",
+                            BtnSize::Middle,
+                            None,
+                            self.ver_acknowledged,
                         )
-                        .fill(pal.danger);
-                        if ui.add_enabled(self.ver_acknowledged, btn).clicked() {
+                        .clicked()
+                        {
                             save_go = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.ver_confirm_open = false;
                         }
                     });
@@ -1466,35 +1696,33 @@ impl ToolsViewState {
         modal_window(
             ctx,
             "tools_kiro_ver_reset",
-            "⚠ 确认恢复默认版本号",
-            480.0,
+            "确认恢复默认版本号",
+            520.0,
             &mut open_reset,
             |ui| {
                 if ide_cur != DEFAULT_KIRO_IDE_VERSION {
-                    ui.horizontal(|ui| {
-                        ui.label("Kiro IDE 版本：");
-                        ui.label(RichText::new(&ide_cur).strikethrough().color(pal.text_muted));
-                        ui.label("→");
-                        ui.label(
-                            RichText::new(DEFAULT_KIRO_IDE_VERSION)
-                                .strong()
-                                .color(pal.primary),
-                        );
-                    });
+                    version_change_box(
+                        ui,
+                        pal,
+                        "Kiro IDE 版本",
+                        &ide_cur,
+                        DEFAULT_KIRO_IDE_VERSION,
+                        None,
+                    );
+                    ui.add_space(6.0);
                 }
                 if sdk_cur != DEFAULT_AWS_SDK_VERSION {
-                    ui.horizontal(|ui| {
-                        ui.label("AWS SDK 版本：");
-                        ui.label(RichText::new(&sdk_cur).strikethrough().color(pal.text_muted));
-                        ui.label("→");
-                        ui.label(
-                            RichText::new(DEFAULT_AWS_SDK_VERSION)
-                                .strong()
-                                .color(pal.primary),
-                        );
-                    });
+                    version_change_box(
+                        ui,
+                        pal,
+                        "AWS SDK 版本",
+                        &sdk_cur,
+                        DEFAULT_AWS_SDK_VERSION,
+                        None,
+                    );
+                    ui.add_space(6.0);
                 }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
                         "恢复后 UA：aws-sdk-js/{DEFAULT_AWS_SDK_VERSION} KiroIDE-{DEFAULT_KIRO_IDE_VERSION}-<机器码>"
@@ -1503,21 +1731,24 @@ impl ToolsViewState {
                     .size(12.0)
                     .color(pal.text_muted),
                 );
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("确认恢复").color(Color32::WHITE),
-                                )
-                                .fill(pal.primary),
-                            )
-                            .clicked()
+                        if ant_button(
+                            ui,
+                            pal,
+                            "确认恢复",
+                            BtnKind::Primary,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
                         {
                             reset_go = true;
                         }
-                        if ui.button("取消").clicked() {
+                        if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.ver_reset_open = false;
                         }
                     });
@@ -1547,43 +1778,78 @@ impl ToolsViewState {
         let total_requests: u64 = self.outbound_domains.iter().map(|d| d.count).sum();
 
         section_card(ui, pal, |ui| {
-            ui.horizontal(|ui| {
-                section_header(ui, pal, Icon::Server, pal.info, "出站域名统计", "");
-                badge_pill(ui, &format!("{total_hosts} 个域名"), pal.info);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(total_hosts > 0, egui::Button::new("清空"))
+            tool_row_header(
+                ui,
+                140.0,
+                |ui| {
+                    tool_title_bar(ui, pal, Icon::Globe, "出站域名统计", |ui| {
+                        ant_tag(
+                            ui,
+                            pal,
+                            &format!("{total_hosts} 个域名"),
+                            TagColor::Processing,
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "记录本应用对外访问过的所有域名，按完整主机名去重。涵盖账号 / 密钥的令牌刷新、积分与用量查询、在线登录、对话转发，以及内置浏览器打开的页面（如 Stripe 账单、Kiro 官网后台）。",
+                        )
+                        .size(13.5)
+                        .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "只要本应用对外发起请求、或内置浏览器打开某个页面，其目标域名就会登记在这里（含二 / 三 / 四级子域各自去重）。只记录域名、地址与时间，不记录请求内容与查询参数；统计保存在内存中，重启应用后清零。",
+                        )
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    );
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_enabled_ui(total_hosts > 0, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "清空",
+                            BtnKind::Danger,
+                            BtnSize::Small,
+                            Some(Icon::Trash),
+                        )
                         .clicked()
-                    {
-                        clear_outbound_domains();
-                        self.outbound_domains.clear();
-                        self.outbound_events.clear();
-                        toast("success", "已清空出站域名统计");
-                    }
-                    if ui
-                        .add_enabled(total_requests > 0, egui::Button::new("查看明细"))
+                        {
+                            clear_outbound_domains();
+                            self.outbound_domains.clear();
+                            self.outbound_events.clear();
+                            toast("success", "已清空出站域名统计");
+                        }
+                    });
+                    ui.add_enabled_ui(total_requests > 0, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "明细",
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            Some(Icon::FileText),
+                        )
                         .clicked()
-                    {
-                        self.outbound_detail_host = None;
-                        self.outbound_events = list_outbound_events(None);
-                        self.outbound_detail_open = true;
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.label("记录本应用对外访问过的所有域名，按完整主机名去重。涵盖账号 / 密钥的令牌刷新、积分与用量查询、在线登录、对话转发，以及内置浏览器打开的页面。");
-            ui.label(
-                RichText::new("只记录域名、地址与时间，不记录请求内容与查询参数；统计保存在内存中，重启应用后清零。")
-                    .size(12.0)
-                    .color(pal.text_muted),
+                        {
+                            self.outbound_detail_host = None;
+                            self.outbound_events = list_outbound_events(None);
+                            self.outbound_detail_open = true;
+                        }
+                    });
+                },
             );
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             if total_hosts == 0 {
                 ui.label(
                     RichText::new("暂无出站记录。应用对外发起请求或内置浏览器打开页面后就会显示在这里。")
-                        .size(12.5)
+                        .size(12.0)
                         .color(pal.text_muted),
                 );
             } else {
@@ -1594,24 +1860,70 @@ impl ToolsViewState {
                     .size(12.0)
                     .color(pal.text_muted),
                 );
-                ui.add_space(6.0);
+                ui.add_space(10.0);
                 let mut open_host: Option<String> = None;
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                     for d in &self.outbound_domains {
                         Frame::new()
                             .fill(pal.bg_block)
                             .stroke(Stroke::new(1.0, pal.border))
                             .corner_radius(CornerRadius::same(14))
-                            .inner_margin(Margin::symmetric(10, 4))
+                            .inner_margin(Margin {
+                                left: 10,
+                                right: 8,
+                                top: 4,
+                                bottom: 4,
+                            })
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new(&d.host).monospace().size(12.0))
-                                        .on_hover_text(&d.sample);
-                                    badge_pill(ui, &d.count.to_string(), pal.primary);
-                                    if ui
-                                        .small_button("明细")
-                                        .on_hover_text("查看该域名的出站明细")
-                                        .clicked()
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        RichText::new(&d.host)
+                                            .monospace()
+                                            .size(12.5)
+                                            .color(pal.text_primary),
+                                    )
+                                    .on_hover_text(&d.sample);
+
+                                    // Count badge matching .dt-count
+                                    let count_str = d.count.to_string();
+                                    let c_galley = ui.painter().layout_no_wrap(
+                                        count_str,
+                                        FontId::proportional(11.0),
+                                        pal.primary,
+                                    );
+                                    let cw = (c_galley.size().x + 12.0).max(18.0);
+                                    let (crect, _) = ui.allocate_exact_size(
+                                        Vec2::new(cw, 18.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        crect,
+                                        CornerRadius::same(9),
+                                        Color32::from_rgba_unmultiplied(
+                                            pal.primary.r(),
+                                            pal.primary.g(),
+                                            pal.primary.b(),
+                                            36,
+                                        ),
+                                    );
+                                    ui.painter().galley(
+                                        pos2(
+                                            crect.center().x - c_galley.size().x * 0.5,
+                                            crect.center().y - c_galley.size().y * 0.5,
+                                        ),
+                                        c_galley,
+                                        pal.primary,
+                                    );
+
+                                    if tiny_icon_button(
+                                        ui,
+                                        pal,
+                                        Icon::Activity,
+                                        "查看该域名的出站明细",
+                                    )
+                                    .clicked()
                                     {
                                         open_host = Some(d.host.clone());
                                     }
@@ -1640,7 +1952,7 @@ impl ToolsViewState {
             ctx,
             "tools_outbound_detail",
             &title,
-            720.0,
+            740.0,
             &mut open,
             |ui| {
                 ui.label(
@@ -1651,12 +1963,13 @@ impl ToolsViewState {
                     .size(12.0)
                     .color(pal.text_muted),
                 );
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 egui::ScrollArea::vertical()
                     .id_salt("tools_outbound_events_scroll")
                     .max_height(380.0)
                     .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
                         if self.outbound_events.is_empty() {
                             ui.label(
                                 RichText::new("没有明细记录。")
@@ -1664,103 +1977,129 @@ impl ToolsViewState {
                                     .color(pal.text_muted),
                             );
                         } else {
-                            for ev in &self.outbound_events {
+                            for (idx, ev) in self.outbound_events.iter().enumerate() {
+                                if idx > 0 {
+                                    subtle_divider(ui, pal);
+                                }
+                                ui.add_space(4.0);
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.0;
                                     ui.label(
                                         RichText::new(format_full_datetime(Some(ev.at)))
                                             .size(11.5)
                                             .color(pal.text_muted),
                                     );
-                                    if ui
+                                    let link_resp = ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(&ev.url).monospace().size(12.0),
+                                                RichText::new(&ev.url)
+                                                    .monospace()
+                                                    .size(12.0)
+                                                    .color(pal.text_primary),
                                             )
                                             .frame(false),
                                         )
-                                        .on_hover_text("点击复制")
-                                        .clicked()
-                                    {
+                                        .on_hover_text(format!("{}\n（点击复制）", ev.url));
+                                    if link_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if link_resp.clicked() {
                                         match copy_to_clipboard(&ev.url) {
                                             Ok(()) => toast("success", "地址已复制"),
                                             Err(e) => toast("error", e),
                                         }
                                     }
                                 });
-                                ui.separator();
+                                ui.add_space(4.0);
                             }
                         }
                     });
 
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let dl_btn = primary_btn("下载明细", pal);
-                        if ui
-                            .add_enabled(!self.outbound_events.is_empty(), dl_btn)
+                        ui.add_enabled_ui(!self.outbound_events.is_empty(), |ui| {
+                            if ant_button(
+                                ui,
+                                pal,
+                                "下载明细",
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                Some(Icon::Download),
+                            )
+                            .clicked()
+                            {
+                                let sheet = XlsxSheet {
+                                    name: "出站明细".to_string(),
+                                    columns: vec![
+                                        XlsxColumn {
+                                            title: "时间".to_string(),
+                                            width: Some(22.0),
+                                            format: Some("datetime".to_string()),
+                                            decimals: None,
+                                        },
+                                        XlsxColumn {
+                                            title: "域名".to_string(),
+                                            width: Some(34.0),
+                                            format: None,
+                                            decimals: None,
+                                        },
+                                        XlsxColumn {
+                                            title: "完整地址".to_string(),
+                                            width: Some(90.0),
+                                            format: Some("link".to_string()),
+                                            decimals: None,
+                                        },
+                                    ],
+                                    rows: self
+                                        .outbound_events
+                                        .iter()
+                                        .map(|e| {
+                                            vec![
+                                                Value::from(e.at),
+                                                Value::String(e.host.clone()),
+                                                Value::String(e.url.clone()),
+                                            ]
+                                        })
+                                        .collect(),
+                                };
+                                let scope = self
+                                    .outbound_detail_host
+                                    .as_deref()
+                                    .map(|h| {
+                                        h.chars()
+                                            .map(|c| {
+                                                if c.is_ascii_alphanumeric()
+                                                    || c == '.'
+                                                    || c == '-'
+                                                {
+                                                    c
+                                                } else {
+                                                    '_'
+                                                }
+                                            })
+                                            .collect::<String>()
+                                    })
+                                    .unwrap_or_else(|| "all".to_string());
+                                let filename =
+                                    format!("outbound-{scope}-{}.xlsx", export_stamp());
+                                spawn(async move {
+                                    match export_to_xlsx(&sheet, &filename).await {
+                                        Ok(v)
+                                            if v.get("saved").and_then(|b| b.as_bool())
+                                                == Some(true) =>
+                                        {
+                                            toast("success", "明细已导出");
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => toast("error", format!("导出失败：{e}")),
+                                    }
+                                });
+                            }
+                        });
+                        if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
                             .clicked()
                         {
-                            let sheet = XlsxSheet {
-                                name: "出站明细".to_string(),
-                                columns: vec![
-                                    XlsxColumn {
-                                        title: "时间".to_string(),
-                                        width: Some(22.0),
-                                        format: Some("datetime".to_string()),
-                                        decimals: None,
-                                    },
-                                    XlsxColumn {
-                                        title: "域名".to_string(),
-                                        width: Some(34.0),
-                                        format: None,
-                                        decimals: None,
-                                    },
-                                    XlsxColumn {
-                                        title: "完整地址".to_string(),
-                                        width: Some(90.0),
-                                        format: Some("link".to_string()),
-                                        decimals: None,
-                                    },
-                                ],
-                                rows: self
-                                    .outbound_events
-                                    .iter()
-                                    .map(|e| {
-                                        vec![
-                                            Value::from(e.at),
-                                            Value::String(e.host.clone()),
-                                            Value::String(e.url.clone()),
-                                        ]
-                                    })
-                                    .collect(),
-                            };
-                            let scope = self
-                                .outbound_detail_host
-                                .as_deref()
-                                .map(|h| {
-                                    h.chars()
-                                        .map(|c| {
-                                            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
-                                                c
-                                            } else {
-                                                '_'
-                                            }
-                                        })
-                                        .collect::<String>()
-                                })
-                                .unwrap_or_else(|| "all".to_string());
-                            let filename = format!("outbound-{scope}-{}.xlsx", export_stamp());
-                            spawn(async move {
-                                match export_to_xlsx(&sheet, &filename).await {
-                                    Ok(v) if v.get("saved").and_then(|b| b.as_bool()) == Some(true) => {
-                                        toast("success", "明细已导出");
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => toast("error", format!("导出失败：{e}")),
-                                }
-                            });
-                        }
-                        if ui.button("关闭").clicked() {
                             close_req = true;
                         }
                     });
@@ -1777,89 +2116,125 @@ impl ToolsViewState {
             .any(|(id, _, _)| self.site_testing.get(*id).copied().unwrap_or(false));
 
         section_card(ui, pal, |ui| {
-            ui.horizontal(|ui| {
-                section_header(ui, pal, Icon::Globe, pal.success, "网络检测", "");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !self.ip_loading && !any_testing,
-                            primary_btn("全部重测", pal),
+            tool_row_header(
+                ui,
+                96.0,
+                |ui| {
+                    tool_title_bar(ui, pal, Icon::Globe, "网络检测", |_| {});
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("查看当前出口 IP，并测试常用网站的连通性与延迟。")
+                            .size(13.5)
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "请求走设置里的网络代理（未配置时使用系统环境变量代理），结果反映的是本应用与 Kiro 请求实际经过的出口。延迟为发起请求到收到响应头的耗时，包含 DNS、TCP 与 TLS 握手；收到任何 HTTP 响应都算连通。",
+                        )
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    );
+                },
+                |ui| {
+                    ui.add_enabled_ui(!self.ip_loading && !any_testing, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "全部重测",
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            Some(Icon::Refresh),
                         )
                         .clicked()
-                    {
-                        self.refresh_network_all();
-                    }
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.label("查看当前出口 IP，并测试常用网站的连通性与延迟。");
-            ui.label(
-                RichText::new("请求走设置里的网络代理（未配置时使用系统环境变量代理），延迟为发起请求到收到响应头的耗时。")
-                    .size(12.0)
-                    .color(pal.text_muted),
+                        {
+                            self.refresh_network_all();
+                        }
+                    });
+                },
             );
 
-            ui.add_space(10.0);
+            ui.add_space(14.0);
             Frame::new()
                 .fill(pal.bg_block)
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 10))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     if self.ip_loading {
-                        ui.label(RichText::new("正在查询出口 IP…").color(pal.text_muted));
+                        ui.label(
+                            RichText::new("正在查询出口 IP…")
+                                .size(13.0)
+                                .color(pal.text_muted),
+                        );
                     } else if let Some(ref info) = self.ip_info {
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             let flag = info
                                 .country_code
                                 .as_deref()
                                 .map(country_flag)
                                 .unwrap_or_default();
                             if !flag.is_empty() {
-                                ui.label(RichText::new(flag).size(18.0));
+                                ui.label(RichText::new(flag).size(20.0));
                             }
-                            ui.label(RichText::new(&info.ip).monospace().size(17.0).strong());
-                            if ui.small_button("复制").clicked() {
+                            ui.label(strong(&info.ip, 18.0).monospace().color(pal.text_primary));
+                            if tiny_icon_button(ui, pal, Icon::Copy, "复制 IP").clicked() {
                                 match copy_to_clipboard(&info.ip) {
                                     Ok(()) => toast("success", "IP 已复制"),
                                     Err(e) => toast("error", e),
                                 }
                             }
                         });
-                        let mut parts: Vec<String> = Vec::new();
-                        let mut loc_parts: Vec<&str> = Vec::new();
-                        for cand in [
-                            info.country.as_deref().or(info.country_code.as_deref()),
-                            info.region.as_deref(),
-                            info.city.as_deref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            if !cand.is_empty() && !loc_parts.contains(&cand) {
-                                loc_parts.push(cand);
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            let mut loc_parts: Vec<&str> = Vec::new();
+                            for cand in [
+                                info.country.as_deref().or(info.country_code.as_deref()),
+                                info.region.as_deref(),
+                                info.city.as_deref(),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                if !cand.is_empty() && !loc_parts.contains(&cand) {
+                                    loc_parts.push(cand);
+                                }
                             }
-                        }
-                        if !loc_parts.is_empty() {
-                            parts.push(loc_parts.join(" · "));
-                        }
-                        if let Some(ref org) = info.org {
-                            parts.push(org.clone());
-                        }
-                        if let Some(ref tz) = info.timezone {
-                            parts.push(tz.clone());
-                        }
-                        parts.push(format!("来源 {}", info.source));
-                        ui.label(RichText::new(parts.join("   |   ")).size(12.0).color(pal.text_muted));
+                            if !loc_parts.is_empty() {
+                                ui.label(
+                                    RichText::new(loc_parts.join(" · "))
+                                        .size(12.0)
+                                        .color(pal.text_secondary),
+                                );
+                            }
+                            if let Some(ref org) = info.org {
+                                ui.label(
+                                    RichText::new(org).size(12.0).color(pal.text_secondary),
+                                );
+                            }
+                            if let Some(ref tz) = info.timezone {
+                                ui.label(RichText::new(tz).size(12.0).color(pal.text_secondary));
+                            }
+                            ui.label(
+                                RichText::new(format!("来源 {}", info.source))
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
+                        });
                     } else if let Some(ref err) = self.ip_error {
                         ui.label(RichText::new(err).size(12.0).color(pal.danger));
                     } else {
-                        ui.label(RichText::new("还没有查询出口 IP").size(12.0).color(pal.text_muted));
+                        ui.label(
+                            RichText::new("还没有查询出口 IP")
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        );
                     }
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             let mut retest_id: Option<&'static str> = None;
             ui.columns(5, |cols| {
                 for (idx, (id, name, host)) in SITE_TARGETS.iter().enumerate() {
@@ -1884,7 +2259,12 @@ impl ToolsViewState {
                             (
                                 "不可达".to_string(),
                                 pal.danger,
-                                Color32::from_rgba_unmultiplied(pal.danger.r(), pal.danger.g(), pal.danger.b(), 16),
+                                Color32::from_rgba_unmultiplied(
+                                    pal.danger.r(),
+                                    pal.danger.g(),
+                                    pal.danger.b(),
+                                    16,
+                                ),
                             )
                         }
                     } else {
@@ -1895,18 +2275,28 @@ impl ToolsViewState {
                         .and_then(|r| r.error.clone())
                         .unwrap_or_else(|| format!("点击重新测试 {host}"));
 
+                    let tile_id = ui.make_persistent_id(("site_tile", *id));
+                    let was_hovered = !testing
+                        && ui.ctx().read_response(tile_id).is_some_and(|r| r.hovered());
+                    let border_col = if was_hovered { pal.primary } else { pal.border };
+
                     let frame_resp = Frame::new()
                         .fill(bg_fill)
-                        .stroke(Stroke::new(1.0, pal.border))
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(8, 10))
+                        .stroke(Stroke::new(1.0, border_col))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 12))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.vertical_centered(|ui| {
-                                ui.label(RichText::new(*name).size(13.0).strong());
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                let (icon_r, _) =
+                                    ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                                paint_site_badge(ui.painter(), icon_r, id, pal);
+                                ui.add_space(4.0);
+                                ui.label(strong(*name, 13.0).color(pal.text_primary));
                                 ui.label(RichText::new(*host).size(11.0).color(pal.text_muted));
                                 ui.add_space(4.0);
-                                ui.label(RichText::new(val_text).size(14.0).strong().color(val_color));
+                                ui.label(strong(&val_text, 14.0).color(val_color));
                                 if !testing {
                                     if let Some(status) = res.and_then(|r| r.status) {
                                         ui.label(
@@ -1922,11 +2312,19 @@ impl ToolsViewState {
                                 }
                             });
                         })
-                        .response
-                        .interact(egui::Sense::click())
-                        .on_hover_text(hover);
+                        .response;
 
-                    if !testing && frame_resp.clicked() {
+                    let click_resp = ui
+                        .interact(frame_resp.rect, tile_id, Sense::click())
+                        .on_hover_text(hover);
+                    if click_resp.hovered() {
+                        ui.ctx().set_cursor_icon(if testing {
+                            egui::CursorIcon::Progress
+                        } else {
+                            egui::CursorIcon::PointingHand
+                        });
+                    }
+                    if !testing && click_resp.clicked() {
                         retest_id = Some(*id);
                     }
                 }
@@ -1935,6 +2333,500 @@ impl ToolsViewState {
                 self.test_one_site(id);
             }
         });
+    }
+}
+
+fn tool_row_header(
+    ui: &mut egui::Ui,
+    right_reserve: f32,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    let total_w = ui.available_width();
+    let left_w = (total_w - right_reserve - 16.0).max(220.0);
+    ui.horizontal_top(|ui| {
+        ui.vertical(|ui| {
+            ui.set_min_width(left_w);
+            ui.set_max_width(left_w);
+            left(ui);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            right(ui);
+        });
+    });
+}
+
+fn tool_title_bar(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    icon: Icon,
+    title: &str,
+    extra: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 9.0;
+        let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        paint_icon(ui.painter(), ir, icon, pal.text_primary);
+        ui.label(strong(title, 15.5).color(pal.text_primary));
+        extra(ui);
+    });
+}
+
+fn subtle_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
+    let avail = ui.available_width().max(20.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(avail, 1.0), Sense::hover());
+    ui.painter()
+        .line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, pal.border));
+}
+
+fn paint_status_circle(painter: &egui::Painter, center: Pos2, applied: bool, pal: &ThemePalette) {
+    if applied {
+        painter.circle_filled(center, 7.0, pal.success);
+        painter.add(Shape::line(
+            vec![
+                center + vec2(-3.2, 0.2),
+                center + vec2(-0.8, 2.8),
+                center + vec2(3.4, -2.4),
+            ],
+            Stroke::new(1.6, Color32::WHITE),
+        ));
+    } else {
+        painter.circle_stroke(center, 6.5, Stroke::new(1.4, pal.text_muted));
+        painter.line_segment(
+            [center + vec2(-3.0, 0.0), center + vec2(3.0, 0.0)],
+            Stroke::new(1.4, pal.text_muted),
+        );
+    }
+}
+
+fn tiny_icon_button(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    icon: Icon,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), pal.fill_hover);
+        }
+        let col = if resp.hovered() {
+            pal.primary
+        } else {
+            pal.text_muted
+        };
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(13.0));
+        paint_icon(ui.painter(), icon_rect, icon, col);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn ant_number_box(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    width: f32,
+    drag: egui::DragValue<'_>,
+) -> egui::Response {
+    let frame_resp = Frame::new()
+        .fill(pal.bg_input)
+        .stroke(Stroke::new(1.0, pal.border_control))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.set_min_size(Vec2::new(width - 12.0, 20.0));
+            ui.set_max_size(Vec2::new(width - 12.0, 20.0));
+            ui.spacing_mut().interact_size.y = 20.0;
+            ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+            ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+            ui.visuals_mut().widgets.active.bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.active.weak_bg_fill = Color32::TRANSPARENT;
+            ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
+            ui.centered_and_justified(|ui| ui.add_sized([width - 12.0, 20.0], drag))
+                .inner
+        });
+    frame_resp.inner
+}
+
+fn retry_status_chip(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    status: u16,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let code_str = status.to_string();
+    let code_font = FontId::new(16.0, egui::FontFamily::Monospace);
+    let label_font = FontId::proportional(11.0);
+
+    let code_col = if !enabled {
+        pal.text_disabled
+    } else if selected {
+        pal.primary
+    } else {
+        pal.text_primary
+    };
+    let label_col = if !enabled {
+        pal.text_disabled
+    } else if selected {
+        pal.primary
+    } else {
+        pal.text_muted
+    };
+
+    let code_g = ui
+        .painter()
+        .layout_no_wrap(code_str, code_font, code_col);
+    let label_g = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), label_font, label_col);
+
+    let text_w = code_g.size().x.max(label_g.size().x);
+    let text_h = code_g.size().y + 1.0 + label_g.size().y;
+    let check_sz = 14.0;
+    let gap = 8.0;
+    let pad_x = 10.0;
+    let pad_y = 6.0;
+    let w = pad_x * 2.0 + text_w + gap + check_sz;
+    let h = pad_y * 2.0 + text_h.max(check_sz);
+
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let (fill, border) = if selected {
+            (
+                Color32::from_rgba_unmultiplied(
+                    pal.primary.r(),
+                    pal.primary.g(),
+                    pal.primary.b(),
+                    if pal.is_dark { 42 } else { 28 },
+                ),
+                pal.primary,
+            )
+        } else if enabled && resp.hovered() {
+            (pal.bg_block, pal.primary)
+        } else {
+            (pal.bg_block, pal.border)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(10),
+            fill,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+
+        let tx = rect.min.x + pad_x;
+        let ty = rect.min.y + pad_y;
+        ui.painter().galley(pos2(tx, ty), code_g.clone(), code_col);
+        ui.painter().galley(
+            pos2(tx, ty + code_g.size().y + 1.0),
+            label_g,
+            label_col,
+        );
+
+        if selected {
+            let cx = rect.max.x - pad_x - check_sz * 0.5;
+            let cy = rect.center().y;
+            ui.painter()
+                .circle_filled(pos2(cx, cy), check_sz * 0.5, pal.primary);
+            ui.painter().add(Shape::line(
+                vec![
+                    pos2(cx - 3.2, cy + 0.2),
+                    pos2(cx - 0.8, cy + 2.6),
+                    pos2(cx + 3.4, cy - 2.4),
+                ],
+                Stroke::new(1.6, Color32::WHITE),
+            ));
+        }
+    }
+    resp
+}
+
+pub(crate) fn solid_danger_button(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    label: &str,
+    size: BtnSize,
+    icon: Option<Icon>,
+    enabled: bool,
+) -> egui::Response {
+    let (height, pad_x, font_sz, radius) = match size {
+        BtnSize::Small => (24.0, 7.0, 12.5, 6),
+        BtnSize::Middle => (32.0, 15.0, 14.0, 8),
+        BtnSize::Large => (40.0, 15.0, 15.5, 8),
+    };
+    let icon_sz = match size {
+        BtnSize::Small => 12.0,
+        BtnSize::Middle => 14.0,
+        BtnSize::Large => 15.0,
+    };
+    let gap = if icon.is_some() && !label.is_empty() {
+        6.0
+    } else {
+        0.0
+    };
+    let font = FontId::proportional(font_sz);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+    let content_w = if icon.is_some() {
+        icon_sz + gap + measure.size().x
+    } else {
+        measure.size().x
+    };
+    let w = (pad_x * 2.0 + content_w).max(height);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let (fill, fg) = if !enabled {
+            (pal.bg_block, pal.text_disabled)
+        } else if resp.hovered() {
+            (
+                Color32::from_rgb(
+                    pal.danger.r().saturating_add(16),
+                    pal.danger.g().saturating_add(20),
+                    pal.danger.b().saturating_add(20),
+                ),
+                Color32::WHITE,
+            )
+        } else {
+            (pal.danger, Color32::WHITE)
+        };
+        let stroke = if enabled {
+            Stroke::new(1.0, fill)
+        } else {
+            Stroke::new(1.0, pal.border)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(radius),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let mut cur_x = rect.center().x - content_w * 0.5;
+        if let Some(ic) = icon {
+            let ir = Rect::from_min_size(
+                pos2(cur_x, rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_icon(ui.painter(), ir, ic, fg);
+            cur_x += icon_sz + gap;
+        }
+        if !label.is_empty() {
+            let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+            ui.painter().galley(
+                pos2(cur_x, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg,
+            );
+        }
+    }
+    resp
+}
+
+fn ant_alert(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    color: Color32,
+    icon: Icon,
+    message: &str,
+    description: Option<&str>,
+) {
+    let bg = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        if pal.is_dark { 28 } else { 20 },
+    );
+    let stroke = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 88);
+    Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                paint_icon(ui.painter(), ir, icon, color);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    if description.is_some() {
+                        ui.label(strong(message, 13.5).color(pal.text_primary));
+                    } else {
+                        ui.label(RichText::new(message).size(13.0).color(pal.text_primary));
+                    }
+                    if let Some(desc) = description {
+                        ui.label(RichText::new(desc).size(12.5).color(pal.text_secondary));
+                    }
+                });
+            });
+        });
+}
+
+fn version_change_box(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    label: &str,
+    from: &str,
+    to: &str,
+    tag: Option<(&str, TagColor)>,
+) {
+    Frame::new()
+        .fill(pal.bg_block)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(strong(label, 13.0).color(pal.text_primary));
+                ui.label(
+                    RichText::new(from)
+                        .monospace()
+                        .size(14.0)
+                        .strikethrough()
+                        .color(pal.text_muted),
+                );
+                ui.label(RichText::new("→").color(pal.text_muted));
+                ui.label(strong(to, 14.0).monospace().color(pal.primary));
+                if let Some((t_lbl, tc)) = tag {
+                    ant_tag(ui, pal, t_lbl, tc);
+                }
+            });
+        });
+}
+
+fn paint_site_badge(painter: &egui::Painter, rect: Rect, id: &str, pal: &ThemePalette) {
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.5;
+    match id {
+        "github" => {
+            let bg = if pal.is_dark {
+                Color32::from_rgb(0xf0, 0xf6, 0xfc)
+            } else {
+                Color32::from_rgb(0x1f, 0x23, 0x28)
+            };
+            let fg = if pal.is_dark {
+                Color32::from_rgb(0x1f, 0x23, 0x28)
+            } else {
+                Color32::WHITE
+            };
+            painter.circle_filled(c, r, bg);
+            painter.circle_filled(c + vec2(0.0, 2.0), r * 0.45, fg);
+            painter.add(Shape::convex_polygon(
+                vec![c + vec2(-5.5, -2.0), c + vec2(-4.5, -7.5), c + vec2(-1.0, -4.5)],
+                fg,
+                Stroke::NONE,
+            ));
+            painter.add(Shape::convex_polygon(
+                vec![c + vec2(5.5, -2.0), c + vec2(4.5, -7.5), c + vec2(1.0, -4.5)],
+                fg,
+                Stroke::NONE,
+            ));
+        }
+        "google" => {
+            let bg = if pal.is_dark {
+                Color32::from_rgb(0x28, 0x2c, 0x34)
+            } else {
+                Color32::from_rgb(0xf3, 0xf4, 0xf6)
+            };
+            painter.circle_filled(c, r, bg);
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                "G",
+                FontId::new(16.0, egui::FontFamily::Name("bold".into())),
+                Color32::from_rgb(0x42, 0x85, 0xf4),
+            );
+        }
+        "youtube" => {
+            let yt_rect = Rect::from_center_size(c, vec2(r * 2.0, r * 1.42));
+            painter.rect_filled(
+                yt_rect,
+                CornerRadius::same(6),
+                Color32::from_rgb(0xff, 0x00, 0x00),
+            );
+            painter.add(Shape::convex_polygon(
+                vec![
+                    c + vec2(-3.5, -4.5),
+                    c + vec2(5.0, 0.0),
+                    c + vec2(-3.5, 4.5),
+                ],
+                Color32::WHITE,
+                Stroke::NONE,
+            ));
+        }
+        "kiro" => {
+            let k_rect = Rect::from_center_size(c, Vec2::splat(r * 1.85));
+            painter.rect_filled(
+                k_rect,
+                CornerRadius::same(7),
+                Color32::from_rgb(0x7c, 0x3a, 0xed),
+            );
+            painter.circle_filled(c + vec2(0.0, -1.0), r * 0.48, Color32::WHITE);
+            painter.circle_filled(
+                c + vec2(-2.2, -1.5),
+                1.5,
+                Color32::from_rgb(0x7c, 0x3a, 0xed),
+            );
+            painter.circle_filled(
+                c + vec2(2.2, -1.5),
+                1.5,
+                Color32::from_rgb(0x7c, 0x3a, 0xed),
+            );
+        }
+        _ => {
+            // amazon
+            let bg = if pal.is_dark {
+                Color32::from_rgb(0x23, 0x2f, 0x3e)
+            } else {
+                Color32::from_rgb(0x11, 0x18, 0x27)
+            };
+            painter.circle_filled(c, r, bg);
+            painter.text(
+                c + vec2(0.0, -1.5),
+                Align2::CENTER_CENTER,
+                "a",
+                FontId::new(15.0, egui::FontFamily::Name("bold".into())),
+                Color32::WHITE,
+            );
+            painter.add(Shape::line(
+                vec![
+                    c + vec2(-6.0, 5.5),
+                    c + vec2(0.0, 8.0),
+                    c + vec2(6.0, 5.5),
+                ],
+                Stroke::new(1.8, Color32::from_rgb(0xff, 0x99, 0x00)),
+            ));
+        }
     }
 }
 
@@ -1976,18 +2868,4 @@ fn country_flag(code: &str) -> String {
         .iter()
         .filter_map(|&b| char::from_u32(0x1F1E6 + (b.to_ascii_uppercase() - b'A') as u32))
         .collect()
-}
-
-pub(crate) fn alert_box(ui: &mut egui::Ui, color: Color32, text: &str) {
-    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22);
-    let stroke = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 95);
-    Frame::new()
-        .fill(bg)
-        .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(text).size(12.5).color(color));
-        });
 }

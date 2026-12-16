@@ -11,13 +11,18 @@ use crate::types::{
     ProxyApiKeyView, ProxyKeyStats, ProxyKeyUsage, ProxyKeyUsageRecord, ProxyStatus,
 };
 use crate::ui::helpers::{copy_to_clipboard, format_credits, format_full_datetime};
+use crate::ui::icons::Icon;
 use crate::ui::theme::ThemePalette;
 use crate::ui::views::context::{ProxyModalRequest, UiShared};
 use crate::ui::widgets::{
-    badge_pill, chip_toggle, line_chart, modal_window, quota_bar, stat_tile, LinePoint,
+    ant_button, ant_switch_sized, ant_tag, chip_toggle, line_chart, modal_window, quota_bar,
+    strong, BtnKind, BtnSize, LinePoint, TagColor,
 };
 use chrono::{Duration as ChronoDuration, Local, NaiveDate};
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
+use egui::{
+    pos2, Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, RichText,
+    Sense, Shadow, Stroke, Vec2,
+};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -380,7 +385,13 @@ impl ProxyModalsState {
         self.try_error = None;
     }
 
-    fn copy_curl(ep: EndpointSpec, base_url: &str, api_key: &str, default_model: &str, custom_body: Option<&str>) {
+    fn copy_curl(
+        ep: EndpointSpec,
+        base_url: &str,
+        api_key: &str,
+        default_model: &str,
+        custom_body: Option<&str>,
+    ) {
         let key = if api_key.trim().is_empty() {
             "YOUR_API_KEY"
         } else {
@@ -394,7 +405,10 @@ impl ProxyModalsState {
                 parts.push(format!("-H {}", shell_quote(&format!("x-api-key: {key}"))));
             }
             AuthStyle::Gemini => {
-                parts.push(format!("-H {}", shell_quote(&format!("x-goog-api-key: {key}"))));
+                parts.push(format!(
+                    "-H {}",
+                    shell_quote(&format!("x-goog-api-key: {key}"))
+                ));
             }
             AuthStyle::Bearer => {
                 parts.push(format!(
@@ -466,100 +480,164 @@ impl ProxyModalsState {
         let running = st.running;
 
         let mut open = self.endpoints_open;
-        modal_window(ctx, "proxy_endpoints_modal", "API 端点", 1040.0, &mut open, |ui| {
-            ui.set_min_height(520.0);
-            ui.columns(2, |cols| {
+        let modal_w = (ctx.content_rect().width() - 48.0).clamp(760.0, 1140.0);
+        modal_window(ctx, "proxy_endpoints_modal", "API 端点", modal_w, &mut open, |ui| {
+            let avail_w = ui.available_width();
+            let left_w = 390.0_f32.min(avail_w * 0.42);
+            let right_w = (avail_w - left_w - 16.0).max(280.0);
+
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+
                 // 左栏：端点列表
-                egui::ScrollArea::vertical()
-                    .id_salt(egui::Id::NULL.with("proxy_endpoints_list_scroll"))
-                    .max_height(520.0)
-                    .show(&mut cols[0], |ui| {
-                        for (group, title) in [
-                            (EndpointGroup::Api, "API 端点"),
-                            (EndpointGroup::Admin, "管理 API（需要 API Key）"),
-                        ] {
-                            ui.label(RichText::new(title).strong().size(12.5).color(palette.text_muted));
-                            ui.add_space(4.0);
-                            for &ep in ENDPOINTS.iter().filter(|e| e.group == group) {
-                                let active = self.selected_endpoint_id == Some(ep.id);
-                                let bg = if active {
-                                    palette.primary_soft
-                                } else {
-                                    palette.bg_block
-                                };
-                                let border = if active {
-                                    Stroke::new(1.0, palette.primary)
-                                } else {
-                                    Stroke::new(1.0, Color32::TRANSPARENT)
-                                };
-                                let mut action_clicked = false;
-                                let resp = Frame::new()
-                                    .fill(bg)
-                                    .stroke(border)
-                                    .corner_radius(CornerRadius::same(7))
-                                    .inner_margin(Margin::symmetric(8, 6))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let m_color = if ep.method == "GET" {
-                                                palette.success
-                                            } else {
-                                                palette.info
-                                            };
-                                            badge_pill(ui, ep.method, m_color);
-                                            ui.vertical(|ui| {
-                                                ui.label(RichText::new(ep.path).monospace().strong().size(12.0));
-                                                ui.label(RichText::new(ep.desc).size(11.0).color(palette.text_muted));
-                                            });
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if ui
-                                                    .add_enabled(!self.try_sending, egui::Button::new("▶").small())
-                                                    .on_hover_text("模拟请求")
-                                                    .clicked()
-                                                {
-                                                    action_clicked = true;
-                                                    self.select_endpoint(ep, &default_model);
-                                                    self.send_try_request(ep, &default_model, running);
-                                                }
-                                                if ui
-                                                    .small_button("复制")
-                                                    .on_hover_text("复制 curl")
-                                                    .clicked()
-                                                {
-                                                    action_clicked = true;
-                                                    let custom = if active {
-                                                        Some(self.request_body.as_str())
-                                                    } else {
-                                                        None
-                                                    };
-                                                    Self::copy_curl(ep, &base_url, &api_key, &default_model, custom);
-                                                }
+                ui.allocate_ui(Vec2::new(left_w, 540.0), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(egui::Id::NULL.with("proxy_endpoints_list_scroll"))
+                        .max_height(540.0)
+                        .show(ui, |ui| {
+                            for (g_idx, (group, title)) in [
+                                (EndpointGroup::Api, "API 端点"),
+                                (EndpointGroup::Admin, "管理 API（需要 API Key）"),
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                if g_idx > 0 {
+                                    ui.add_space(10.0);
+                                }
+                                ui.label(strong(*title, 12.0).color(palette.text_muted));
+                                ui.add_space(6.0);
+
+                                for &ep in ENDPOINTS.iter().filter(|e| e.group == *group) {
+                                    let active = self.selected_endpoint_id == Some(ep.id);
+                                    let row_id = ui.make_persistent_id(("ep_row", ep.id));
+                                    let hovered = ui.ctx().read_response(row_id).is_some_and(|r| r.hovered());
+                                    let bg = if active || hovered {
+                                        palette.bg_block
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let border = if active {
+                                        Stroke::new(1.0, palette.primary)
+                                    } else {
+                                        Stroke::new(1.0, Color32::TRANSPARENT)
+                                    };
+                                    let mut action_clicked = false;
+                                    let resp = Frame::new()
+                                        .fill(bg)
+                                        .stroke(border)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width((left_w - 22.0).max(200.0));
+                                            ui.horizontal(|ui| {
+                                                paint_method_badge(ui, palette, ep.method);
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 1.0;
+                                                    ui.label(
+                                                        RichText::new(ep.path)
+                                                            .monospace()
+                                                            .size(12.0)
+                                                            .color(palette.text_primary),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(ep.desc)
+                                                            .size(11.0)
+                                                            .color(palette.text_muted),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 2.0;
+                                                        ui.add_enabled_ui(!self.try_sending, |ui| {
+                                                            if ant_button(
+                                                                ui,
+                                                                palette,
+                                                                "",
+                                                                BtnKind::Text,
+                                                                BtnSize::Small,
+                                                                Some(Icon::Zap),
+                                                            )
+                                                            .on_hover_text("模拟请求")
+                                                            .clicked()
+                                                            {
+                                                                action_clicked = true;
+                                                                self.select_endpoint(
+                                                                    ep,
+                                                                    &default_model,
+                                                                );
+                                                                self.send_try_request(
+                                                                    ep,
+                                                                    &default_model,
+                                                                    running,
+                                                                );
+                                                            }
+                                                        });
+                                                        if ant_button(
+                                                            ui,
+                                                            palette,
+                                                            "",
+                                                            BtnKind::Text,
+                                                            BtnSize::Small,
+                                                            Some(Icon::Copy),
+                                                        )
+                                                        .on_hover_text("复制 curl")
+                                                        .clicked()
+                                                        {
+                                                            action_clicked = true;
+                                                            let custom = if active {
+                                                                Some(self.request_body.as_str())
+                                                            } else {
+                                                                None
+                                                            };
+                                                            Self::copy_curl(
+                                                                ep,
+                                                                &base_url,
+                                                                &api_key,
+                                                                &default_model,
+                                                                custom,
+                                                            );
+                                                        }
+                                                    },
+                                                );
                                             });
                                         });
-                                    });
-                                if !action_clicked && resp.response.interact(egui::Sense::click()).clicked() {
-                                    self.select_endpoint(ep, &default_model);
+                                    let row_click = ui.interact(
+                                        resp.response.rect,
+                                        row_id,
+                                        Sense::click(),
+                                    );
+                                    if row_click.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if !action_clicked && row_click.clicked() {
+                                        self.select_endpoint(ep, &default_model);
+                                    }
+                                    ui.add_space(2.0);
                                 }
-                                ui.add_space(3.0);
                             }
-                            ui.add_space(8.0);
-                        }
-                    });
+                        });
+                });
 
-                // 右栏：请求体与响应面板
+                // 右栏：请求与响应面板
                 Frame::new()
                     .fill(palette.bg_card)
                     .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(10))
+                    .shadow(Shadow::NONE)
                     .inner_margin(Margin::same(12))
-                    .show(&mut cols[1], |ui| {
-                        ui.set_min_height(500.0);
+                    .show(ui, |ui| {
+                        ui.set_width((right_w - 26.0).max(240.0));
+                        ui.set_min_height(516.0);
+
                         let Some(ep) = self
                             .selected_endpoint_id
                             .and_then(|id| ENDPOINTS.iter().find(|e| e.id == id).copied())
                         else {
                             ui.centered_and_justified(|ui| {
                                 ui.label(
-                                    RichText::new("点左侧任意端点查看请求，点 ▶ 直接发一次")
+                                    RichText::new("点左侧任意端点查看请求，点 ⚡ 直接发一次")
                                         .size(13.0)
                                         .color(palette.text_muted),
                                 );
@@ -568,43 +646,57 @@ impl ProxyModalsState {
                         };
 
                         ui.horizontal(|ui| {
-                            let m_color = if ep.method == "GET" {
-                                palette.success
-                            } else {
-                                palette.info
-                            };
-                            badge_pill(ui, ep.method, m_color);
+                            paint_method_badge(ui, palette, ep.method);
                             ui.label(
-                                RichText::new(format!("{base_url}{}", ep.request_path(&default_model)))
-                                    .monospace()
-                                    .size(12.0),
+                                RichText::new(format!(
+                                    "{base_url}{}",
+                                    ep.request_path(&default_model)
+                                ))
+                                .monospace()
+                                .size(12.0)
+                                .color(palette.text_primary),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let send_btn = egui::Button::new(
-                                    RichText::new(if self.try_sending { "发送中…" } else { "发送" })
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(palette.primary);
-                                if ui.add_enabled(!self.try_sending, send_btn).clicked() {
-                                    self.send_try_request(ep, &default_model, running);
-                                }
+                                ui.add_enabled_ui(!self.try_sending, |ui| {
+                                    let lbl = if self.try_sending { "发送中…" } else { "发送" };
+                                    if ant_button(
+                                        ui,
+                                        palette,
+                                        lbl,
+                                        BtnKind::Primary,
+                                        BtnSize::Small,
+                                        Some(Icon::Zap),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.send_try_request(ep, &default_model, running);
+                                    }
+                                });
                             });
                         });
 
-                        ui.add_space(8.0);
+                        ui.add_space(12.0);
                         if ep.method == "POST" {
-                            ui.label(RichText::new("请求体").strong().size(12.5));
-                            ui.add_space(4.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt(egui::Id::NULL.with("proxy_try_req_body_scroll"))
-                                .max_height(180.0)
+                            ui.label(strong("请求体", 12.0).color(palette.text_primary));
+                            ui.add_space(6.0);
+                            Frame::new()
+                                .fill(palette.bg_card)
+                                .stroke(Stroke::new(1.0, palette.border_control))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(8))
                                 .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut self.request_body)
-                                            .font(egui::TextStyle::Monospace)
-                                            .desired_width(f32::INFINITY)
-                                            .desired_rows(7),
-                                    );
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(egui::Id::NULL.with("proxy_try_req_body_scroll"))
+                                        .max_height(170.0)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut self.request_body)
+                                                    .frame(Frame::NONE)
+                                                    .font(egui::TextStyle::Monospace)
+                                                    .desired_width(f32::INFINITY)
+                                                    .desired_rows(7),
+                                            );
+                                        });
                                 });
                         } else {
                             ui.label(
@@ -614,37 +706,48 @@ impl ProxyModalsState {
                             );
                         }
 
-                        ui.add_space(10.0);
+                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("响应").strong().size(12.5));
+                            ui.label(strong("响应", 12.0).color(palette.text_primary));
                             if let Some(ref resp) = self.try_response {
-                                let st_color = if (200..300).contains(&resp.status) {
-                                    palette.success
+                                let st_tag = if (200..300).contains(&resp.status) {
+                                    TagColor::Success
                                 } else if resp.status == 429 {
-                                    palette.warning
+                                    TagColor::Warning
                                 } else {
-                                    palette.danger
+                                    TagColor::Error
                                 };
-                                badge_pill(
+                                ant_tag(
                                     ui,
+                                    palette,
                                     &format!("{} {}", resp.status, resp.status_text),
-                                    st_color,
+                                    st_tag,
                                 );
                                 ui.label(
                                     RichText::new(format!("{}ms", resp.duration_ms))
-                                        .size(11.5)
+                                        .size(12.0)
                                         .color(palette.text_muted),
                                 );
                                 if !resp.content_type.is_empty() {
                                     let ct = resp.content_type.split(';').next().unwrap_or("");
                                     ui.label(
                                         RichText::new(format!("· {ct}"))
-                                            .size(11.5)
+                                            .size(12.0)
                                             .color(palette.text_muted),
                                     );
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("复制响应").clicked() {
+                                    if ant_button(
+                                        ui,
+                                        palette,
+                                        "",
+                                        BtnKind::Text,
+                                        BtnSize::Small,
+                                        Some(Icon::Copy),
+                                    )
+                                    .on_hover_text("复制响应")
+                                    .clicked()
+                                    {
                                         let _ = copy_to_clipboard(&resp.raw);
                                         toast(
                                             "success",
@@ -659,19 +762,39 @@ impl ProxyModalsState {
                             }
                         });
 
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         Frame::new()
                             .fill(palette.bg_code)
                             .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(10))
+                            .inner_margin(Margin::symmetric(12, 10))
                             .show(ui, |ui| {
-                                ui.set_min_height(180.0);
+                                ui.set_min_height(200.0);
+                                ui.set_width(ui.available_width());
                                 if self.try_sending {
                                     ui.centered_and_justified(|ui| {
-                                        ui.label(RichText::new("等待响应…").color(palette.text_muted));
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(
+                                                RichText::new("等待响应…")
+                                                    .size(13.0)
+                                                    .color(palette.text_muted),
+                                            );
+                                        });
                                     });
                                 } else if let Some(ref err) = self.try_error {
-                                    ui.label(RichText::new(err).color(palette.danger).size(12.5));
+                                    let (bg, border, _) = palette.tag(TagColor::Error);
+                                    Frame::new()
+                                        .fill(bg)
+                                        .stroke(Stroke::new(1.0, border))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(10))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new(err)
+                                                    .size(12.5)
+                                                    .color(palette.text_primary),
+                                            );
+                                        });
                                 } else if let Some(ref resp) = self.try_response {
                                     egui::ScrollArea::vertical()
                                         .id_salt(egui::Id::NULL.with("proxy_try_resp_body_scroll"))
@@ -679,18 +802,26 @@ impl ProxyModalsState {
                                         .show(ui, |ui| {
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(&resp.body).monospace().size(12.0),
+                                                    RichText::new(&resp.body)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .color(palette.text_primary),
                                                 )
-                                                .selectable(true),
+                                                .selectable(true)
+                                                .wrap(),
                                             );
                                         });
                                 } else {
-                                    ui.label(RichText::new("还没有发送").size(12.0).color(palette.text_muted));
+                                    ui.label(
+                                        RichText::new("还没有发送")
+                                            .size(12.0)
+                                            .color(palette.text_muted),
+                                    );
                                 }
                             });
 
                         if self.try_response.as_ref().is_some_and(|r| r.truncated) {
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label(
                                 RichText::new("响应太长，只显示了前 100 万字符；右上角复制的是完整内容。")
                                     .size(11.0)
@@ -721,8 +852,9 @@ impl ProxyModalsState {
         };
 
         let mut open = self.keys_open;
-        modal_window(ctx, "proxy_keys_modal", &title, 960.0, &mut open, |ui| {
-            ui.set_min_height(500.0);
+        let modal_w = (ctx.content_rect().width() - 48.0).clamp(760.0, 1080.0);
+        modal_window(ctx, "proxy_keys_modal", &title, modal_w, &mut open, |ui| {
+            ui.set_min_height(520.0);
             if let Some(d) = detail {
                 self.render_key_detail_view(ui, palette, &d);
             } else {
@@ -739,32 +871,60 @@ impl ProxyModalsState {
     }
 
     fn render_key_list_view(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
-        // 新建表单
-        Frame::new()
-            .fill(palette.bg_block)
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("名称：").size(12.5));
-                    let name_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.new_name)
-                            .desired_width(240.0)
-                            .hint_text("例如：给 Cherry Studio 用（留空自动命名）"),
+        // 顶部新建表单 (3 列对齐)
+        let avail_w = ui.available_width();
+        let name_w = (avail_w * 0.44).max(200.0);
+        let limit_w = (avail_w * 0.26).max(130.0);
+        let btn_w = (avail_w - name_w - limit_w - 24.0).max(110.0);
+
+        let mut enter_pressed = false;
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.allocate_ui(Vec2::new(name_w, 56.0), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(RichText::new("名称").size(13.0).color(palette.text_primary));
+                    let resp = ant_input_box(
+                        ui,
+                        palette,
+                        &mut self.new_name,
+                        name_w,
+                        "例如：给 Cherry Studio 用（留空自动命名）",
                     );
-                    ui.label(RichText::new("积分额度：").size(12.5));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_limit_buf)
-                            .desired_width(130.0)
-                            .hint_text("不填或 0 为不限"),
+                    enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                });
+            });
+
+            ui.allocate_ui(Vec2::new(limit_w, 56.0), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(RichText::new("积分额度").size(13.0).color(palette.text_primary));
+                    ant_input_box(
+                        ui,
+                        palette,
+                        &mut self.new_limit_buf,
+                        limit_w,
+                        "不填或 0 为不限",
                     );
-                    let add_btn = egui::Button::new(
-                        RichText::new("+ 添加 Key").color(Color32::WHITE),
+                });
+            });
+
+            ui.allocate_ui(Vec2::new(btn_w, 56.0), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.label(RichText::new(" ").size(13.0));
+                    if ant_button(
+                        ui,
+                        palette,
+                        "添加 Key",
+                        BtnKind::Primary,
+                        BtnSize::Middle,
+                        Some(Icon::Plus),
                     )
-                    .fill(palette.primary);
-                    let enter_pressed =
-                        name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.add(add_btn).clicked() || enter_pressed {
+                    .clicked()
+                        || enter_pressed
+                    {
                         let limit = self
                             .new_limit_buf
                             .trim()
@@ -772,7 +932,8 @@ impl ProxyModalsState {
                             .ok()
                             .filter(|v| v.is_finite() && *v > 0.0)
                             .unwrap_or(0.0);
-                        let name_opt = Some(self.new_name.trim().to_string()).filter(|s| !s.is_empty());
+                        let name_opt =
+                            Some(self.new_name.trim().to_string()).filter(|s| !s.is_empty());
                         let created = create_proxy_key(name_opt, Some(limit));
                         self.new_name.clear();
                         self.new_limit_buf.clear();
@@ -782,133 +943,271 @@ impl ProxyModalsState {
                     }
                 });
             });
+        });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("全部 API Key（{}）", self.keys.len())).strong().size(13.5));
+            ui.label(
+                strong(format!("全部 API Key（{}）", self.keys.len()), 14.0)
+                    .color(palette.text_primary),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.small_button("⟳ 刷新").clicked() {
+                if ant_button(
+                    ui,
+                    palette,
+                    "刷新",
+                    BtnKind::Text,
+                    BtnSize::Small,
+                    Some(Icon::Refresh),
+                )
+                .clicked()
+                {
                     self.reload_keys();
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
-        if self.keys.is_empty() {
-            ui.label(RichText::new("还没有 API Key，在上面添加一个").color(palette.text_muted));
-            return;
-        }
-
-        let keys_snapshot = self.keys.clone();
-        egui::ScrollArea::vertical()
-            .id_salt(egui::Id::NULL.with("proxy_keys_table_scroll"))
-            .max_height(380.0)
+        // 边框表格容器 (.table-area)
+        Frame::new()
+            .fill(palette.bg_card)
+            .stroke(Stroke::new(1.0, palette.border))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::ZERO)
             .show(ui, |ui| {
-                for item in keys_snapshot {
-                    let is_def = item.is_default == Some(true);
-                    let revealed = self.revealed_keys.contains(&item.id);
-                    Frame::new()
-                        .fill(palette.bg_block)
-                        .stroke(Stroke::new(1.0, palette.border))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&item.name).strong().size(13.0));
-                                if is_def {
-                                    badge_pill(ui, "当前使用", palette.success);
-                                } else if !item.enabled {
-                                    badge_pill(ui, "已停用", palette.text_muted);
-                                }
-                                ui.add_space(8.0);
-                                let key_disp = if revealed {
-                                    item.key.clone()
-                                } else {
-                                    mask_key_compact(&item.key)
-                                };
-                                ui.label(RichText::new(key_disp).monospace().size(12.0));
-                                if ui.small_button(if revealed { "隐藏" } else { "显示" }).clicked() {
-                                    if revealed {
-                                        self.revealed_keys.remove(&item.id);
-                                    } else {
-                                        self.revealed_keys.insert(item.id.clone());
-                                    }
-                                }
-                                if ui.small_button("复制").clicked() {
-                                    let _ = copy_to_clipboard(&item.key);
-                                    toast("success", "API Key 已复制");
-                                }
+                let table_w = ui.available_width();
+                let cols = compute_keys_col_widths(table_w);
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add_enabled(!is_def, egui::Button::new(RichText::new("删除").color(palette.danger)).small())
-                                        .on_disabled_hover_text("当前使用的 Key 不能删除，可以在外面重新生成")
-                                        .clicked()
-                                    {
-                                        self.confirm_delete_target = Some(item.clone());
-                                    }
-                                    if ui
-                                        .add_enabled(
-                                            !is_def && item.enabled,
-                                            egui::Button::new("使用该 Key").small(),
-                                        )
-                                        .on_disabled_hover_text(if is_def {
-                                            "正在使用这个 Key"
-                                        } else {
-                                            "已停用的 Key 不能使用，请先启用"
-                                        })
-                                        .clicked()
-                                    {
-                                        self.confirm_default_target = Some(item.clone());
-                                    }
-                                    if ui.small_button("编辑").clicked() {
-                                        self.start_edit_key(&item);
-                                    }
-                                    if ui.small_button("统计").clicked() {
-                                        self.detail_id = Some(item.id.clone());
-                                        self.usage = None;
-                                        self.trigger_load_usage(&item.id);
-                                    }
-                                    let mut enabled = item.enabled;
-                                    ui.add_enabled_ui(!is_def, |ui| {
-                                        if ui.checkbox(&mut enabled, "启用").changed() {
-                                            match update_proxy_key(&item.id, None, None, Some(enabled)) {
-                                                Ok(()) => self.reload_keys(),
-                                                Err(e) => toast("error", e),
-                                            }
-                                        }
-                                    });
-                                });
-                            });
+                // 表头
+                render_table_header(
+                    ui,
+                    palette,
+                    &cols,
+                    &[
+                        ("名称", Align::LEFT),
+                        ("API Key", Align::LEFT),
+                        ("额度", Align::LEFT),
+                        ("请求", Align::RIGHT),
+                        ("启用", Align::Center),
+                        ("操作", Align::Center),
+                    ],
+                );
 
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let limit_text = if item.credit_limit > 0.0 {
-                                    format_credits(Some(item.credit_limit), true)
-                                } else {
-                                    "不限".to_string()
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "额度：{} / {limit_text}　|　请求：{} 次（失败 {}）　|　Tokens：入 {} / 出 {}",
-                                        format_credits(Some(item.total.credits), true),
-                                        item.total.requests,
-                                        item.total.failed,
-                                        compact_tokens(item.total.input_tokens),
-                                        compact_tokens(item.total.output_tokens),
-                                    ))
-                                    .size(11.5)
-                                    .color(palette.text_muted),
-                                );
-                            });
-                            if item.credit_limit > 0.0 {
-                                ui.add_space(4.0);
-                                quota_bar(ui, palette, item.total.credits, item.credit_limit, 6.0);
-                            }
-                        });
-                    ui.add_space(6.0);
+                if self.keys.is_empty() {
+                    ui.add_space(32.0);
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("还没有 API Key，在上面添加一个")
+                                .size(13.0)
+                                .color(palette.text_muted),
+                        );
+                    });
+                    ui.add_space(32.0);
+                    return;
                 }
+
+                let keys_snapshot = self.keys.clone();
+                egui::ScrollArea::vertical()
+                    .id_salt(egui::Id::NULL.with("proxy_keys_table_scroll"))
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for (idx, item) in keys_snapshot.iter().enumerate() {
+                            if idx > 0 {
+                                paint_hairline_divider(ui, palette.border_secondary);
+                            }
+                            self.render_key_table_row(ui, palette, item, &cols);
+                        }
+                    });
             });
+    }
+
+    fn render_key_table_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        palette: &ThemePalette,
+        item: &ProxyApiKeyView,
+        cols: &[f32; 6],
+    ) {
+        let is_def = item.is_default == Some(true);
+        let revealed = self.revealed_keys.contains(&item.id);
+        let row_h = if item.credit_limit > 0.0 { 44.0 } else { 38.0 };
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            // 0: 名称
+            ui.allocate_ui_with_layout(
+                Vec2::new(cols[0], row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(10.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(
+                        egui::Label::new(strong(&item.name, 13.0).color(palette.text_primary))
+                            .truncate(),
+                    );
+                    if is_def {
+                        ant_tag(ui, palette, "当前使用", TagColor::Success);
+                    } else if !item.enabled {
+                        ant_tag(ui, palette, "已停用", TagColor::Default);
+                    }
+                },
+            );
+
+            // 1: API Key
+            ui.allocate_ui_with_layout(
+                Vec2::new(cols[1], row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let key_disp = if revealed {
+                        item.key.clone()
+                    } else {
+                        mask_key_compact(&item.key)
+                    };
+                    ui.label(
+                        RichText::new(key_disp)
+                            .monospace()
+                            .size(12.0)
+                            .color(palette.text_primary),
+                    );
+                    if ant_link(ui, palette, if revealed { "隐藏" } else { "显示" }, 11.5, true)
+                        .clicked()
+                    {
+                        if revealed {
+                            self.revealed_keys.remove(&item.id);
+                        } else {
+                            self.revealed_keys.insert(item.id.clone());
+                        }
+                    }
+                    if ant_button(
+                        ui,
+                        palette,
+                        "",
+                        BtnKind::Text,
+                        BtnSize::Small,
+                        Some(Icon::Copy),
+                    )
+                    .on_hover_text("复制 Key")
+                    .clicked()
+                    {
+                        let _ = copy_to_clipboard(&item.key);
+                        toast("success", "API Key 已复制");
+                    }
+                },
+            );
+
+            // 2: 额度
+            ui.allocate_ui_with_layout(
+                Vec2::new(cols[2], row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(8.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        let limit_text = if item.credit_limit > 0.0 {
+                            format_credits(Some(item.credit_limit), true)
+                        } else {
+                            "不限".to_string()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.label(
+                                RichText::new(format_credits(Some(item.total.credits), true))
+                                    .size(12.0)
+                                    .color(palette.text_primary),
+                            );
+                            ui.label(
+                                RichText::new(format!("/ {limit_text}"))
+                                    .size(12.0)
+                                    .color(palette.text_muted),
+                            );
+                        });
+                        if item.credit_limit > 0.0 {
+                            ui.allocate_ui(Vec2::new((cols[2] - 18.0).max(60.0), 5.0), |ui| {
+                                quota_bar(ui, palette, item.total.credits, item.credit_limit, 4.0);
+                            });
+                        }
+                    });
+                },
+            );
+
+            // 3: 请求 (right)
+            ui.allocate_ui_with_layout(
+                Vec2::new(cols[3], row_h),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(item.total.requests.to_string())
+                            .size(12.5)
+                            .color(palette.text_primary),
+                    );
+                },
+            );
+
+            // 4: 启用 (switch)
+            ui.allocate_ui_with_layout(
+                Vec2::new(cols[4], row_h),
+                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| {
+                    let mut enabled = item.enabled;
+                    ui.add_enabled_ui(!is_def, |ui| {
+                        if ant_switch_sized(ui, palette, &mut enabled, BtnSize::Small).changed() {
+                            match update_proxy_key(&item.id, None, None, Some(enabled)) {
+                                Ok(()) => self.reload_keys(),
+                                Err(e) => toast("error", e),
+                            }
+                        }
+                    });
+                },
+            );
+
+            // 5: 操作
+            ui.allocate_ui_with_layout(
+                Vec2::new(cols[5], row_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(8.0);
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if ant_link(ui, palette, "统计", 12.5, true).clicked() {
+                        self.detail_id = Some(item.id.clone());
+                        self.usage = None;
+                        self.trigger_load_usage(&item.id);
+                    }
+                    if ant_link(ui, palette, "编辑", 12.5, true).clicked() {
+                        self.start_edit_key(item);
+                    }
+                    let use_tip = if is_def {
+                        "正在使用这个 Key"
+                    } else if !item.enabled {
+                        "已停用的 Key 不能使用，请先启用"
+                    } else {
+                        ""
+                    };
+                    let r_use = ant_link(ui, palette, "使用该 Key", 12.5, !is_def && item.enabled);
+                    let r_use = if !use_tip.is_empty() {
+                        r_use.on_hover_text(use_tip)
+                    } else {
+                        r_use
+                    };
+                    if r_use.clicked() && !is_def && item.enabled {
+                        self.confirm_default_target = Some(item.clone());
+                    }
+                    let r_del = ant_danger_link(ui, palette, "删除", 12.5, !is_def);
+                    let r_del = if is_def {
+                        r_del.on_hover_text("当前使用的 Key 不能删除，可以在外面重新生成")
+                    } else {
+                        r_del
+                    };
+                    if r_del.clicked() && !is_def {
+                        self.confirm_delete_target = Some(item.clone());
+                    }
+                },
+            );
+        });
     }
 
     fn render_key_detail_view(
@@ -925,55 +1224,113 @@ impl ProxyModalsState {
             .map(|u| u.total.clone())
             .unwrap_or_else(|| detail.total.clone());
 
-        ui.horizontal(|ui| {
-            if ui.button("← 返回列表").clicked() {
-                self.detail_id = None;
-                self.usage = None;
-                return;
-            }
-            if is_def {
-                badge_pill(ui, "当前使用", palette.success);
-            } else if !detail.enabled {
-                badge_pill(ui, "已停用", palette.text_muted);
-            }
-            ui.add_space(8.0);
-            let shown = if revealed {
-                detail.key.clone()
-            } else {
-                mask_key_compact(&detail.key)
-            };
-            ui.label(RichText::new(shown).monospace().size(12.0));
-            if ui.small_button(if revealed { "隐藏" } else { "显示" }).clicked() {
-                if revealed {
-                    self.revealed_keys.remove(&detail.id);
-                } else {
-                    self.revealed_keys.insert(detail.id.clone());
-                }
-            }
-            if ui.small_button("复制").clicked() {
-                let _ = copy_to_clipboard(&detail.key);
-                toast("success", "API Key 已复制");
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        total.requests > 0,
-                        egui::Button::new(RichText::new("清空统计").color(palette.danger)).small(),
+        // 顶部状态条 (.detail-top)
+        Frame::new()
+            .fill(palette.bg_block)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ant_button(
+                        ui,
+                        palette,
+                        "返回",
+                        BtnKind::Text,
+                        BtnSize::Small,
+                        None,
                     )
                     .clicked()
-                {
-                    self.confirm_reset_usage_target = Some(detail.clone());
-                }
-                if ui.small_button("⟳ 刷新").clicked() {
-                    self.trigger_load_usage(&detail.id);
-                }
-                if ui.small_button("编辑").clicked() {
-                    self.start_edit_key(detail);
-                }
-            });
-        });
+                    {
+                        self.detail_id = None;
+                        self.usage = None;
+                        return;
+                    }
+                    if is_def {
+                        ant_tag(ui, palette, "当前使用", TagColor::Success);
+                    } else if !detail.enabled {
+                        ant_tag(ui, palette, "已停用", TagColor::Default);
+                    }
+                    ui.add_space(6.0);
+                    let shown = if revealed {
+                        detail.key.clone()
+                    } else {
+                        mask_key_compact(&detail.key)
+                    };
+                    ui.label(
+                        RichText::new(shown)
+                            .monospace()
+                            .size(12.5)
+                            .color(palette.text_primary),
+                    );
+                    if ant_link(ui, palette, if revealed { "隐藏" } else { "显示" }, 12.0, true)
+                        .clicked()
+                    {
+                        if revealed {
+                            self.revealed_keys.remove(&detail.id);
+                        } else {
+                            self.revealed_keys.insert(detail.id.clone());
+                        }
+                    }
+                    if ant_button(
+                        ui,
+                        palette,
+                        "",
+                        BtnKind::Text,
+                        BtnSize::Small,
+                        Some(Icon::Copy),
+                    )
+                    .clicked()
+                    {
+                        let _ = copy_to_clipboard(&detail.key);
+                        toast("success", "API Key 已复制");
+                    }
 
-        ui.add_space(10.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_enabled_ui(total.requests > 0, |ui| {
+                            if ant_button(
+                                ui,
+                                palette,
+                                "清空统计",
+                                BtnKind::Danger,
+                                BtnSize::Small,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.confirm_reset_usage_target = Some(detail.clone());
+                            }
+                        });
+                        if ant_button(
+                            ui,
+                            palette,
+                            "",
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            Some(Icon::Refresh),
+                        )
+                        .clicked()
+                        {
+                            self.trigger_load_usage(&detail.id);
+                        }
+                        if ant_button(
+                            ui,
+                            palette,
+                            "编辑",
+                            BtnKind::Default,
+                            BtnSize::Small,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.start_edit_key(detail);
+                        }
+                    });
+                });
+            });
+
+        ui.add_space(12.0);
+        // 4 列统计卡 (.stat-cards)
         let limit_str = if detail.credit_limit > 0.0 {
             format!("额度 {}", format_credits(Some(detail.credit_limit), true))
         } else {
@@ -984,34 +1341,66 @@ impl ProxyModalsState {
         } else {
             String::new()
         };
-        ui.columns(4, |cols| {
-            stat_tile(&mut cols[0], palette, "总请求", &total.requests.to_string(), &failed_sub, palette.text_primary);
-            stat_tile(
-                &mut cols[1],
+
+        let avail_w = ui.available_width();
+        let card_w = ((avail_w - 30.0) / 4.0).max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            render_key_stat_card(
+                ui,
                 palette,
+                card_w,
+                "总请求",
+                &total.requests.to_string(),
+                &failed_sub,
+                total.failed > 0,
+            );
+            render_key_stat_card(
+                ui,
+                palette,
+                card_w,
                 "总积分",
                 &format_credits(Some(total.credits), true),
                 &limit_str,
-                palette.primary,
+                false,
             );
-            stat_tile(&mut cols[2], palette, "输入 Tokens", &compact_tokens(total.input_tokens), "", palette.info);
-            stat_tile(&mut cols[3], palette, "输出 Tokens", &compact_tokens(total.output_tokens), "", palette.success);
+            render_key_stat_card(
+                ui,
+                palette,
+                card_w,
+                "输入 tokens",
+                &compact_tokens(total.input_tokens),
+                "",
+                false,
+            );
+            render_key_stat_card(
+                ui,
+                palette,
+                card_w,
+                "输出 tokens",
+                &compact_tokens(total.output_tokens),
+                "",
+                false,
+            );
         });
 
-        ui.add_space(10.0);
+        ui.add_space(12.0);
+        // Ant Tabs
         let recent_count = self.usage.as_ref().map(|u| u.recent.len()).unwrap_or(0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
             for (tab, lbl) in [
                 (KeyDetailTab::Daily, "每日统计".to_string()),
                 (KeyDetailTab::ByModel, "按模型".to_string()),
                 (KeyDetailTab::Recent, format!("用量历史（{recent_count}）")),
             ] {
-                if chip_toggle(ui, palette, &lbl, self.detail_tab == tab).clicked() {
+                if render_ant_tab(ui, palette, &lbl, self.detail_tab == tab).clicked() {
                     self.detail_tab = tab;
                 }
             }
         });
-        ui.add_space(8.0);
+        paint_hairline_divider(ui, palette.border_secondary);
+        ui.add_space(10.0);
 
         match self.detail_tab {
             KeyDetailTab::Daily => self.render_daily_chart_tab(ui, palette),
@@ -1022,54 +1411,56 @@ impl ProxyModalsState {
 
     fn render_daily_chart_tab(&mut self, ui: &mut egui::Ui, palette: &ThemePalette) {
         ui.horizontal_wrapped(|ui| {
-            for (m, lbl) in [
-                (ChartMetric::Credits, "积分"),
-                (ChartMetric::Requests, "请求"),
-                (ChartMetric::Tokens, "Tokens"),
-            ] {
-                if chip_toggle(ui, palette, lbl, self.chart_metric == m).clicked() {
-                    self.chart_metric = m;
-                }
+            if let Some(m) = render_ant_segmented(
+                ui,
+                palette,
+                &[
+                    (ChartMetric::Credits, "积分"),
+                    (ChartMetric::Requests, "请求"),
+                    (ChartMetric::Tokens, "Tokens"),
+                ],
+                self.chart_metric,
+            ) {
+                self.chart_metric = m;
             }
-            ui.add_space(12.0);
-            for days in [7i64, 30, 90] {
-                if chip_toggle(
-                    ui,
-                    palette,
-                    &format!("最近 {days} 天"),
-                    self.range_days_preset == Some(days),
-                )
-                .clicked()
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ant_input_box(ui, palette, &mut self.range_end_buf, 98.0, "YYYY-MM-DD").changed()
                 {
-                    let (s, e) = last_n_days(days);
-                    self.range_start_buf = s.format("%Y-%m-%d").to_string();
-                    self.range_end_buf = e.format("%Y-%m-%d").to_string();
-                    self.range_days_preset = Some(days);
+                    self.range_days_preset = None;
                 }
-            }
-            ui.label(RichText::new("起:").size(11.5).color(palette.text_muted));
-            if ui
-                .add(egui::TextEdit::singleline(&mut self.range_start_buf).desired_width(88.0))
-                .changed()
-            {
-                self.range_days_preset = None;
-            }
-            ui.label(RichText::new("止:").size(11.5).color(palette.text_muted));
-            if ui
-                .add(egui::TextEdit::singleline(&mut self.range_end_buf).desired_width(88.0))
-                .changed()
-            {
-                self.range_days_preset = None;
-            }
+                ui.label(RichText::new("至").size(12.0).color(palette.text_muted));
+                if ant_input_box(ui, palette, &mut self.range_start_buf, 98.0, "YYYY-MM-DD")
+                    .changed()
+                {
+                    self.range_days_preset = None;
+                }
+                for days in [90i64, 30, 7] {
+                    if chip_toggle(
+                        ui,
+                        palette,
+                        &format!("最近 {days} 天"),
+                        self.range_days_preset == Some(days),
+                    )
+                    .clicked()
+                    {
+                        let (s, e) = last_n_days(days);
+                        self.range_start_buf = s.format("%Y-%m-%d").to_string();
+                        self.range_end_buf = e.format("%Y-%m-%d").to_string();
+                        self.range_days_preset = Some(days);
+                    }
+                }
+            });
         });
 
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         let Some(ref usage) = self.usage else {
             ui.label(RichText::new("加载中…").color(palette.text_muted));
             return;
         };
         if usage.by_day.is_empty() {
-            line_chart(ui, palette, &[], palette.info, 210.0);
+            line_chart(ui, palette, &[], palette.info, 220.0);
             return;
         }
 
@@ -1113,7 +1504,7 @@ impl ProxyModalsState {
             cursor = next;
         }
 
-        line_chart(ui, palette, &points, palette.info, 210.0);
+        line_chart(ui, palette, &points, palette.info, 220.0);
     }
 
     fn render_by_model_tab(&self, ui: &mut egui::Ui, palette: &ThemePalette) {
@@ -1129,8 +1520,34 @@ impl ProxyModalsState {
                 .then_with(|| b.1.requests.cmp(&a.1.requests))
         });
 
+        let table_w = ui.available_width();
+        let cols = [
+            (table_w - 460.0).max(160.0),
+            80.0,
+            70.0,
+            110.0,
+            110.0,
+            90.0,
+        ];
+        render_table_header(
+            ui,
+            palette,
+            &cols,
+            &[
+                ("模型", Align::LEFT),
+                ("请求", Align::RIGHT),
+                ("失败", Align::RIGHT),
+                ("输入 tokens", Align::RIGHT),
+                ("输出 tokens", Align::RIGHT),
+                ("积分", Align::RIGHT),
+            ],
+        );
+
         if rows.is_empty() {
-            ui.label(RichText::new("还没有用量").color(palette.text_muted));
+            ui.add_space(24.0);
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("还没有用量").color(palette.text_muted));
+            });
             return;
         }
 
@@ -1138,25 +1555,21 @@ impl ProxyModalsState {
             .id_salt(egui::Id::NULL.with("proxy_key_model_usage_scroll"))
             .max_height(240.0)
             .show(ui, |ui| {
-                egui::Grid::new(egui::Id::NULL.with("proxy_key_model_usage_grid"))
-                    .num_columns(6)
-                    .striped(true)
-                    .spacing([16.0, 6.0])
-                    .show(ui, |ui| {
-                        for h in ["模型", "请求", "失败", "输入 Tokens", "输出 Tokens", "积分"] {
-                            ui.label(RichText::new(h).strong().size(12.0).color(palette.text_muted));
-                        }
-                        ui.end_row();
-                        for (model, st) in rows {
-                            ui.label(RichText::new(model).monospace().size(12.0));
-                            ui.label(st.requests.to_string());
-                            ui.label(st.failed.to_string());
-                            ui.label(compact_tokens(st.input_tokens));
-                            ui.label(compact_tokens(st.output_tokens));
-                            ui.label(format_credits(Some(st.credits), true));
-                            ui.end_row();
-                        }
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (idx, (model, st)) in rows.iter().enumerate() {
+                    if idx > 0 {
+                        paint_hairline_divider(ui, palette.border_secondary);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        cell_text(ui, cols[0], Align::LEFT, model, true, palette.text_primary);
+                        cell_text(ui, cols[1], Align::RIGHT, &st.requests.to_string(), false, palette.text_primary);
+                        cell_text(ui, cols[2], Align::RIGHT, &st.failed.to_string(), false, palette.text_primary);
+                        cell_text(ui, cols[3], Align::RIGHT, &compact_tokens(st.input_tokens), false, palette.text_primary);
+                        cell_text(ui, cols[4], Align::RIGHT, &compact_tokens(st.output_tokens), false, palette.text_primary);
+                        cell_text(ui, cols[5], Align::RIGHT, &format_credits(Some(st.credits), true), false, palette.text_primary);
                     });
+                }
             });
     }
 
@@ -1165,8 +1578,39 @@ impl ProxyModalsState {
             ui.label(RichText::new("加载中…").color(palette.text_muted));
             return;
         };
+
+        let table_w = ui.available_width();
+        let cols = [
+            144.0,
+            (table_w - 638.0).max(120.0),
+            92.0,
+            66.0,
+            84.0,
+            84.0,
+            84.0,
+            84.0,
+        ];
+        render_table_header(
+            ui,
+            palette,
+            &cols,
+            &[
+                ("时间", Align::LEFT),
+                ("模型", Align::LEFT),
+                ("协议", Align::LEFT),
+                ("状态", Align::LEFT),
+                ("输入", Align::RIGHT),
+                ("输出", Align::RIGHT),
+                ("积分", Align::RIGHT),
+                ("耗时", Align::RIGHT),
+            ],
+        );
+
         if usage.recent.is_empty() {
-            ui.label(RichText::new("还没有用量").color(palette.text_muted));
+            ui.add_space(24.0);
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("还没有用量").color(palette.text_muted));
+            });
             return;
         }
 
@@ -1174,52 +1618,91 @@ impl ProxyModalsState {
             .id_salt(egui::Id::NULL.with("proxy_key_recent_usage_scroll"))
             .max_height(240.0)
             .show(ui, |ui| {
-                egui::Grid::new(egui::Id::NULL.with("proxy_key_recent_usage_grid"))
-                    .num_columns(8)
-                    .striped(true)
-                    .spacing([12.0, 6.0])
-                    .show(ui, |ui| {
-                        for h in ["时间", "模型", "协议", "状态", "输入", "输出", "积分", "耗时"] {
-                            ui.label(RichText::new(h).strong().size(12.0).color(palette.text_muted));
-                        }
-                        ui.end_row();
-                        for rec in usage.recent.iter().take(200) {
-                            Self::render_recent_row(ui, palette, rec);
-                        }
-                    });
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for (idx, rec) in usage.recent.iter().take(200).enumerate() {
+                    if idx > 0 {
+                        paint_hairline_divider(ui, palette.border_secondary);
+                    }
+                    Self::render_recent_row(ui, palette, rec, &cols);
+                }
             });
     }
 
-    fn render_recent_row(ui: &mut egui::Ui, palette: &ThemePalette, rec: &ProxyKeyUsageRecord) {
-        ui.label(
-            RichText::new(format_full_datetime(Some(rec.at)))
-                .monospace()
-                .size(11.5)
-                .color(palette.text_muted),
-        );
-        ui.label(RichText::new(&rec.model).monospace().size(11.5));
-        let proto = match rec.protocol.as_str() {
-            "anthropic" => "Anthropic",
-            "openai" => "OpenAI",
-            "responses" => "Responses",
-            "gemini" => "Gemini",
-            other => other,
-        };
-        ui.label(RichText::new(proto).size(11.5).color(palette.text_muted));
-        if rec.ok {
-            badge_pill(ui, "成功", palette.success);
-        } else {
-            badge_pill(ui, "失败", palette.danger);
-        }
-        ui.label(compact_tokens(rec.input_tokens));
-        ui.label(compact_tokens(rec.output_tokens));
-        ui.label(format_credits(Some(rec.credits), true));
-        ui.label(
-            RichText::new(format!("{:.1}s", rec.duration_ms as f64 / 1000.0))
-                .size(11.5)
-                .color(palette.text_muted),
-        );
-        ui.end_row();
+    fn render_recent_row(
+        ui: &mut egui::Ui,
+        palette: &ThemePalette,
+        rec: &ProxyKeyUsageRecord,
+        cols: &[f32; 8],
+    ) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            cell_text(
+                ui,
+                cols[0],
+                Align::LEFT,
+                &format_full_datetime(Some(rec.at)),
+                true,
+                palette.text_muted,
+            );
+            cell_text(ui, cols[1], Align::LEFT, &rec.model, true, palette.text_primary);
+            let proto = match rec.protocol.as_str() {
+                "anthropic" => "Anthropic",
+                "openai" => "OpenAI",
+                "responses" => "Responses",
+                "gemini" => "Gemini",
+                other => other,
+            };
+            cell_text(ui, cols[2], Align::LEFT, proto, false, palette.text_muted);
+            ui.allocate_ui_with_layout(
+                Vec2::new(cols[3], 32.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.add_space(6.0);
+                    ant_tag(
+                        ui,
+                        palette,
+                        if rec.ok { "成功" } else { "失败" },
+                        if rec.ok {
+                            TagColor::Success
+                        } else {
+                            TagColor::Error
+                        },
+                    );
+                },
+            );
+            cell_text(
+                ui,
+                cols[4],
+                Align::RIGHT,
+                &compact_tokens(rec.input_tokens),
+                false,
+                palette.text_primary,
+            );
+            cell_text(
+                ui,
+                cols[5],
+                Align::RIGHT,
+                &compact_tokens(rec.output_tokens),
+                false,
+                palette.text_primary,
+            );
+            cell_text(
+                ui,
+                cols[6],
+                Align::RIGHT,
+                &format_credits(Some(rec.credits), true),
+                false,
+                palette.text_primary,
+            );
+            cell_text(
+                ui,
+                cols[7],
+                Align::RIGHT,
+                &format!("{:.1}s", rec.duration_ms as f64 / 1000.0),
+                false,
+                palette.text_muted,
+            );
+        });
     }
 
     fn start_edit_key(&mut self, key: &ProxyApiKeyView) {
@@ -1242,36 +1725,41 @@ impl ProxyModalsState {
             ctx,
             "proxy_key_edit_modal",
             &format!("编辑「{}」", target.name),
-            400.0,
+            420.0,
             &mut open,
             |ui| {
-                ui.label(RichText::new("名称").strong().size(12.5));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.edit_name_buf)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("例如：给 Cherry Studio 用"),
+                ui.label(strong("名称", 13.0).color(palette.text_primary));
+                ui.add_space(4.0);
+                ant_input_box(
+                    ui,
+                    palette,
+                    &mut self.edit_name_buf,
+                    ui.available_width(),
+                    "例如：给 Cherry Studio 用",
                 );
-                ui.add_space(8.0);
-                ui.label(RichText::new("积分额度").strong().size(12.5));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.edit_limit_buf)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("不填或 0 为不限"),
+                ui.add_space(10.0);
+                ui.label(strong("积分额度", 13.0).color(palette.text_primary));
+                ui.add_space(4.0);
+                ant_input_box(
+                    ui,
+                    palette,
+                    &mut self.edit_limit_buf,
+                    ui.available_width(),
+                    "不填或 0 为不限",
                 );
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new("不填或填 0 表示不限；已用积分达到额度后，这个 Key 的请求返回 429")
-                        .size(11.5)
+                        .size(12.0)
                         .color(palette.text_muted),
                 );
-                ui.add_space(12.0);
+                ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
-                        close_now = true;
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let btn = egui::Button::new(RichText::new("保存").color(Color32::WHITE))
-                            .fill(palette.primary);
-                        if ui.add(btn).clicked() {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ant_button(ui, palette, "保存", BtnKind::Primary, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             let name = self.edit_name_buf.trim().to_string();
                             if name.is_empty() {
                                 toast("warn", "请填写名称");
@@ -1296,6 +1784,11 @@ impl ProxyModalsState {
                                 Err(e) => toast("error", e),
                             }
                         }
+                        if ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
+                            close_now = true;
+                        }
                     });
                 });
             },
@@ -1317,19 +1810,24 @@ impl ProxyModalsState {
                 &mut open,
                 |ui| {
                     ui.label(
-                        "它会成为当前使用的 Key（页面上显示、一键写入客户端的就是它）；原来的 Key 转为自定义 Key「原默认 Key」，仍然可用。\n名称、额度与用量统计都跟着各自的密钥走。\n已一键写入过的客户端需要重新写入一次。",
+                        RichText::new("它会成为当前使用的 Key（页面上显示、一键写入客户端的就是它）；原来的 Key 转为自定义 Key「原默认 Key」，仍然可用。\n名称、额度与用量统计都跟着各自的密钥走。\n已一键写入过的客户端需要重新写入一次。")
+                            .size(13.0)
+                            .color(palette.text_primary),
                     );
-                    ui.add_space(12.0);
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            close_now = true;
-                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let btn = egui::Button::new(
-                                RichText::new("使用该 Key").color(Color32::WHITE),
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ant_button(
+                                ui,
+                                palette,
+                                "使用该 Key",
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                None,
                             )
-                            .fill(palette.primary);
-                            if ui.add(btn).clicked() {
+                            .clicked()
+                            {
                                 match set_default_proxy_key(&target.id) {
                                     Ok(()) => {
                                         self.reload_keys();
@@ -1342,6 +1840,18 @@ impl ProxyModalsState {
                                     }
                                     Err(e) => toast("error", e),
                                 }
+                            }
+                            if ant_button(
+                                ui,
+                                palette,
+                                "取消",
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                close_now = true;
                             }
                         });
                     });
@@ -1362,16 +1872,25 @@ impl ProxyModalsState {
                 420.0,
                 &mut open,
                 |ui| {
-                    ui.label("删除后使用这个 Key 的客户端会立即被拒绝，它的用量统计也会一起删除。");
-                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("删除后使用这个 Key 的客户端会立即被拒绝，它的用量统计也会一起删除。")
+                            .size(13.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            close_now = true;
-                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let btn = egui::Button::new(RichText::new("删除").color(Color32::WHITE))
-                                .fill(palette.danger);
-                            if ui.add(btn).clicked() {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ant_button(
+                                ui,
+                                palette,
+                                "删除",
+                                BtnKind::Danger,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
                                 match delete_proxy_key(&target.id) {
                                     Ok(()) => {
                                         self.reload_keys();
@@ -1383,6 +1902,18 @@ impl ProxyModalsState {
                                     }
                                     Err(e) => toast("error", e),
                                 }
+                            }
+                            if ant_button(
+                                ui,
+                                palette,
+                                "取消",
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                close_now = true;
                             }
                         });
                     });
@@ -1403,20 +1934,41 @@ impl ProxyModalsState {
                 420.0,
                 &mut open,
                 |ui| {
-                    ui.label("总计、按模型、每日统计和明细都会清零；有额度的 Key 会重新从 0 开始计。");
-                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new("总计、按模型、每日统计和明细都会清零；有额度的 Key 会重新从 0 开始计。")
+                            .size(13.0)
+                            .color(palette.text_primary),
+                    );
+                    ui.add_space(16.0);
                     ui.horizontal(|ui| {
-                        if ui.button("取消").clicked() {
-                            close_now = true;
-                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let btn = egui::Button::new(RichText::new("清空").color(Color32::WHITE))
-                                .fill(palette.danger);
-                            if ui.add(btn).clicked() {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ant_button(
+                                ui,
+                                palette,
+                                "清空",
+                                BtnKind::Danger,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
                                 reset_proxy_key_usage(&target.id);
                                 self.reload_keys();
                                 self.trigger_load_usage(&target.id);
                                 toast("success", "用量统计已清空");
+                                close_now = true;
+                            }
+                            if ant_button(
+                                ui,
+                                palette,
+                                "取消",
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
                                 close_now = true;
                             }
                         });
@@ -1428,6 +1980,348 @@ impl ProxyModalsState {
             }
         }
     }
+}
+
+// ============ 本地 Ant Design 控件辅助 ============
+
+fn paint_hairline_divider(ui: &mut egui::Ui, color: Color32) {
+    let w = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .line_segment([rect.left_center(), rect.right_center()], Stroke::new(1.0, color));
+    }
+}
+
+fn paint_method_badge(ui: &mut egui::Ui, palette: &ThemePalette, method: &str) {
+    let (bg, _, fg) = if method == "GET" {
+        palette.tag(TagColor::Success)
+    } else {
+        palette.tag(TagColor::Processing)
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(42.0, 20.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(4), bg);
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            method,
+            FontId::new(10.5, FontFamily::Monospace),
+            fg,
+        );
+    }
+}
+
+fn ant_input_box(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    buf: &mut String,
+    width: f32,
+    hint: &str,
+) -> egui::Response {
+    let mut inner: Option<egui::Response> = None;
+    Frame::new()
+        .fill(palette.bg_card)
+        .stroke(Stroke::new(1.0, palette.border_control))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_width((width - 22.0).max(40.0));
+            ui.set_min_height(18.0);
+            let r = ui.add(
+                egui::TextEdit::singleline(buf)
+                    .frame(Frame::NONE)
+                    .desired_width((width - 22.0).max(40.0))
+                    .hint_text(hint),
+            );
+            inner = Some(r);
+        });
+    inner.unwrap()
+}
+
+fn ant_link(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    size: f32,
+    enabled: bool,
+) -> egui::Response {
+    ant_link_with_color(
+        ui,
+        palette,
+        label,
+        size,
+        enabled,
+        palette.primary,
+        palette.primary_hover,
+    )
+}
+
+fn ant_danger_link(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    size: f32,
+    enabled: bool,
+) -> egui::Response {
+    ant_link_with_color(
+        ui,
+        palette,
+        label,
+        size,
+        enabled,
+        palette.danger,
+        palette.danger,
+    )
+}
+
+fn ant_link_with_color(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    size: f32,
+    enabled: bool,
+    normal_col: Color32,
+    hover_col: Color32,
+) -> egui::Response {
+    let font = FontId::proportional(size);
+    let fg = if enabled {
+        normal_col
+    } else {
+        palette.text_disabled
+    };
+    let g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), fg);
+    let sz = g.size();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(sz.x, sz.y.max(20.0)), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let col = if !enabled {
+            palette.text_disabled
+        } else if resp.hovered() {
+            hover_col
+        } else {
+            normal_col
+        };
+        let g = ui.painter().layout_no_wrap(label.to_string(), font, col);
+        ui.painter().galley(
+            pos2(rect.min.x, rect.center().y - g.size().y * 0.5),
+            g,
+            col,
+        );
+    }
+    resp
+}
+
+fn render_key_stat_card(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    width: f32,
+    label: &str,
+    value: &str,
+    sub: &str,
+    sub_bad: bool,
+) {
+    Frame::new()
+        .fill(palette.bg_card)
+        .stroke(Stroke::new(1.0, palette.border))
+        .corner_radius(CornerRadius::same(10))
+        .shadow(Shadow::NONE)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width((width - 26.0).max(80.0));
+            ui.set_min_height(58.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(label).size(12.0).color(palette.text_muted));
+                ui.label(strong(value, 20.0).color(palette.text_primary));
+                if !sub.is_empty() {
+                    ui.label(
+                        RichText::new(sub)
+                            .size(11.0)
+                            .color(if sub_bad { palette.danger } else { palette.text_muted }),
+                    );
+                }
+            });
+        });
+}
+
+fn render_ant_tab(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let font = if active {
+        FontId::new(13.5, FontFamily::Name("bold".into()))
+    } else {
+        FontId::proportional(13.5)
+    };
+    let fg = if active {
+        palette.primary
+    } else {
+        palette.text_primary
+    };
+    let g = ui.painter().layout_no_wrap(label.to_string(), font.clone(), fg);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(g.size().x + 4.0, 32.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let draw_fg = if active || resp.hovered() {
+            palette.primary
+        } else {
+            palette.text_primary
+        };
+        let g = ui.painter().layout_no_wrap(label.to_string(), font, draw_fg);
+        ui.painter().galley(
+            pos2(rect.center().x - g.size().x * 0.5, rect.center().y - g.size().y * 0.5),
+            g,
+            draw_fg,
+        );
+        if active {
+            ui.painter().line_segment(
+                [
+                    pos2(rect.min.x, rect.max.y - 1.0),
+                    pos2(rect.max.x, rect.max.y - 1.0),
+                ],
+                Stroke::new(2.0, palette.primary),
+            );
+        }
+    }
+    resp
+}
+
+fn render_ant_segmented<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    options: &[(T, &str)],
+    current: T,
+) -> Option<T> {
+    let mut picked = None;
+    Frame::new()
+        .fill(palette.bg_block)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(val, lbl) in options {
+                    let active = val == current;
+                    let font = FontId::proportional(12.5);
+                    let fg = if active {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    };
+                    let g = ui.painter().layout_no_wrap(lbl.to_string(), font.clone(), fg);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(g.size().x + 20.0, 24.0), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if ui.is_rect_visible(rect) {
+                        if active {
+                            ui.painter().rect(
+                                rect,
+                                CornerRadius::same(6),
+                                palette.bg_card,
+                                Stroke::new(1.0, palette.border),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        ui.painter().galley(
+                            pos2(
+                                rect.center().x - g.size().x * 0.5,
+                                rect.center().y - g.size().y * 0.5,
+                            ),
+                            g,
+                            fg,
+                        );
+                    }
+                    if resp.clicked() && !active {
+                        picked = Some(val);
+                    }
+                }
+            });
+        });
+    picked
+}
+
+fn compute_keys_col_widths(table_w: f32) -> [f32; 6] {
+    // 名称 | API Key | 额度 | 请求 | 启用 | 操作
+    let fixed_other = 140.0 + 68.0 + 62.0 + 210.0;
+    let flex = (table_w - fixed_other).max(300.0);
+    let name_w = (flex * 0.44).clamp(150.0, 240.0);
+    let key_w = (flex - name_w).max(150.0);
+    [name_w, key_w, 140.0, 68.0, 62.0, 210.0]
+}
+
+fn render_table_header(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    cols: &[f32],
+    headers: &[(&str, Align)],
+) {
+    let total_w: f32 = cols.iter().sum();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 34.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius {
+                nw: 6,
+                ne: 6,
+                sw: 0,
+                se: 0,
+            },
+            palette.bg_block,
+        );
+        let font = FontId::new(12.0, FontFamily::Name("bold".into()));
+        let mut x = rect.min.x;
+        for (i, (title, align)) in headers.iter().enumerate() {
+            let cw = cols[i];
+            let g = ui
+                .painter()
+                .layout_no_wrap((*title).to_string(), font.clone(), palette.text_muted);
+            let tx = match *align {
+                Align::RIGHT => x + cw - 8.0 - g.size().x,
+                Align::Center => x + (cw - g.size().x) * 0.5,
+                _ => x + 8.0,
+            };
+            ui.painter()
+                .galley(pos2(tx, rect.center().y - g.size().y * 0.5), g, palette.text_muted);
+            x += cw;
+        }
+    }
+}
+
+fn cell_text(
+    ui: &mut egui::Ui,
+    width: f32,
+    align: Align,
+    text: &str,
+    mono: bool,
+    color: Color32,
+) {
+    let layout = match align {
+        Align::RIGHT => Layout::right_to_left(Align::Center),
+        Align::Center => Layout::centered_and_justified(egui::Direction::LeftToRight),
+        _ => Layout::left_to_right(Align::Center),
+    };
+    ui.allocate_ui_with_layout(Vec2::new(width, 32.0), layout, |ui| {
+        if align != Align::Center {
+            ui.add_space(8.0);
+        }
+        let rich = if mono {
+            RichText::new(text).monospace().size(12.0).color(color)
+        } else {
+            RichText::new(text).size(12.0).color(color)
+        };
+        ui.add(egui::Label::new(rich).truncate());
+    });
 }
 
 fn shell_quote(text: &str) -> String {

@@ -25,16 +25,21 @@ use crate::types::{
 use crate::ui::helpers::{
     copy_to_clipboard, format_checked_at, format_full_datetime, pick_open_file,
 };
-use crate::ui::icons::{paint_icon, Icon};
-use crate::ui::theme::parse_hex_color;
+use crate::ui::icons::Icon;
+use crate::ui::theme::{parse_hex_color, ThemePalette};
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::{UiAction, UiShared};
-use crate::ui::views::tools::{RECOMMENDED_RETRY_STATUSES, RETRYABLE_STATUS_OPTIONS};
+use crate::ui::views::tools::{
+    solid_danger_button, RECOMMENDED_RETRY_STATUSES, RETRYABLE_STATUS_OPTIONS,
+};
 use crate::ui::widgets::{
-    chip_toggle, danger_btn, modal_window, section_card, section_header,
+    ant_button, ant_switch, chip_toggle, modal_window, section_card, strong, BtnKind, BtnSize,
 };
 use crate::utils::now_ms;
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
+use egui::{
+    pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense,
+    Stroke, Vec2,
+};
 use serde_json::{json, Map, Value};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -346,21 +351,21 @@ impl SettingsViewState {
         self.sync_drafts(&s);
 
         self.show_appearance_card(ui, &s, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_account_refresh_card(ui, &s, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_apikey_refresh_card(ui, &s, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_network_card(ui, &s, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_portal_card(ui, &s, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_import_card(ui, &s, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_tray_card(ui, &s, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_data_card(ui, shared);
-        ui.add_space(12.0);
+        ui.add_space(16.0);
         self.show_backup_card(ui, &s, shared);
 
         self.show_modals(ui.ctx(), shared);
@@ -374,238 +379,301 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            section_header(
-                ui,
-                pal,
-                Icon::Sliders,
-                pal.primary,
-                "外观与隐私",
-                "自定义明暗主题、主色调、导航布局与隐私遮罩",
-            );
-            ui.add_space(10.0);
+            settings_card_header(ui, pal, "外观", |_| {});
 
             // Theme Mode
-            setting_row(ui, "主题风格", |ui| {
-                for (val, lbl) in [("auto", "自动"), ("light", "浅色"), ("dark", "深色")] {
-                    if chip_toggle(ui, pal, lbl, s.theme_mode == val).clicked() {
-                        self.save_patch(json!({ "themeMode": val }), shared);
+            setting_row(ui, pal, "主题风格", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                    for (val, lbl) in [("auto", "自动"), ("light", "浅色"), ("dark", "深色")] {
+                        let sel = s.theme_mode == val;
+                        if choice_card(ui, pal, sel, lbl, |painter, rect, col| {
+                            draw_theme_mode_icon(painter, rect.center(), val, col, pal.bg_card);
+                        })
+                        .clicked()
+                        {
+                            self.save_patch(json!({ "themeMode": val }), shared);
+                        }
                     }
-                }
+                });
+                ui.add_space(6.0);
                 ui.label(
-                    RichText::new("「自动」跟随系统浅色 / 深色切换")
+                    RichText::new("选择界面主题风格，「自动」跟随系统的浅色 / 深色切换")
                         .size(12.0)
                         .color(pal.text_muted),
                 );
             });
 
-            // Primary Color Swatches + Custom Hex
-            setting_row(ui, "主题色", |ui| {
-                for (hex, label) in COLOR_PRESETS {
-                    let c = parse_hex_color(hex, pal.primary);
-                    let selected = s.primary_color.eq_ignore_ascii_case(hex);
-                    let (swatch_r, resp) =
-                        ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if ui.is_rect_visible(swatch_r) {
-                        let center = swatch_r.center();
-                        if selected {
-                            ui.painter().circle_stroke(center, 12.5, Stroke::new(2.0, c));
-                            ui.painter().circle_filled(center, 9.5, c);
-                            paint_icon(
-                                ui.painter(),
-                                egui::Rect::from_center_size(center, Vec2::splat(11.0)),
-                                Icon::Check,
-                                Color32::WHITE,
-                            );
-                        } else {
-                            let r = if resp.hovered() { 10.5 } else { 9.5 };
-                            ui.painter().circle_filled(center, r, c);
+            // Primary Color Choice Cards
+            setting_row(ui, pal, "主题色", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                    for (hex, label) in COLOR_PRESETS {
+                        let c = parse_hex_color(hex, pal.primary);
+                        let sel = s.primary_color.eq_ignore_ascii_case(hex);
+                        if choice_card(ui, pal, sel, label, |painter, rect, _| {
+                            let sw = Rect::from_center_size(rect.center(), vec2(30.0, 18.0));
+                            painter.rect_filled(sw, CornerRadius::same(5), c);
+                        })
+                        .clicked()
+                        {
+                            self.custom_color_draft = hex.to_string();
+                            self.save_patch(json!({ "primaryColor": hex }), shared);
                         }
                     }
-                    if resp.on_hover_text(label).clicked() {
-                        self.custom_color_draft = hex.to_string();
-                        self.save_patch(json!({ "primaryColor": hex }), shared);
-                    }
-                }
-            });
-            setting_row(ui, "自定义颜色", |ui| {
-                let preview = parse_hex_color(&self.custom_color_draft, pal.primary);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(20.0, 20.0), egui::Sense::hover());
-                ui.painter()
-                    .rect_filled(rect, CornerRadius::same(4), preview);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_color_draft)
-                        .hint_text("#7c3aed")
-                        .desired_width(96.0),
+                });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("选择界面的强调色，用于按钮、链接与选中态")
+                        .size(12.0)
+                        .color(pal.text_muted),
                 );
-                let valid = is_valid_hex(&self.custom_color_draft);
-                if ui
-                    .add_enabled(valid, egui::Button::new("应用颜色"))
-                    .clicked()
-                {
-                    let hex = self.custom_color_draft.trim().to_ascii_lowercase();
-                    self.save_patch(json!({ "primaryColor": hex }), shared);
-                    toast("success", "主题色已更新");
-                }
-                if !valid && !self.custom_color_draft.trim().is_empty() {
-                    ui.label(RichText::new("请输入 #RRGGBB").size(11.5).color(pal.danger));
-                }
+            });
+
+            // Custom Color Hex
+            setting_row(ui, pal, "自定义颜色", |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let preview = parse_hex_color(&self.custom_color_draft, pal.primary);
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(22.0, 22.0), egui::Sense::hover());
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(6),
+                        preview,
+                        Stroke::new(1.0, pal.border_control),
+                        egui::StrokeKind::Inside,
+                    );
+                    ant_text_input(ui, pal, &mut self.custom_color_draft, "#7c3aed", 110.0);
+                    let valid = is_valid_hex(&self.custom_color_draft);
+                    ui.add_enabled_ui(valid, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "应用颜色",
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            let hex = self.custom_color_draft.trim().to_ascii_lowercase();
+                            self.save_patch(json!({ "primaryColor": hex }), shared);
+                            toast("success", "主题色已更新");
+                        }
+                    });
+                    if !valid && !self.custom_color_draft.trim().is_empty() {
+                        ui.label(RichText::new("请输入 #RRGGBB").size(12.0).color(pal.danger));
+                    }
+                });
             });
 
             // Layout Mode
-            setting_row(ui, "布局风格", |ui| {
-                for (val, lbl) in [("side", "左右布局"), ("top", "上下布局")] {
-                    if chip_toggle(ui, pal, lbl, s.layout_mode == val).clicked() {
-                        self.save_patch(json!({ "layoutMode": val }), shared);
+            setting_row(ui, pal, "布局风格", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                    for (val, lbl) in [("side", "左右布局"), ("top", "上下布局")] {
+                        let sel = s.layout_mode == val;
+                        if choice_card(ui, pal, sel, lbl, |painter, rect, col| {
+                            draw_layout_mode_icon(painter, rect.center(), val, col);
+                        })
+                        .clicked()
+                        {
+                            self.save_patch(json!({ "layoutMode": val }), shared);
+                        }
                     }
-                }
+                });
+                ui.add_space(6.0);
                 ui.label(
-                    RichText::new("左右布局把导航放在左侧，上下布局把导航放到顶部")
+                    RichText::new("左右布局把导航放在左侧，上下布局把导航放到窗口顶部，内容区更宽")
                         .size(12.0)
                         .color(pal.text_muted),
                 );
             });
 
             // Component Size
-            setting_row(ui, "控件尺寸", |ui| {
-                for (val, lbl) in [("small", "紧凑"), ("middle", "适中"), ("large", "大尺寸")] {
-                    if chip_toggle(ui, pal, lbl, s.component_size == val).clicked() {
-                        self.save_patch(json!({ "componentSize": val }), shared);
-                    }
-                }
-            });
-
-            // Privacy Mode & Privacy Fields
-            setting_row(ui, "隐私打码", |ui| {
-                let mut pm = s.privacy_mode;
-                if ui.checkbox(&mut pm, "启用隐私打码").changed() {
-                    self.save_patch(json!({ "privacyMode": pm }), shared);
-                }
-                ui.label(
-                    RichText::new("列表与详情中隐藏邮箱、昵称、API Key 等隐私信息")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
-            });
-
-            setting_row(ui, "账号打码字段", |ui| {
-                for (field, label) in ACCOUNT_PRIVACY_OPTIONS {
-                    let locked = field == "email";
-                    let mut checked = locked || s.account_privacy_fields.iter().any(|f| f == field);
-                    if ui
-                        .add_enabled(!locked, egui::Checkbox::new(&mut checked, label))
-                        .changed()
-                    {
-                        let mut next: Vec<String> = vec!["email".to_string()];
-                        for (opt_f, _) in ACCOUNT_PRIVACY_OPTIONS {
-                            if opt_f == "email" {
-                                continue;
-                            }
-                            let keep = if opt_f == field {
-                                checked
-                            } else {
-                                s.account_privacy_fields.iter().any(|f| f == opt_f)
-                            };
-                            if keep {
-                                next.push(opt_f.to_string());
-                            }
+            setting_row(ui, pal, "控件尺寸", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    for (val, lbl) in [
+                        ("small", "紧凑"),
+                        ("middle", "默认尺寸"),
+                        ("large", "大尺寸"),
+                    ] {
+                        let selected = if val == "middle" {
+                            s.component_size == "middle" || s.component_size == "default"
+                        } else {
+                            s.component_size == val
+                        };
+                        if ant_radio(ui, pal, selected, lbl).clicked() {
+                            self.save_patch(json!({ "componentSize": val }), shared);
                         }
-                        self.save_patch(json!({ "accountPrivacyFields": next }), shared);
                     }
-                }
+                });
             });
 
-            setting_row(ui, "Key 打码字段", |ui| {
-                for (field, label) in KEY_PRIVACY_OPTIONS {
-                    let locked = field == "apiKey";
-                    let mut checked = locked || s.key_privacy_fields.iter().any(|f| f == field);
-                    if ui
-                        .add_enabled(!locked, egui::Checkbox::new(&mut checked, label))
-                        .changed()
-                    {
-                        let mut next: Vec<String> = vec!["apiKey".to_string()];
-                        for (opt_f, _) in KEY_PRIVACY_OPTIONS {
-                            if opt_f == "apiKey" {
-                                continue;
-                            }
-                            let keep = if opt_f == field {
-                                checked
-                            } else {
-                                s.key_privacy_fields.iter().any(|f| f == opt_f)
-                            };
-                            if keep {
-                                next.push(opt_f.to_string());
-                            }
-                        }
-                        self.save_patch(json!({ "keyPrivacyFields": next }), shared);
+            // Privacy Mode
+            setting_row(ui, pal, "隐私打码", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut pm = s.privacy_mode;
+                    if ant_switch(ui, pal, &mut pm).changed() {
+                        self.save_patch(json!({ "privacyMode": pm }), shared);
                     }
-                }
+                    ui.label(
+                        RichText::new("列表与详情中隐藏邮箱、昵称、API Key 等隐私信息")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
+            });
+
+            setting_row(ui, pal, "账号打码字段", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for (field, label) in ACCOUNT_PRIVACY_OPTIONS {
+                        let locked = field == "email";
+                        let mut checked =
+                            locked || s.account_privacy_fields.iter().any(|f| f == field);
+                        if ui
+                            .add_enabled(!locked, egui::Checkbox::new(&mut checked, label))
+                            .changed()
+                        {
+                            let mut next: Vec<String> = vec!["email".to_string()];
+                            for (opt_f, _) in ACCOUNT_PRIVACY_OPTIONS {
+                                if opt_f == "email" {
+                                    continue;
+                                }
+                                let keep = if opt_f == field {
+                                    checked
+                                } else {
+                                    s.account_privacy_fields.iter().any(|f| f == opt_f)
+                                };
+                                if keep {
+                                    next.push(opt_f.to_string());
+                                }
+                            }
+                            self.save_patch(json!({ "accountPrivacyFields": next }), shared);
+                        }
+                    }
+                });
+            });
+
+            setting_row(ui, pal, "Key 打码字段", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    for (field, label) in KEY_PRIVACY_OPTIONS {
+                        let locked = field == "apiKey";
+                        let mut checked =
+                            locked || s.key_privacy_fields.iter().any(|f| f == field);
+                        if ui
+                            .add_enabled(!locked, egui::Checkbox::new(&mut checked, label))
+                            .changed()
+                        {
+                            let mut next: Vec<String> = vec!["apiKey".to_string()];
+                            for (opt_f, _) in KEY_PRIVACY_OPTIONS {
+                                if opt_f == "apiKey" {
+                                    continue;
+                                }
+                                let keep = if opt_f == field {
+                                    checked
+                                } else {
+                                    s.key_privacy_fields.iter().any(|f| f == opt_f)
+                                };
+                                if keep {
+                                    next.push(opt_f.to_string());
+                                }
+                            }
+                            self.save_patch(json!({ "keyPrivacyFields": next }), shared);
+                        }
+                    }
+                });
             });
 
             // Usage Precision & Login Private Mode
-            setting_row(ui, "积分两位小数", |ui| {
+            setting_row(ui, pal, "积分两位小数", |ui| {
                 let mut up = s.usage_precision;
-                if ui.checkbox(&mut up, "显示两位小数").changed() {
+                if ant_switch(ui, pal, &mut up).changed() {
                     self.save_patch(json!({ "usagePrecision": up }), shared);
                 }
             });
 
-            setting_row(ui, "无痕登录", |ui| {
-                let mut lp = s.login_private_mode;
-                if ui.checkbox(&mut lp, "在线登录默认打开无痕/隐私浏览器窗口").changed() {
-                    self.save_patch(json!({ "loginPrivateMode": lp }), shared);
-                }
+            setting_row(ui, pal, "无痕登录", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut lp = s.login_private_mode;
+                    if ant_switch(ui, pal, &mut lp).changed() {
+                        self.save_patch(json!({ "loginPrivateMode": lp }), shared);
+                    }
+                    ui.label(
+                        RichText::new("在线登录默认打开无痕/隐私浏览器窗口")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
             });
 
             // Enterprise SSO Defaults
-            setting_row(ui, "Enterprise URL", |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.enterprise_url_draft)
-                        .hint_text("https://your-org.awsapps.com/start")
-                        .desired_width(280.0),
-                );
-                if ui.button("保存").clicked() {
-                    let url = self.enterprise_url_draft.trim().to_string();
-                    self.last_enterprise_url = url.clone();
-                    self.save_patch(json!({ "enterpriseStartUrl": url }), shared);
-                    toast("success", "Enterprise Start URL 已保存");
-                }
+            setting_row(ui, pal, "Enterprise URL", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ant_text_input(
+                        ui,
+                        pal,
+                        &mut self.enterprise_url_draft,
+                        "https://your-org.awsapps.com/start",
+                        280.0,
+                    );
+                    if ant_button(ui, pal, "保存", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
+                        let url = self.enterprise_url_draft.trim().to_string();
+                        self.last_enterprise_url = url.clone();
+                        self.save_patch(json!({ "enterpriseStartUrl": url }), shared);
+                        toast("success", "Enterprise Start URL 已保存");
+                    }
+                });
             });
 
-            setting_row(ui, "Enterprise 区域", |ui| {
-                egui::ComboBox::from_id_salt("settings_enterprise_region")
-                    .selected_text(&self.enterprise_region_draft)
-                    .width(150.0)
-                    .show_ui(ui, |ui| {
-                        for reg in ENTERPRISE_REGIONS {
-                            if ui
-                                .selectable_label(self.enterprise_region_draft == reg, reg)
-                                .clicked()
-                            {
-                                self.enterprise_region_draft = reg.to_string();
-                                self.last_enterprise_region = reg.to_string();
-                                self.save_patch(json!({ "enterpriseRegion": reg }), shared);
+            setting_row(ui, pal, "Enterprise 区域", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    egui::ComboBox::from_id_salt("settings_enterprise_region")
+                        .selected_text(&self.enterprise_region_draft)
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for reg in ENTERPRISE_REGIONS {
+                                if ui
+                                    .selectable_label(self.enterprise_region_draft == reg, reg)
+                                    .clicked()
+                                {
+                                    self.enterprise_region_draft = reg.to_string();
+                                    self.last_enterprise_region = reg.to_string();
+                                    self.save_patch(json!({ "enterpriseRegion": reg }), shared);
+                                }
                             }
-                        }
-                    });
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.enterprise_region_draft)
-                        .hint_text(DEFAULT_REGION)
-                        .desired_width(130.0),
-                );
-                if ui.button("保存").clicked() {
-                    let reg = if self.enterprise_region_draft.trim().is_empty() {
-                        DEFAULT_REGION.to_string()
-                    } else {
-                        self.enterprise_region_draft.trim().to_string()
-                    };
-                    self.enterprise_region_draft = reg.clone();
-                    self.last_enterprise_region = reg.clone();
-                    self.save_patch(json!({ "enterpriseRegion": reg }), shared);
-                    toast("success", "Enterprise 区域已保存");
-                }
+                        });
+                    ant_text_input(
+                        ui,
+                        pal,
+                        &mut self.enterprise_region_draft,
+                        DEFAULT_REGION,
+                        130.0,
+                    );
+                    if ant_button(ui, pal, "保存", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
+                        let reg = if self.enterprise_region_draft.trim().is_empty() {
+                            DEFAULT_REGION.to_string()
+                        } else {
+                            self.enterprise_region_draft.trim().to_string()
+                        };
+                        self.enterprise_region_draft = reg.clone();
+                        self.last_enterprise_region = reg.clone();
+                        self.save_patch(json!({ "enterpriseRegion": reg }), shared);
+                        toast("success", "Enterprise 区域已保存");
+                    }
+                });
             });
         });
     }
@@ -620,147 +688,220 @@ impl SettingsViewState {
         let sched = account_scheduler_snapshot();
 
         section_card(ui, pal, |ui| {
-            ui.horizontal(|ui| {
-                section_header(ui, pal, Icon::Refresh, pal.info, "账号刷新", "");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("任务管理").clicked() {
-                        shared.push(UiAction::OpenRefreshLogs {
-                            scope: "account".to_string(),
-                        });
+            settings_card_header(ui, pal, "账号刷新", |ui| {
+                if ant_button(
+                    ui,
+                    pal,
+                    "任务管理",
+                    BtnKind::Link,
+                    BtnSize::Small,
+                    Some(Icon::FileText),
+                )
+                .clicked()
+                {
+                    shared.push(UiAction::OpenRefreshLogs {
+                        scope: "account".to_string(),
+                    });
+                }
+            });
+
+            setting_row(ui, pal, "自动刷新密钥", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.auto_refresh;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        self.save_patch(json!({ "autoRefresh": v }), shared);
                     }
+                    ui.label(
+                        RichText::new("只刷新 30 分钟内即将过期的账号，避免无谓轮换 Refresh Token")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
                 });
             });
-            ui.add_space(6.0);
 
-            setting_row(ui, "自动刷新密钥", |ui| {
-                let mut v = s.auto_refresh;
-                if ui.checkbox(&mut v, "开启").changed() {
-                    self.save_patch(json!({ "autoRefresh": v }), shared);
-                }
-                ui.label(
-                    RichText::new("只刷新 30 分钟内即将过期的账号，避免无谓轮换 Refresh Token")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
-            });
-
-            setting_row(ui, "IDE 主动续期", |ui| {
-                let mut v = s.proactive_renewal_enabled;
-                if ui.checkbox(&mut v, "开启").changed() {
-                    self.save_patch(json!({ "proactiveRenewalEnabled": v }), shared);
-                }
-                ui.label(
-                    RichText::new(
-                        "在 IDE 激活账号的 token 剩 ~15 分钟时抢先 refresh，让 Kiro IDE 永远不自己 refresh",
-                    )
-                    .size(12.0)
-                    .color(pal.text_muted),
-                );
-            });
-
-            setting_row(ui, "自动刷新用量", |ui| {
-                let mut v = s.auto_refresh_usage;
-                if ui.checkbox(&mut v, "开启").changed() {
-                    self.save_patch(json!({ "autoRefreshUsage": v }), shared);
-                }
-                ui.label(
-                    RichText::new("定期拉取账号的积分用量与订阅信息")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
-            });
-
-            setting_row(ui, "密钥刷新间隔", |ui| {
-                let mut v = s.key_refresh_interval.clamp(1, 600);
-                ui.add_enabled_ui(s.auto_refresh, |ui| {
-                    let r = ui.add(egui::DragValue::new(&mut v).range(1..=600).speed(1.0));
-                    if r.changed() || r.lost_focus() {
-                        let clamped = v.clamp(1, 600);
-                        if clamped != s.key_refresh_interval {
-                            self.save_patch(json!({ "keyRefreshInterval": clamped }), shared);
-                        }
+            setting_row(ui, pal, "IDE 主动续期", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.proactive_renewal_enabled;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        self.save_patch(json!({ "proactiveRenewalEnabled": v }), shared);
                     }
-                    ui.label("分钟");
+                    ui.label(
+                        RichText::new(
+                            "在 IDE 激活账号的 token 剩 ~15 分钟时抢先 refresh，让 Kiro IDE 永远不自己 refresh",
+                        )
+                        .size(13.0)
+                        .color(pal.text_muted),
+                    );
                 });
-                ui.label(
-                    RichText::new(next_refresh_text(sched.next_key_refresh_at))
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
             });
 
-            setting_row(ui, "用量刷新间隔", |ui| {
-                let mut v = s.usage_refresh_interval.clamp(1, 600);
-                ui.add_enabled_ui(s.auto_refresh_usage, |ui| {
-                    let r = ui.add(egui::DragValue::new(&mut v).range(1..=600).speed(1.0));
-                    if r.changed() || r.lost_focus() {
-                        let clamped = v.clamp(1, 600);
-                        if clamped != s.usage_refresh_interval {
-                            self.save_patch(json!({ "usageRefreshInterval": clamped }), shared);
-                        }
+            setting_row(ui, pal, "自动刷新用量", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.auto_refresh_usage;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        self.save_patch(json!({ "autoRefreshUsage": v }), shared);
                     }
-                    ui.label("分钟");
+                    ui.label(
+                        RichText::new("按下面的用量刷新间隔与批量并发，定期拉取账号的积分用量与订阅信息")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
                 });
-                ui.label(
-                    RichText::new(next_refresh_text(sched.next_usage_refresh_at))
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
             });
 
-            setting_row(ui, "批量并发", |ui| {
-                let mut v = s.concurrency.clamp(1, 20);
-                let r = ui.add(egui::DragValue::new(&mut v).range(1..=20).speed(0.2));
-                if r.changed() || r.lost_focus() {
-                    let clamped = v.clamp(1, 20);
-                    if clamped != s.concurrency {
-                        self.save_patch(json!({ "concurrency": clamped }), shared);
-                    }
-                }
-                ui.label(
-                    RichText::new("并发过高容易被限流")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
-            });
-
-            setting_row(ui, "频率限制", |ui| {
-                ui.label("每刷新");
-                let mut every = s.refresh_throttle_every.clamp(1, 10_000);
-                let r1 = ui.add(
-                    egui::DragValue::new(&mut every)
-                        .range(1..=10_000)
-                        .speed(1.0),
-                );
-                if r1.changed() || r1.lost_focus() {
-                    let clamped = every.clamp(1, 10_000);
-                    if clamped != s.refresh_throttle_every {
-                        self.save_patch(json!({ "refreshThrottleEvery": clamped }), shared);
-                    }
-                }
-                ui.label("个，等待");
-                let mut wait = s.refresh_throttle_wait_seconds.clamp(0, 3_600);
-                let r2 = ui.add(egui::DragValue::new(&mut wait).range(0..=3_600).speed(1.0));
-                if r2.changed() || r2.lost_focus() {
-                    let clamped = wait.clamp(0, 3_600);
-                    if clamped != s.refresh_throttle_wait_seconds {
-                        self.save_patch(
-                            json!({ "refreshThrottleWaitSeconds": clamped }),
-                            shared,
+            setting_row(ui, pal, "密钥刷新间隔", |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.key_refresh_interval.clamp(1, 600);
+                    ui.add_enabled_ui(s.auto_refresh, |ui| {
+                        let r = ant_input_number_addon(
+                            ui,
+                            pal,
+                            egui::DragValue::new(&mut v).range(1..=600).speed(1.0),
+                            176.0,
+                            None,
+                            Some("分钟"),
                         );
-                    }
-                }
-                ui.label("秒再继续");
-                ui.label(
-                    RichText::new("（等待填 0 表示不限制）")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
+                        if r.changed() || r.lost_focus() {
+                            let clamped = v.clamp(1, 600);
+                            if clamped != s.key_refresh_interval {
+                                self.save_patch(json!({ "keyRefreshInterval": clamped }), shared);
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("多久检查一次即将过期的密钥")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                        ui.label(
+                            RichText::new(next_refresh_text(sched.next_key_refresh_at))
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        );
+                    });
+                });
             });
 
-            setting_row(ui, "删除前确认", |ui| {
+            setting_row(ui, pal, "用量刷新间隔", |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.usage_refresh_interval.clamp(1, 600);
+                    ui.add_enabled_ui(s.auto_refresh_usage, |ui| {
+                        let r = ant_input_number_addon(
+                            ui,
+                            pal,
+                            egui::DragValue::new(&mut v).range(1..=600).speed(1.0),
+                            176.0,
+                            None,
+                            Some("分钟"),
+                        );
+                        if r.changed() || r.lost_focus() {
+                            let clamped = v.clamp(1, 600);
+                            if clamped != s.usage_refresh_interval {
+                                self.save_patch(json!({ "usageRefreshInterval": clamped }), shared);
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("多久拉取一次积分用量与订阅信息")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                        ui.label(
+                            RichText::new(next_refresh_text(sched.next_usage_refresh_at))
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        );
+                    });
+                });
+            });
+
+            setting_row(ui, pal, "批量并发", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.concurrency.clamp(1, 20);
+                    let r = ant_input_number_addon(
+                        ui,
+                        pal,
+                        egui::DragValue::new(&mut v).range(1..=20).speed(0.2),
+                        176.0,
+                        None,
+                        None,
+                    );
+                    if r.changed() || r.lost_focus() {
+                        let clamped = v.clamp(1, 20);
+                        if clamped != s.concurrency {
+                            self.save_patch(json!({ "concurrency": clamped }), shared);
+                        }
+                    }
+                    ui.label(
+                        RichText::new("并发过高容易被限流")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
+            });
+
+            setting_row(ui, pal, "频率限制", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label("每刷新");
+                    let mut every = s.refresh_throttle_every.clamp(1, 10_000);
+                    let r1 = ant_input_number_addon(
+                        ui,
+                        pal,
+                        egui::DragValue::new(&mut every)
+                            .range(1..=10_000)
+                            .speed(1.0),
+                        126.0,
+                        None,
+                        Some("个"),
+                    );
+                    if r1.changed() || r1.lost_focus() {
+                        let clamped = every.clamp(1, 10_000);
+                        if clamped != s.refresh_throttle_every {
+                            self.save_patch(json!({ "refreshThrottleEvery": clamped }), shared);
+                        }
+                    }
+                    ui.label("等待");
+                    let mut wait = s.refresh_throttle_wait_seconds.clamp(0, 3_600);
+                    let r2 = ant_input_number_addon(
+                        ui,
+                        pal,
+                        egui::DragValue::new(&mut wait).range(0..=3_600).speed(1.0),
+                        126.0,
+                        None,
+                        Some("秒"),
+                    );
+                    if r2.changed() || r2.lost_focus() {
+                        let clamped = wait.clamp(0, 3_600);
+                        if clamped != s.refresh_throttle_wait_seconds {
+                            self.save_patch(
+                                json!({ "refreshThrottleWaitSeconds": clamped }),
+                                shared,
+                            );
+                        }
+                    }
+                    ui.label("再继续");
+                    ui.label(
+                        RichText::new("等待填 0 表示不限制")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
+            });
+
+            setting_row(ui, pal, "删除前确认", |ui| {
                 let mut v = s.confirm_before_delete;
-                if ui.checkbox(&mut v, "删除账号前弹出确认框").changed() {
+                if ant_switch(ui, pal, &mut v).changed() {
                     self.save_patch(json!({ "confirmBeforeDelete": v }), shared);
                 }
             });
@@ -769,9 +910,10 @@ impl SettingsViewState {
                 ui,
                 pal,
                 &[
-                    "自动刷新密钥只处理 30 分钟内即将过期的账号，自动刷新用量覆盖全部非封禁、凭证未失效的账号。",
-                    "密钥刷新与用量刷新各走一条通道、各自计时；同一个账号不会同时被两边刷新。",
-                    "主动续期只对 IDE 当前激活的账号维护定时器，续期成功后写回磁盘并刷新界面。",
+                    "自动刷新密钥只处理 30 分钟内即将过期的账号，自动刷新用量覆盖全部非封禁、凭证未失效的账号，都从最久未检查的账号开始往下刷；刷新节奏只由批量并发与上面的频率限制决定。",
+                    "密钥刷新与用量刷新各走一条通道、各自计时，可以同时进行；同一个账号不会同时被两边刷新。",
+                    "账号很多时建议把用量刷新间隔调大一些，全量拉取用量的请求量随账号数线性增长。",
+                    "主动续期只对 IDE 当前激活的那一个账号维护定时器，续期成功后写回磁盘并刷新界面；该账号一旦不再是 IDE 当前账号就自动停止。",
                 ],
             );
         });
@@ -788,196 +930,294 @@ impl SettingsViewState {
         let selected_statuses = normalize_retry_statuses(&s.gateway_retry_statuses);
 
         section_card(ui, pal, |ui| {
-            ui.horizontal(|ui| {
-                section_header(ui, pal, Icon::Key, pal.primary, "API Key 刷新与网关重试", "");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("任务管理").clicked() {
-                        shared.push(UiAction::OpenRefreshLogs {
-                            scope: "apikey".to_string(),
-                        });
+            settings_card_header(ui, pal, "API Key 刷新", |ui| {
+                if ant_button(
+                    ui,
+                    pal,
+                    "任务管理",
+                    BtnKind::Link,
+                    BtnSize::Small,
+                    Some(Icon::FileText),
+                )
+                .clicked()
+                {
+                    shared.push(UiAction::OpenRefreshLogs {
+                        scope: "apikey".to_string(),
+                    });
+                }
+            });
+
+            setting_row(ui, pal, "自动刷新用量", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.auto_refresh_api_key_usage;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        self.save_patch(json!({ "autoRefreshApiKeyUsage": v }), shared);
                     }
+                    ui.label(
+                        RichText::new("定期同步全部 API Key 的订阅类型与积分用量，默认开启")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
                 });
             });
-            ui.add_space(6.0);
 
-            setting_row(ui, "自动刷新用量", |ui| {
-                let mut v = s.auto_refresh_api_key_usage;
-                if ui.checkbox(&mut v, "开启").changed() {
-                    self.save_patch(json!({ "autoRefreshApiKeyUsage": v }), shared);
-                }
-                ui.label(
-                    RichText::new("定期同步全部 API Key 的订阅类型与积分用量")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
+            setting_row(ui, pal, "用量刷新间隔", |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.api_key_usage_refresh_interval.clamp(1, 600);
+                    ui.add_enabled_ui(s.auto_refresh_api_key_usage, |ui| {
+                        let r = ant_input_number_addon(
+                            ui,
+                            pal,
+                            egui::DragValue::new(&mut v).range(1..=600).speed(1.0),
+                            176.0,
+                            None,
+                            Some("分钟"),
+                        );
+                        if r.changed() || r.lost_focus() {
+                            let clamped = v.clamp(1, 600);
+                            if clamped != s.api_key_usage_refresh_interval {
+                                self.save_patch(
+                                    json!({ "apiKeyUsageRefreshInterval": clamped }),
+                                    shared,
+                                );
+                            }
+                        }
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("默认每 5 分钟同步一次")
+                                .size(12.5)
+                                .color(pal.text_muted),
+                        );
+                        ui.label(
+                            RichText::new(next_refresh_text(sched.next_usage_refresh_at))
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        );
+                    });
+                });
             });
 
-            setting_row(ui, "用量刷新间隔", |ui| {
-                let mut v = s.api_key_usage_refresh_interval.clamp(1, 600);
-                ui.add_enabled_ui(s.auto_refresh_api_key_usage, |ui| {
-                    let r = ui.add(egui::DragValue::new(&mut v).range(1..=600).speed(1.0));
+            setting_row(ui, pal, "批量并发", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.api_key_refresh_concurrency.clamp(1, 20);
+                    let r = ant_input_number_addon(
+                        ui,
+                        pal,
+                        egui::DragValue::new(&mut v).range(1..=20).speed(0.2),
+                        176.0,
+                        None,
+                        None,
+                    );
                     if r.changed() || r.lost_focus() {
-                        let clamped = v.clamp(1, 600);
-                        if clamped != s.api_key_usage_refresh_interval {
+                        let clamped = v.clamp(1, 20);
+                        if clamped != s.api_key_refresh_concurrency {
                             self.save_patch(
-                                json!({ "apiKeyUsageRefreshInterval": clamped }),
+                                json!({ "apiKeyRefreshConcurrency": clamped }),
                                 shared,
                             );
                         }
                     }
-                    ui.label("分钟");
+                    ui.label(
+                        RichText::new("每批同时同步的 API Key 数量，并发过高容易被限流")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
                 });
-                ui.label(
-                    RichText::new(next_refresh_text(sched.next_usage_refresh_at))
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
             });
 
-            setting_row(ui, "批量并发", |ui| {
-                let mut v = s.api_key_refresh_concurrency.clamp(1, 20);
-                let r = ui.add(egui::DragValue::new(&mut v).range(1..=20).speed(0.2));
-                if r.changed() || r.lost_focus() {
-                    let clamped = v.clamp(1, 20);
-                    if clamped != s.api_key_refresh_concurrency {
-                        self.save_patch(
-                            json!({ "apiKeyRefreshConcurrency": clamped }),
-                            shared,
-                        );
+            setting_row(ui, pal, "频率限制", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label("每刷新");
+                    let mut every = s.api_key_throttle_every.clamp(1, 10_000);
+                    let r1 = ant_input_number_addon(
+                        ui,
+                        pal,
+                        egui::DragValue::new(&mut every)
+                            .range(1..=10_000)
+                            .speed(1.0),
+                        126.0,
+                        None,
+                        Some("个"),
+                    );
+                    if r1.changed() || r1.lost_focus() {
+                        let clamped = every.clamp(1, 10_000);
+                        if clamped != s.api_key_throttle_every {
+                            self.save_patch(json!({ "apiKeyThrottleEvery": clamped }), shared);
+                        }
                     }
-                }
-                ui.label(
-                    RichText::new("每批同时同步的 API Key 数量")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
+                    ui.label("等待");
+                    let mut wait = s.api_key_throttle_wait_seconds.clamp(0, 3_600);
+                    let r2 = ant_input_number_addon(
+                        ui,
+                        pal,
+                        egui::DragValue::new(&mut wait).range(0..=3_600).speed(1.0),
+                        126.0,
+                        None,
+                        Some("秒"),
+                    );
+                    if r2.changed() || r2.lost_focus() {
+                        let clamped = wait.clamp(0, 3_600);
+                        if clamped != s.api_key_throttle_wait_seconds {
+                            self.save_patch(
+                                json!({ "apiKeyThrottleWaitSeconds": clamped }),
+                                shared,
+                            );
+                        }
+                    }
+                    ui.label("再继续");
+                    ui.label(
+                        RichText::new("等待填 0 表示不限制")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
             });
 
-            setting_row(ui, "频率限制", |ui| {
-                ui.label("每刷新");
-                let mut every = s.api_key_throttle_every.clamp(1, 10_000);
-                let r1 = ui.add(
-                    egui::DragValue::new(&mut every)
-                        .range(1..=10_000)
-                        .speed(1.0),
-                );
-                if r1.changed() || r1.lost_focus() {
-                    let clamped = every.clamp(1, 10_000);
-                    if clamped != s.api_key_throttle_every {
-                        self.save_patch(json!({ "apiKeyThrottleEvery": clamped }), shared);
+            setting_row(ui, pal, "删除前确认", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.confirm_before_delete_api_key;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        self.save_patch(json!({ "confirmBeforeDeleteApiKey": v }), shared);
                     }
-                }
-                ui.label("个，等待");
-                let mut wait = s.api_key_throttle_wait_seconds.clamp(0, 3_600);
-                let r2 = ui.add(egui::DragValue::new(&mut wait).range(0..=3_600).speed(1.0));
-                if r2.changed() || r2.lost_focus() {
-                    let clamped = wait.clamp(0, 3_600);
-                    if clamped != s.api_key_throttle_wait_seconds {
-                        self.save_patch(
-                            json!({ "apiKeyThrottleWaitSeconds": clamped }),
-                            shared,
-                        );
-                    }
-                }
-                ui.label("秒再继续");
-                ui.label(
-                    RichText::new("（等待填 0 表示不限制）")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
+                    ui.label(
+                        RichText::new("删除 API Key 前弹出二次确认")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
             });
 
-            setting_row(ui, "删除前确认", |ui| {
-                let mut v = s.confirm_before_delete_api_key;
-                if ui.checkbox(&mut v, "删除 API Key 前弹出二次确认").changed() {
-                    self.save_patch(json!({ "confirmBeforeDeleteApiKey": v }), shared);
-                }
-            });
+            subtle_divider(ui, pal);
+            ui.add_space(10.0);
 
-            ui.separator();
-            ui.add_space(4.0);
-            setting_row(ui, "网关自动重试", |ui| {
-                let mut v = s.gateway_auto_retry_throttle;
-                if ui
-                    .checkbox(&mut v, "API Key 网关遇限流/瞬时错误自动等待重发")
-                    .changed()
-                {
-                    let mut patch = Map::new();
-                    patch.insert("gatewayAutoRetryThrottle".into(), Value::Bool(v));
-                    if v && selected_statuses.is_empty() {
-                        patch.insert(
-                            "gatewayRetryStatuses".into(),
-                            json!(RECOMMENDED_RETRY_STATUSES),
-                        );
+            setting_row(ui, pal, "网关自动重试", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.gateway_auto_retry_throttle;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        let mut patch = Map::new();
+                        patch.insert("gatewayAutoRetryThrottle".into(), Value::Bool(v));
+                        if v && selected_statuses.is_empty() {
+                            patch.insert(
+                                "gatewayRetryStatuses".into(),
+                                json!(RECOMMENDED_RETRY_STATUSES),
+                            );
+                        }
+                        self.save_patch(Value::Object(patch), shared);
                     }
-                    self.save_patch(Value::Object(patch), shared);
-                }
+                    ui.label(
+                        RichText::new("API Key 网关遇限流/瞬时错误自动等待重发")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
             });
 
             ui.add_enabled_ui(s.gateway_auto_retry_throttle, |ui| {
-                setting_row(ui, "重试策略", |ui| {
-                    ui.label("最多重试");
-                    let r1 = ui.add(
-                        egui::DragValue::new(&mut self.gateway_attempts_draft)
-                            .range(1..=100)
-                            .speed(0.2),
-                    );
-                    if r1.changed() || r1.lost_focus() {
-                        let c = self.gateway_attempts_draft.clamp(1, 100);
-                        self.gateway_attempts_draft = c;
-                        if c != s.gateway_retry_max_attempts {
-                            self.last_gateway_attempts = c;
-                            self.save_patch(json!({ "gatewayRetryMaxAttempts": c }), shared);
-                        }
-                    }
-                    ui.label("次   间隔");
-                    let r2 = ui.add(
-                        egui::DragValue::new(&mut self.gateway_delay_draft)
-                            .range(0..=60_000)
-                            .speed(10.0),
-                    );
-                    if r2.changed() || r2.lost_focus() {
-                        let c = self.gateway_delay_draft.clamp(0, 60_000);
-                        self.gateway_delay_draft = c;
-                        if c != s.gateway_retry_delay_ms {
-                            self.last_gateway_delay = c;
-                            self.save_patch(json!({ "gatewayRetryDelayMs": c }), shared);
-                        }
-                    }
-                    ui.label("ms");
-                    if ui.button("恢复推荐").clicked() {
-                        self.save_patch(
-                            json!({ "gatewayRetryStatuses": RECOMMENDED_RETRY_STATUSES }),
-                            shared,
+                setting_row(ui, pal, "重试策略", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label("最多重试");
+                        let r1 = ant_input_number_addon(
+                            ui,
+                            pal,
+                            egui::DragValue::new(&mut self.gateway_attempts_draft)
+                                .range(1..=100)
+                                .speed(0.2),
+                            110.0,
+                            None,
+                            Some("次"),
                         );
-                        toast("success", "已恢复推荐状态码");
-                    }
+                        if r1.changed() || r1.lost_focus() {
+                            let c = self.gateway_attempts_draft.clamp(1, 100);
+                            self.gateway_attempts_draft = c;
+                            if c != s.gateway_retry_max_attempts {
+                                self.last_gateway_attempts = c;
+                                self.save_patch(json!({ "gatewayRetryMaxAttempts": c }), shared);
+                            }
+                        }
+                        ui.label("间隔");
+                        let r2 = ant_input_number_addon(
+                            ui,
+                            pal,
+                            egui::DragValue::new(&mut self.gateway_delay_draft)
+                                .range(0..=60_000)
+                                .speed(10.0),
+                            126.0,
+                            None,
+                            Some("ms"),
+                        );
+                        if r2.changed() || r2.lost_focus() {
+                            let c = self.gateway_delay_draft.clamp(0, 60_000);
+                            self.gateway_delay_draft = c;
+                            if c != s.gateway_retry_delay_ms {
+                                self.last_gateway_delay = c;
+                                self.save_patch(json!({ "gatewayRetryDelayMs": c }), shared);
+                            }
+                        }
+                        if ant_button(
+                            ui,
+                            pal,
+                            "恢复推荐",
+                            BtnKind::Link,
+                            BtnSize::Small,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.save_patch(
+                                json!({ "gatewayRetryStatuses": RECOMMENDED_RETRY_STATUSES }),
+                                shared,
+                            );
+                            toast("success", "已恢复推荐状态码");
+                        }
+                    });
                 });
 
-                setting_row(ui, "触发状态码", |ui| {
-                    for opt in RETRYABLE_STATUS_OPTIONS {
-                        let on = selected_statuses.contains(&opt.status);
-                        let lbl = if opt.recommended {
-                            format!("{} {} ★", opt.status, opt.label)
-                        } else {
-                            format!("{} {}", opt.status, opt.label)
-                        };
-                        if chip_toggle(ui, pal, &lbl, on)
-                            .on_hover_text(opt.desc)
-                            .clicked()
-                        {
-                            let mut next = selected_statuses.clone();
-                            if on {
-                                next.retain(|&x| x != opt.status);
+                setting_row(ui, pal, "触发状态码", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                        for opt in RETRYABLE_STATUS_OPTIONS {
+                            let on = selected_statuses.contains(&opt.status);
+                            let lbl = if opt.recommended {
+                                format!("{} {} ★", opt.status, opt.label)
                             } else {
-                                next.push(opt.status);
+                                format!("{} {}", opt.status, opt.label)
+                            };
+                            if chip_toggle(ui, pal, &lbl, on)
+                                .on_hover_text(opt.desc)
+                                .clicked()
+                            {
+                                let mut next = selected_statuses.clone();
+                                if on {
+                                    next.retain(|&x| x != opt.status);
+                                } else {
+                                    next.push(opt.status);
+                                }
+                                let norm = normalize_retry_statuses(&next);
+                                self.save_patch(json!({ "gatewayRetryStatuses": norm }), shared);
                             }
-                            let norm = normalize_retry_statuses(&next);
-                            self.save_patch(json!({ "gatewayRetryStatuses": norm }), shared);
                         }
-                    }
+                    });
                 });
             });
+
+            tips_box(
+                ui,
+                pal,
+                &[
+                    "首次开启或距离上次同步已超过间隔时，会在应用启动后自动补跑一轮；进度与等待倒计时显示在顶部进度条上，可随时终止。",
+                    "自动同步从最久未检查的 Key 开始往下刷，凭证失效的会跳过。",
+                    "频率限制对手动和自动同步都生效，与批量并发无关；同步失败会保留上次成功的订阅与额度，仅更新错误状态。",
+                ],
+            );
         });
     }
 
@@ -989,40 +1229,52 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            section_header(ui, pal, Icon::Globe, pal.info, "网络配置", "");
-            ui.add_space(8.0);
+            settings_card_header(ui, pal, "网络", |_| {});
 
-            setting_row(ui, "用量接口", |ui| {
-                for (val, lbl) in [
-                    ("rest", "REST（q.*.amazonaws.com，推荐）"),
-                    ("cbor", "CBOR（app.kiro.dev 门户）"),
-                ] {
-                    if ui.radio(s.usage_api_type == val, lbl).clicked() {
-                        self.save_patch(json!({ "usageApiType": val }), shared);
+            setting_row(ui, pal, "用量接口", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    for (val, lbl) in [
+                        ("rest", "REST（q.*.amazonaws.com，推荐）"),
+                        ("cbor", "CBOR（app.kiro.dev 门户）"),
+                    ] {
+                        if ant_radio(ui, pal, s.usage_api_type == val, lbl).clicked() {
+                            self.save_patch(json!({ "usageApiType": val }), shared);
+                        }
                     }
-                }
+                });
             });
 
-            setting_row(ui, "启用代理", |ui| {
+            setting_row(ui, pal, "启用代理", |ui| {
                 let mut v = s.proxy_enabled;
-                if ui.checkbox(&mut v, "使用自定义 HTTP/HTTPS/SOCKS 代理").changed() {
+                if ant_switch(ui, pal, &mut v).changed() {
                     self.save_patch(json!({ "proxyEnabled": v }), shared);
                 }
             });
 
-            setting_row(ui, "代理地址", |ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.proxy_draft)
-                        .hint_text("http://127.0.0.1:7890")
-                        .desired_width(280.0),
-                );
-                let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("保存").clicked() || enter {
-                    let trimmed = self.proxy_draft.trim().to_string();
-                    self.last_proxy_url = trimmed.clone();
-                    self.save_patch(json!({ "proxyUrl": trimmed }), shared);
-                    toast("success", "代理地址已保存");
-                }
+            setting_row(ui, pal, "代理地址", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let resp = ant_text_input(
+                        ui,
+                        pal,
+                        &mut self.proxy_draft,
+                        "http://127.0.0.1:7890",
+                        290.0,
+                    );
+                    let enter =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ant_button(ui, pal, "保存", BtnKind::Primary, BtnSize::Middle, None)
+                        .clicked()
+                        || enter
+                    {
+                        let trimmed = self.proxy_draft.trim().to_string();
+                        self.last_proxy_url = trimmed.clone();
+                        self.save_patch(json!({ "proxyUrl": trimmed }), shared);
+                        toast("success", "代理地址已保存");
+                    }
+                });
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new("留空则回退到系统环境变量 HTTPS_PROXY / HTTP_PROXY")
                         .size(12.0)
@@ -1046,75 +1298,88 @@ impl SettingsViewState {
         };
 
         section_card(ui, pal, |ui| {
-            section_header(ui, pal, Icon::ExternalLink, pal.primary, "内置浏览器", "");
-            ui.add_space(8.0);
+            settings_card_header(ui, pal, "内置浏览器", |_| {});
 
-            setting_row(ui, "浏览器地区", |ui| {
-                let selected_label = if self.locale_custom_mode {
-                    "自定义…".to_string()
-                } else {
-                    PORTAL_LOCALE_PRESETS
-                        .iter()
-                        .find(|(v, _)| *v == current_locale)
-                        .map(|(_, l)| (*l).to_string())
-                        .unwrap_or_else(|| current_locale.to_string())
-                };
-                egui::ComboBox::from_id_salt("settings_portal_locale")
-                    .selected_text(selected_label)
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for (val, label) in PORTAL_LOCALE_PRESETS {
+            setting_row(ui, pal, "浏览器地区", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let selected_label = if self.locale_custom_mode {
+                        "自定义…".to_string()
+                    } else {
+                        PORTAL_LOCALE_PRESETS
+                            .iter()
+                            .find(|(v, _)| *v == current_locale)
+                            .map(|(_, l)| (*l).to_string())
+                            .unwrap_or_else(|| current_locale.to_string())
+                    };
+                    egui::ComboBox::from_id_salt("settings_portal_locale")
+                        .selected_text(selected_label)
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for (val, label) in PORTAL_LOCALE_PRESETS {
+                                if ui
+                                    .selectable_label(
+                                        !self.locale_custom_mode && current_locale == val,
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    self.locale_custom_mode = false;
+                                    self.locale_draft = val.to_string();
+                                    self.last_locale = val.to_string();
+                                    self.save_patch(json!({ "portalLocale": val }), shared);
+                                }
+                            }
                             if ui
-                                .selectable_label(!self.locale_custom_mode && current_locale == val, label)
+                                .selectable_label(self.locale_custom_mode, "自定义…")
                                 .clicked()
                             {
-                                self.locale_custom_mode = false;
-                                self.locale_draft = val.to_string();
-                                self.last_locale = val.to_string();
-                                self.save_patch(json!({ "portalLocale": val }), shared);
+                                self.locale_custom_mode = true;
+                                self.locale_draft = current_locale.to_string();
                             }
-                        }
-                        if ui
-                            .selectable_label(self.locale_custom_mode, "自定义…")
-                            .clicked()
-                        {
-                            self.locale_custom_mode = true;
-                            self.locale_draft = current_locale.to_string();
-                        }
-                    });
-                ui.label(
-                    RichText::new("修改后 Accept-Language 立即生效")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
+                        });
+                    ui.label(
+                        RichText::new("修改地区后需要重启应用才能完全生效")
+                            .size(12.0)
+                            .color(pal.danger),
+                    );
+                });
             });
 
             if self.locale_custom_mode {
-                setting_row(ui, "自定义标签", |ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.locale_draft)
-                            .hint_text("例如 zh-Hant-HK")
-                            .desired_width(170.0),
-                    );
-                    let enter =
-                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("保存").clicked() || enter {
-                        let norm = normalize_portal_locale(Some(&self.locale_draft));
-                        self.locale_draft = norm.clone();
-                        if PORTAL_LOCALE_PRESETS.iter().any(|(v, _)| *v == norm) {
-                            self.locale_custom_mode = false;
+                setting_row(ui, pal, "自定义标签", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let resp = ant_text_input(
+                            ui,
+                            pal,
+                            &mut self.locale_draft,
+                            "例如 zh-Hant-HK",
+                            180.0,
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if ant_button(ui, pal, "保存", BtnKind::Primary, BtnSize::Middle, None)
+                            .clicked()
+                            || enter
+                        {
+                            let norm = normalize_portal_locale(Some(&self.locale_draft));
+                            self.locale_draft = norm.clone();
+                            if PORTAL_LOCALE_PRESETS.iter().any(|(v, _)| *v == norm) {
+                                self.locale_custom_mode = false;
+                            }
+                            if norm != current_locale {
+                                self.last_locale = norm.clone();
+                                self.save_patch(json!({ "portalLocale": norm }), shared);
+                            }
+                            toast("success", "浏览器地区已保存");
                         }
-                        if norm != current_locale {
-                            self.last_locale = norm.clone();
-                            self.save_patch(json!({ "portalLocale": norm }), shared);
-                        }
-                        toast("success", "浏览器地区已保存");
-                    }
-                    ui.label(
-                        RichText::new(format!("当前生效：{current_locale}"))
-                            .size(12.0)
-                            .color(pal.text_muted),
-                    );
+                        ui.label(
+                            RichText::new(format!("当前生效：{current_locale}"))
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        );
+                    });
                 });
             }
 
@@ -1122,7 +1387,8 @@ impl SettingsViewState {
                 ui,
                 pal,
                 &[
-                    "作用于内置浏览器打开的所有网页（含「前往官网」及其弹出的窗口），决定 Accept-Language 与页面区域，影响显示的语言与价格币种。",
+                    "作用于应用内打开的所有网页（含「前往官网」及其弹出的窗口），决定 Accept-Language 与页面区域，影响显示的语言与价格币种。",
+                    "选「自定义」后可填任意 BCP 47 标签；Accept-Language 保存后立即生效。",
                     "不改变本应用自身的界面语言，也不影响账号所属的 AWS 区域。",
                 ],
             );
@@ -1137,23 +1403,43 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            section_header(ui, pal, Icon::Download, pal.info, "批量导入", "");
-            ui.add_space(8.0);
-            setting_row(ui, "并发数", |ui| {
-                let mut v = s.import_concurrency.clamp(1, 100);
-                let r = ui.add(egui::DragValue::new(&mut v).range(1..=100).speed(1.0));
-                if r.changed() || r.lost_focus() {
-                    let clamped = v.clamp(1, 100);
-                    if clamped != s.import_concurrency {
-                        self.save_patch(json!({ "importConcurrency": clamped }), shared);
+            settings_card_header(ui, pal, "批量导入", |_| {});
+
+            setting_row(ui, pal, "并发数", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.import_concurrency.clamp(1, 100);
+                    let r = ant_input_number_addon(
+                        ui,
+                        pal,
+                        egui::DragValue::new(&mut v).range(1..=100).speed(1.0),
+                        176.0,
+                        None,
+                        None,
+                    );
+                    if r.changed() || r.lost_focus() {
+                        let clamped = v.clamp(1, 100);
+                        if clamped != s.import_concurrency {
+                            self.save_patch(json!({ "importConcurrency": clamped }), shared);
+                        }
                     }
-                }
-                ui.label(
-                    RichText::new("同时验证的账号数量，建议范围 10-100，过大可能导致 API 限流")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
+                    ui.label(
+                        RichText::new("同时验证的账号数量，过大可能导致 API 限流")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
             });
+
+            tips_box(
+                ui,
+                pal,
+                &[
+                    "建议范围 10-100。设置过大可能导致大量「验证失败」，设置过小则导入速度较慢。",
+                    "导入几千条时会按这个并发分批校验，不会一次性发起全部请求。",
+                    "与「账号刷新」里的批量并发相互独立，互不影响。",
+                ],
+            );
         });
     }
 
@@ -1165,51 +1451,62 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            section_header(ui, pal, Icon::Server, pal.primary, "系统托盘与常驻", "");
-            ui.add_space(8.0);
+            settings_card_header(ui, pal, "系统托盘", |_| {});
 
-            setting_row(ui, "启用系统托盘", |ui| {
-                let mut v = s.tray_enabled;
-                if ui.checkbox(&mut v, "在系统托盘显示图标").changed() {
-                    self.save_patch(json!({ "trayEnabled": v }), shared);
-                }
+            setting_row(ui, pal, "启用系统托盘", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.tray_enabled;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        self.save_patch(json!({ "trayEnabled": v }), shared);
+                    }
+                    ui.label(
+                        RichText::new("在系统托盘显示图标")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
             });
 
-            setting_row(ui, "关闭按钮行为", |ui| {
-                ui.add_enabled_ui(s.tray_enabled, |ui| {
-                    let label = match s.close_action.as_str() {
-                        "ask" => "每次询问",
-                        "quit" => "退出程序",
-                        _ => "最小化到托盘",
-                    };
-                    egui::ComboBox::from_id_salt("settings_close_action")
-                        .selected_text(label)
-                        .width(160.0)
-                        .show_ui(ui, |ui| {
-                            for (val, lbl) in [
-                                ("ask", "每次询问"),
-                                ("minimize", "最小化到托盘"),
-                                ("quit", "退出程序"),
-                            ] {
-                                if ui.selectable_label(s.close_action == val, lbl).clicked() {
-                                    self.save_patch(json!({ "closeAction": val }), shared);
+            setting_row(ui, pal, "关闭按钮行为", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.add_enabled_ui(s.tray_enabled, |ui| {
+                        let label = match s.close_action.as_str() {
+                            "ask" => "每次询问",
+                            "quit" => "退出程序",
+                            _ => "最小化到托盘",
+                        };
+                        egui::ComboBox::from_id_salt("settings_close_action")
+                            .selected_text(label)
+                            .width(180.0)
+                            .show_ui(ui, |ui| {
+                                for (val, lbl) in [
+                                    ("ask", "每次询问"),
+                                    ("minimize", "最小化到托盘"),
+                                    ("quit", "退出程序"),
+                                ] {
+                                    if ui.selectable_label(s.close_action == val, lbl).clicked() {
+                                        self.save_patch(json!({ "closeAction": val }), shared);
+                                    }
                                 }
-                            }
-                        });
+                            });
+                    });
+                    ui.label(
+                        RichText::new("点击关闭按钮时的行为")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
                 });
-                ui.label(
-                    RichText::new("点击窗口关闭按钮时的行为")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
             });
 
             tips_box(
                 ui,
                 pal,
                 &[
-                    "双击托盘图标可以显示主窗口；右键托盘图标可以显示菜单。",
-                    "托盘菜单可以查看当前账户信息、刷新和一键切号。",
+                    "双击托盘图标可以显示主窗口",
+                    "右键托盘图标可以显示菜单",
+                    "托盘菜单可以查看当前账户信息和用量",
                 ],
             );
         });
@@ -1221,104 +1518,131 @@ impl SettingsViewState {
         let data_dir_str = data_dir.to_string_lossy().into_owned();
 
         section_card(ui, pal, |ui| {
-            section_header(ui, pal, Icon::Folder, pal.warning, "数据管理", "");
-            ui.add_space(8.0);
+            settings_card_header(ui, pal, "数据管理", |_| {});
 
-            setting_row(ui, "数据目录", |ui| {
-                ui.label(RichText::new(&data_dir_str).monospace().size(12.0));
-                if ui.small_button("打开目录").clicked() {
-                    let _ = std::fs::create_dir_all(&data_dir);
-                    if let Err(e) = open::that_detached(&data_dir) {
-                        toast("error", format!("打开目录失败：{e}"));
+            setting_row(ui, pal, "数据目录", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(&data_dir_str)
+                            .monospace()
+                            .size(12.5)
+                            .color(pal.text_primary),
+                    );
+                    if ant_button(ui, pal, "复制路径", BtnKind::Link, BtnSize::Small, None)
+                        .clicked()
+                    {
+                        match copy_to_clipboard(&data_dir_str) {
+                            Ok(()) => toast("success", "路径已复制"),
+                            Err(e) => toast("error", e),
+                        }
                     }
-                }
-                if ui.small_button("复制").clicked() {
-                    match copy_to_clipboard(&data_dir_str) {
-                        Ok(()) => toast("success", "路径已复制"),
-                        Err(e) => toast("error", e),
+                    if ant_button(
+                        ui,
+                        pal,
+                        "打开所在目录",
+                        BtnKind::Link,
+                        BtnSize::Small,
+                        Some(Icon::Folder),
+                    )
+                    .clicked()
+                    {
+                        let _ = std::fs::create_dir_all(&data_dir);
+                        if let Err(e) = open::that_detached(&data_dir) {
+                            toast("error", format!("打开目录失败：{e}"));
+                        }
                     }
-                }
+                });
             });
 
-            setting_row(ui, "导入导出", |ui| {
-                if ui
-                    .add_enabled(
-                        !self.exporting,
-                        egui::Button::new(if self.exporting {
-                            "导出中…"
-                        } else {
-                            "导出数据"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.exporting = true;
-                    let tx = self.tx.clone();
-                    spawn(async move {
-                        let content = tokio::task::spawn_blocking(build_backup)
-                            .await
-                            .unwrap_or_default();
-                        let filename =
-                            format!("kiro-manager-lite-backup-{}.json", export_stamp());
-                        let res = export_to_file(&content, &filename).await.map(|v| {
-                            v.get("saved").and_then(|b| b.as_bool()).unwrap_or(false)
-                        });
-                        let _ = tx.send(SettingsMsg::ExportDone(res));
-                        repaint();
+            setting_row(ui, pal, "导入导出", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_enabled_ui(!self.exporting, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            if self.exporting { "导出中…" } else { "导出数据" },
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(Icon::ExternalLink),
+                        )
+                        .clicked()
+                        {
+                            self.exporting = true;
+                            let tx = self.tx.clone();
+                            spawn(async move {
+                                let content = tokio::task::spawn_blocking(build_backup)
+                                    .await
+                                    .unwrap_or_default();
+                                let filename =
+                                    format!("kiro-manager-lite-backup-{}.json", export_stamp());
+                                let res = export_to_file(&content, &filename).await.map(|v| {
+                                    v.get("saved").and_then(|b| b.as_bool()).unwrap_or(false)
+                                });
+                                let _ = tx.send(SettingsMsg::ExportDone(res));
+                                repaint();
+                            });
+                        }
                     });
-                }
 
-                if ui
-                    .add_enabled(
-                        !self.importing,
-                        egui::Button::new(if self.importing {
-                            "读取中…"
-                        } else {
-                            "导入数据"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.importing = true;
-                    let tx = self.tx.clone();
-                    spawn(async move {
-                        let picked = spawn_blocking(|| pick_open_file(&["json"]))
-                            .await
-                            .ok()
-                            .flatten();
-                        let Some(path) = picked else {
-                            let _ = tx.send(SettingsMsg::ImportPicked(Ok(None)));
-                            repaint();
-                            return;
-                        };
-                        let res = match tokio::fs::read_to_string(&path).await {
-                            Ok(text) => match parse_backup(&text) {
-                                Ok(file) => {
-                                    let sum = summarize_backup(&file).into_data_backup_summary(
-                                        path.to_string_lossy().into_owned(),
-                                    );
-                                    Ok(Some((file, sum)))
-                                }
-                                Err(e) => Err(e),
-                            },
-                            Err(e) => Err(e.to_string()),
-                        };
-                        let _ = tx.send(SettingsMsg::ImportPicked(res));
-                        repaint();
+                    ui.add_enabled_ui(!self.importing, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            if self.importing { "读取中…" } else { "导入数据" },
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(Icon::Download),
+                        )
+                        .clicked()
+                        {
+                            self.importing = true;
+                            let tx = self.tx.clone();
+                            spawn(async move {
+                                let picked = spawn_blocking(|| pick_open_file(&["json"]))
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let Some(path) = picked else {
+                                    let _ = tx.send(SettingsMsg::ImportPicked(Ok(None)));
+                                    repaint();
+                                    return;
+                                };
+                                let res = match tokio::fs::read_to_string(&path).await {
+                                    Ok(text) => match parse_backup(&text) {
+                                        Ok(file) => {
+                                            let sum = summarize_backup(&file)
+                                                .into_data_backup_summary(
+                                                    path.to_string_lossy().into_owned(),
+                                                );
+                                            Ok(Some((file, sum)))
+                                        }
+                                        Err(e) => Err(e),
+                                    },
+                                    Err(e) => Err(e.to_string()),
+                                };
+                                let _ = tx.send(SettingsMsg::ImportPicked(res));
+                                repaint();
+                            });
+                        }
                     });
-                }
 
-                let reset_btn = danger_btn(
-                    if self.resetting {
-                        "初始化中…"
-                    } else {
-                        "初始化全部数据"
-                    },
-                    pal,
-                );
-                if ui.add_enabled(!self.resetting, reset_btn).clicked() {
-                    self.reset_confirm_open = true;
-                }
+                    ui.add_enabled_ui(!self.resetting, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            if self.resetting { "初始化中…" } else { "初始化" },
+                            BtnKind::Danger,
+                            BtnSize::Middle,
+                            Some(Icon::Refresh),
+                        )
+                        .clicked()
+                        {
+                            self.reset_confirm_open = true;
+                        }
+                    });
+                });
             });
 
             tips_box(
@@ -1326,9 +1650,9 @@ impl SettingsViewState {
                 pal,
                 &[
                     "导出内容：账号、Kiro API Key、账号与 API Key 的用量记录、本地反代的 API Key。设置项、反代监听配置等不在其中。",
-                    "导出为明文 .json 文件，包含账号凭证与各类 API Key，请妥善保管。",
-                    "导入只接受本应用导出的 .json 文件，替换本机对应的数据，其余数据保持不变；完成后应用自动重启。",
-                    "初始化会先还原本应用改过的外部配置（机器码、Kiro IDE 端点、自动同意 AI 操作、已写入的桌面 agent），再清掉全部数据、日志、历史记录和备份目录。",
+                    "导出为明文 .json 文件，包含账号凭证与各类 API Key，请妥善保管，不要发给他人。",
+                    "导入只接受本应用导出的 .json 文件，替换本机对应的账号、API Key、用量记录与反代 API Key，其余数据保持不变；完成后应用自动重启。",
+                    "初始化会先还原本应用改过的外部配置（机器码、Kiro IDE 端点、自动同意 AI 操作、已写入的桌面 agent），再清掉全部数据、日志、历史记录和备份目录，和初次安装时一样，完成后应用自动重启。",
                 ],
             );
         });
@@ -1346,155 +1670,177 @@ impl SettingsViewState {
         let backup_dir_str = backup_dir.to_string_lossy().into_owned();
 
         section_card(ui, pal, |ui| {
-            section_header(ui, pal, Icon::Clock, pal.success, "备份计划", "");
-            ui.add_space(8.0);
+            settings_card_header(ui, pal, "备份计划", |_| {});
 
-            setting_row(ui, "备份计划", |ui| {
-                let mut v = s.backup_enabled;
-                if ui.checkbox(&mut v, "开启自动备份").changed() {
-                    self.save_patch(json!({ "backupEnabled": v }), shared);
-                    self.fetch_backup_status();
-                }
-                ui.label(
-                    RichText::new("开启后按下面的周期静默备份，内容与「导出数据」完全一致")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
-            });
-
-            setting_row(ui, "执行周期", |ui| {
-                ui.add_enabled_ui(s.backup_enabled, |ui| {
-                    let cur_label = BACKUP_CYCLE_OPTIONS
-                        .iter()
-                        .find(|(v, _)| *v == cycle.cycle_type)
-                        .map(|(_, l)| *l)
-                        .unwrap_or("N分钟");
-
-                    let mut next_cycle = cycle.clone();
-                    let mut changed = false;
-
-                    egui::ComboBox::from_id_salt("settings_backup_cycle_type")
-                        .selected_text(cur_label)
-                        .width(100.0)
-                        .show_ui(ui, |ui| {
-                            for (val, lbl) in BACKUP_CYCLE_OPTIONS {
-                                if ui
-                                    .selectable_label(cycle.cycle_type == val, lbl)
-                                    .clicked()
-                                {
-                                    next_cycle.cycle_type = val.to_string();
-                                    if val == "nMinutes" {
-                                        next_cycle.n = next_cycle.n.max(30);
-                                    }
-                                    changed = true;
-                                }
-                            }
-                        });
-
-                    let ct = next_cycle.cycle_type.as_str();
-                    if matches!(ct, "nDays" | "nHours" | "nMinutes") {
-                        let min_n = if ct == "nMinutes" {
-                            BACKUP_MIN_INTERVAL_MINUTES
-                        } else {
-                            1
-                        };
-                        let max_n = match ct {
-                            "nDays" => 365,
-                            "nHours" => 720,
-                            _ => 10_080,
-                        };
-                        let unit = match ct {
-                            "nDays" => "天",
-                            "nHours" => "小时",
-                            _ => "分钟",
-                        };
-                        let r = ui.add(
-                            egui::DragValue::new(&mut next_cycle.n)
-                                .range(min_n..=max_n)
-                                .speed(1.0),
-                        );
-                        if r.changed() || r.lost_focus() {
-                            changed = true;
-                        }
-                        ui.label(unit);
-                    }
-
-                    if ct == "week" {
-                        let wd_lbl = WEEKDAY_LABELS
-                            .get(next_cycle.weekday as usize)
-                            .copied()
-                            .unwrap_or("周一");
-                        egui::ComboBox::from_id_salt("settings_backup_weekday")
-                            .selected_text(wd_lbl)
-                            .width(80.0)
-                            .show_ui(ui, |ui| {
-                                for (idx, lbl) in WEEKDAY_LABELS.iter().enumerate() {
-                                    if ui
-                                        .selectable_label(next_cycle.weekday == idx as i64, *lbl)
-                                        .clicked()
-                                    {
-                                        next_cycle.weekday = idx as i64;
-                                        changed = true;
-                                    }
-                                }
-                            });
-                    }
-
-                    if ct == "month" {
-                        egui::ComboBox::from_id_salt("settings_backup_month_day")
-                            .selected_text(format!("{} 号", next_cycle.day))
-                            .width(80.0)
-                            .show_ui(ui, |ui| {
-                                for d in 1..=31 {
-                                    if ui
-                                        .selectable_label(next_cycle.day == d, format!("{d} 号"))
-                                        .clicked()
-                                    {
-                                        next_cycle.day = d;
-                                        changed = true;
-                                    }
-                                }
-                            });
-                    }
-
-                    if matches!(ct, "day" | "nDays" | "week" | "month") {
-                        let r = ui.add(
-                            egui::DragValue::new(&mut next_cycle.hour)
-                                .range(0..=23)
-                                .speed(0.2),
-                        );
-                        if r.changed() || r.lost_focus() {
-                            changed = true;
-                        }
-                        ui.label("时");
-                    }
-
-                    if ct != "nMinutes" {
-                        let r = ui.add(
-                            egui::DragValue::new(&mut next_cycle.minute)
-                                .range(0..=59)
-                                .speed(0.5),
-                        );
-                        if r.changed() || r.lost_focus() {
-                            changed = true;
-                        }
-                        ui.label("分");
-                    }
-
-                    if changed {
-                        let normalized = normalize_backup_cycle(&next_cycle);
-                        self.save_patch(json!({ "backupCycle": normalized }), shared);
+            setting_row(ui, pal, "备份计划", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.backup_enabled;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        self.save_patch(json!({ "backupEnabled": v }), shared);
                         self.fetch_backup_status();
                     }
+                    ui.label(
+                        RichText::new("开启后按下面的周期静默备份，内容与「导出数据」完全一致")
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
                 });
             });
 
-            let desc = describe_backup_cycle(&cycle);
-            let next_text = match (s.backup_enabled, self.backup_state.as_ref().and_then(|b| b.next_at)) {
-                (true, Some(ts)) => format!(" · 下次执行 {}", format_checked_at(Some(ts))),
-                _ => String::new(),
-            };
-            setting_row(ui, "", |ui| {
+            setting_row(ui, pal, "执行周期", |ui| {
+                ui.add_enabled_ui(s.backup_enabled, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let cur_label = BACKUP_CYCLE_OPTIONS
+                            .iter()
+                            .find(|(v, _)| *v == cycle.cycle_type)
+                            .map(|(_, l)| *l)
+                            .unwrap_or("N分钟");
+
+                        let mut next_cycle = cycle.clone();
+                        let mut changed = false;
+
+                        egui::ComboBox::from_id_salt("settings_backup_cycle_type")
+                            .selected_text(cur_label)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for (val, lbl) in BACKUP_CYCLE_OPTIONS {
+                                    if ui
+                                        .selectable_label(cycle.cycle_type == val, lbl)
+                                        .clicked()
+                                    {
+                                        next_cycle.cycle_type = val.to_string();
+                                        if val == "nMinutes" {
+                                            next_cycle.n = next_cycle.n.max(30);
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            });
+
+                        let ct = next_cycle.cycle_type.as_str();
+                        if matches!(ct, "nDays" | "nHours" | "nMinutes") {
+                            let min_n = if ct == "nMinutes" {
+                                BACKUP_MIN_INTERVAL_MINUTES
+                            } else {
+                                1
+                            };
+                            let max_n = match ct {
+                                "nDays" => 365,
+                                "nHours" => 720,
+                                _ => 10_080,
+                            };
+                            let unit = match ct {
+                                "nDays" => "天",
+                                "nHours" => "小时",
+                                _ => "分钟",
+                            };
+                            let r = ant_input_number_addon(
+                                ui,
+                                pal,
+                                egui::DragValue::new(&mut next_cycle.n)
+                                    .range(min_n..=max_n)
+                                    .speed(1.0),
+                                146.0,
+                                None,
+                                Some(unit),
+                            );
+                            if r.changed() || r.lost_focus() {
+                                changed = true;
+                            }
+                        }
+
+                        if ct == "week" {
+                            let wd_lbl = WEEKDAY_LABELS
+                                .get(next_cycle.weekday as usize)
+                                .copied()
+                                .unwrap_or("周一");
+                            egui::ComboBox::from_id_salt("settings_backup_weekday")
+                                .selected_text(wd_lbl)
+                                .width(100.0)
+                                .show_ui(ui, |ui| {
+                                    for (idx, lbl) in WEEKDAY_LABELS.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(
+                                                next_cycle.weekday == idx as i64,
+                                                *lbl,
+                                            )
+                                            .clicked()
+                                        {
+                                            next_cycle.weekday = idx as i64;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        }
+
+                        if ct == "month" {
+                            egui::ComboBox::from_id_salt("settings_backup_month_day")
+                                .selected_text(format!("{} 号", next_cycle.day))
+                                .width(100.0)
+                                .show_ui(ui, |ui| {
+                                    for d in 1..=31 {
+                                        if ui
+                                            .selectable_label(
+                                                next_cycle.day == d,
+                                                format!("{d} 号"),
+                                            )
+                                            .clicked()
+                                        {
+                                            next_cycle.day = d;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        }
+
+                        if matches!(ct, "day" | "nDays" | "week" | "month") {
+                            let r = ant_input_number_addon(
+                                ui,
+                                pal,
+                                egui::DragValue::new(&mut next_cycle.hour)
+                                    .range(0..=23)
+                                    .speed(0.2),
+                                126.0,
+                                None,
+                                Some("时"),
+                            );
+                            if r.changed() || r.lost_focus() {
+                                changed = true;
+                            }
+                        }
+
+                        if ct != "nMinutes" {
+                            let r = ant_input_number_addon(
+                                ui,
+                                pal,
+                                egui::DragValue::new(&mut next_cycle.minute)
+                                    .range(0..=59)
+                                    .speed(0.5),
+                                126.0,
+                                None,
+                                Some("分"),
+                            );
+                            if r.changed() || r.lost_focus() {
+                                changed = true;
+                            }
+                        }
+
+                        if changed {
+                            let normalized = normalize_backup_cycle(&next_cycle);
+                            self.save_patch(json!({ "backupCycle": normalized }), shared);
+                            self.fetch_backup_status();
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let desc = describe_backup_cycle(&cycle);
+                let next_text =
+                    match (s.backup_enabled, self.backup_state.as_ref().and_then(|b| b.next_at)) {
+                        (true, Some(ts)) => format!(" · 下次执行 {}", format_checked_at(Some(ts))),
+                        _ => String::new(),
+                    };
                 ui.label(
                     RichText::new(format!("{desc}{next_text}"))
                         .size(12.0)
@@ -1502,78 +1848,135 @@ impl SettingsViewState {
                 );
             });
 
-            setting_row(ui, "保留份数", |ui| {
-                ui.add_enabled_ui(s.backup_enabled, |ui| {
-                    ui.label("最新");
-                    let mut keep = normalize_backup_keep(s.backup_keep);
-                    let r = ui.add(
-                        egui::DragValue::new(&mut keep)
-                            .range(BACKUP_KEEP_MIN..=BACKUP_KEEP_MAX)
-                            .speed(0.5),
+            setting_row(ui, pal, "保留份数", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.add_enabled_ui(s.backup_enabled, |ui| {
+                        let mut keep = normalize_backup_keep(s.backup_keep);
+                        let r = ant_input_number_addon(
+                            ui,
+                            pal,
+                            egui::DragValue::new(&mut keep)
+                                .range(BACKUP_KEEP_MIN..=BACKUP_KEEP_MAX)
+                                .speed(0.5),
+                            180.0,
+                            Some("最新"),
+                            Some("份"),
+                        );
+                        if r.changed() || r.lost_focus() {
+                            let norm = normalize_backup_keep(keep);
+                            if norm != s.backup_keep {
+                                self.save_patch(json!({ "backupKeep": norm }), shared);
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new("超出的旧备份在下次备份后自动删除")
+                            .size(13.0)
+                            .color(pal.text_muted),
                     );
-                    if r.changed() || r.lost_focus() {
-                        let norm = normalize_backup_keep(keep);
-                        if norm != s.backup_keep {
-                            self.save_patch(json!({ "backupKeep": norm }), shared);
+                });
+            });
+
+            setting_row(ui, pal, "备份目录", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(&backup_dir_str)
+                            .monospace()
+                            .size(12.5)
+                            .color(pal.text_primary),
+                    );
+                    if ant_button(ui, pal, "复制路径", BtnKind::Link, BtnSize::Small, None)
+                        .clicked()
+                    {
+                        match copy_to_clipboard(&backup_dir_str) {
+                            Ok(()) => toast("success", "路径已复制"),
+                            Err(e) => toast("error", e),
                         }
                     }
-                    ui.label("份");
-                });
-                ui.label(
-                    RichText::new("超出的旧备份在下次备份后自动删除")
-                        .size(12.0)
-                        .color(pal.text_muted),
-                );
-            });
-
-            setting_row(ui, "备份目录", |ui| {
-                ui.label(RichText::new(&backup_dir_str).monospace().size(12.0));
-                if ui.small_button("打开备份目录").clicked() {
-                    let _ = std::fs::create_dir_all(&backup_dir);
-                    if let Err(e) = open::that_detached(&backup_dir) {
-                        toast("error", format!("打开备份目录失败：{e}"));
+                    if ant_button(
+                        ui,
+                        pal,
+                        "打开所在目录",
+                        BtnKind::Link,
+                        BtnSize::Small,
+                        Some(Icon::Folder),
+                    )
+                    .clicked()
+                    {
+                        let _ = std::fs::create_dir_all(&backup_dir);
+                        if let Err(e) = open::that_detached(&backup_dir) {
+                            toast("error", format!("打开备份目录失败：{e}"));
+                        }
                     }
-                }
-            });
-
-            let last_str = match &self.backup_state {
-                Some(st) if st.last_at.is_some() => format!(
-                    "上次备份：{} · 现有 {} 份{}",
-                    format_checked_at(st.last_at),
-                    st.count,
-                    st.last_error
-                        .as_deref()
-                        .map(|e| format!("（失败：{e}）"))
-                        .unwrap_or_default()
-                ),
-                Some(st) => format!("上次备份：还没有备份过 · 现有 {} 份", st.count),
-                None => "正在读取备份状态…".to_string(),
-            };
-            setting_row(ui, "备份状态", |ui| {
+                });
+                ui.add_space(6.0);
+                let last_str = match &self.backup_state {
+                    Some(st) if st.last_at.is_some() => format!(
+                        "上次备份：{} · 现有 {} 份{}",
+                        format_checked_at(st.last_at),
+                        st.count,
+                        st.last_error
+                            .as_deref()
+                            .map(|e| format!("（{e}）"))
+                            .unwrap_or_default()
+                    ),
+                    Some(st) => format!("上次备份：还没有备份过 · 现有 {} 份", st.count),
+                    None => "正在读取备份状态…".to_string(),
+                };
                 ui.label(RichText::new(last_str).size(12.0).color(pal.text_muted));
             });
 
-            setting_row(ui, "", |ui| {
-                if ui
-                    .add_enabled(
-                        !self.backing_up,
-                        egui::Button::new(if self.backing_up {
-                            "备份中…"
-                        } else {
-                            "☁ 立即备份"
-                        }),
+            setting_row(ui, pal, "", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_enabled_ui(!self.backing_up, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            if self.backing_up { "备份中…" } else { "立即备份" },
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(Icon::ExternalLink),
+                        )
+                        .clicked()
+                        {
+                            self.backing_up = true;
+                            let tx = self.tx.clone();
+                            spawn(async move {
+                                let st = run_backup_now().await;
+                                let _ = tx.send(SettingsMsg::BackupRan(st));
+                                repaint();
+                            });
+                        }
+                    });
+                    if ant_button(
+                        ui,
+                        pal,
+                        "打开备份目录",
+                        BtnKind::Default,
+                        BtnSize::Middle,
+                        Some(Icon::Folder),
                     )
                     .clicked()
-                {
-                    self.backing_up = true;
-                    let tx = self.tx.clone();
-                    spawn(async move {
-                        let st = run_backup_now().await;
-                        let _ = tx.send(SettingsMsg::BackupRan(st));
-                        repaint();
-                    });
-                }
+                    {
+                        let _ = std::fs::create_dir_all(&backup_dir);
+                        if let Err(e) = open::that_detached(&backup_dir) {
+                            toast("error", format!("打开备份目录失败：{e}"));
+                        }
+                    }
+                });
             });
+
+            tips_box(
+                ui,
+                pal,
+                &[
+                    "备份文件与「导出数据」完全一致（明文 .json），同样包含凭证，请妥善保管。",
+                    "应用没开或电脑睡眠时错过的备份，下次启动或唤醒后补一次，不按错过的次数重复补。",
+                ],
+            );
         });
     }
 
@@ -1588,7 +1991,7 @@ impl SettingsViewState {
             modal_window(
                 ctx,
                 "settings_import_confirm",
-                "导入数据确认",
+                "导入数据",
                 500.0,
                 &mut open,
                 |ui| {
@@ -1619,6 +2022,7 @@ impl SettingsViewState {
                             format!("（v{}）", sum.app_version)
                         }
                     ));
+                    ui.add_space(4.0);
                     ui.label(format!(
                         "包含：{}",
                         if parts.is_empty() {
@@ -1627,6 +2031,7 @@ impl SettingsViewState {
                             parts.join("、")
                         }
                     ));
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(
                             "文件里带了的部分会替换本机对应的数据，没带的部分和设置等其他数据保持不变；完成后应用自动重启。",
@@ -1635,28 +2040,44 @@ impl SettingsViewState {
                         .color(pal.text_muted),
                     );
                     if sum.newer_schema {
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "⚠ 该文件来自更新版本的应用，本版本认识的部分会照常导入，其余部分会被忽略。",
+                                "该文件来自更新版本的应用，本版本认识的部分会照常导入，其余部分会被忽略。",
                             )
                             .size(12.0)
                             .color(pal.warning),
                         );
                     }
-                    ui.add_space(12.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let btn = egui::Button::new(
-                                RichText::new("导入并重启").color(Color32::WHITE),
+                            if solid_danger_button(
+                                ui,
+                                pal,
+                                "导入并重启",
+                                BtnSize::Middle,
+                                None,
+                                !self.importing,
                             )
-                            .fill(pal.danger);
-                            if ui.add_enabled(!self.importing, btn).clicked() {
+                            .clicked()
+                            {
                                 do_apply = true;
                             }
-                            if ui.add_enabled(!self.importing, egui::Button::new("取消")).clicked() {
-                                cancel = true;
-                            }
+                            ui.add_enabled_ui(!self.importing, |ui| {
+                                if ant_button(
+                                    ui,
+                                    pal,
+                                    "取消",
+                                    BtnKind::Default,
+                                    BtnSize::Middle,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    cancel = true;
+                                }
+                            });
                         });
                     });
                 },
@@ -1683,7 +2104,7 @@ impl SettingsViewState {
         modal_window(
             ctx,
             "settings_reset_all_confirm",
-            "⚠ 初始化全部数据",
+            "初始化",
             480.0,
             &mut open_reset,
             |ui| {
@@ -1694,24 +2115,39 @@ impl SettingsViewState {
                         .color(pal.danger)
                         .strong(),
                 );
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            RichText::new(if self.resetting {
+                        if solid_danger_button(
+                            ui,
+                            pal,
+                            if self.resetting {
                                 "正在初始化…"
                             } else {
                                 "确认初始化"
-                            })
-                            .color(Color32::WHITE),
+                            },
+                            BtnSize::Middle,
+                            None,
+                            !self.resetting,
                         )
-                        .fill(pal.danger);
-                        if ui.add_enabled(!self.resetting, btn).clicked() {
+                        .clicked()
+                        {
                             reset_go = true;
                         }
-                        if ui.add_enabled(!self.resetting, egui::Button::new("取消")).clicked() {
-                            self.reset_confirm_open = false;
-                        }
+                        ui.add_enabled_ui(!self.resetting, |ui| {
+                            if ant_button(
+                                ui,
+                                pal,
+                                "取消",
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.reset_confirm_open = false;
+                            }
+                        });
                     });
                 });
             },
@@ -1723,7 +2159,6 @@ impl SettingsViewState {
             self.resetting = true;
             let tx = self.tx.clone();
             spawn(async move {
-                // Restore external configurations cleanly before wiping local store
                 if get_shell_auto_approve_status().await.has_backup {
                     let _ = disable_shell_auto_approve().await;
                 }
@@ -1754,27 +2189,397 @@ impl SettingsViewState {
     }
 }
 
-fn setting_row(ui: &mut egui::Ui, label: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal_wrapped(|ui| {
-        ui.add_sized(
-            [115.0, 22.0],
-            egui::Label::new(RichText::new(label).size(13.0)),
-        );
-        add_contents(ui);
+fn settings_card_header(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    title: &str,
+    extra: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.label(strong(title, 15.0).color(pal.text_primary));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            extra(ui);
+        });
     });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
+    subtle_divider(ui, pal);
+    ui.add_space(12.0);
 }
 
-fn tips_box(ui: &mut egui::Ui, pal: &crate::ui::theme::ThemePalette, tips: &[&str]) {
-    ui.add_space(6.0);
+fn subtle_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
+    let avail = ui.available_width().max(20.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(avail, 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [r.left_center(), r.right_center()],
+        Stroke::new(1.0, pal.border_secondary),
+    );
+}
+
+fn setting_row(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(130.0, 26.0), Sense::hover());
+        if !label.is_empty() {
+            let text = format!("{label}:");
+            ui.painter().text(
+                pos2(lbl_rect.max.x, lbl_rect.center().y),
+                Align2::RIGHT_CENTER,
+                text,
+                FontId::proportional(13.5),
+                pal.text_primary,
+            );
+        }
+        ui.vertical(|ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
+    });
+    ui.add_space(12.0);
+}
+
+fn choice_card(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    selected: bool,
+    label: &str,
+    draw_graphic: impl FnOnce(&egui::Painter, Rect, Color32),
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(76.0, 72.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let border = if selected {
+            pal.primary
+        } else if resp.hovered() {
+            pal.primary_border
+        } else {
+            pal.border_control
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(10),
+            Color32::TRANSPARENT,
+            Stroke::new(1.5, border),
+            egui::StrokeKind::Inside,
+        );
+
+        if selected {
+            ui.painter()
+                .circle_filled(pos2(rect.max.x - 10.0, rect.min.y + 10.0), 4.0, pal.primary);
+        }
+
+        let fg = if selected {
+            pal.primary
+        } else {
+            pal.text_primary
+        };
+        let graphic_rect = Rect::from_center_size(
+            pos2(rect.center().x, rect.min.y + 25.0),
+            Vec2::new(34.0, 24.0),
+        );
+        draw_graphic(ui.painter(), graphic_rect, fg);
+
+        let font = if selected {
+            FontId::new(13.0, egui::FontFamily::Name("bold".into()))
+        } else {
+            FontId::proportional(13.0)
+        };
+        ui.painter().text(
+            pos2(rect.center().x, rect.max.y - 16.0),
+            Align2::CENTER_CENTER,
+            label,
+            font,
+            fg,
+        );
+    }
+    resp
+}
+
+fn draw_theme_mode_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    mode: &str,
+    color: Color32,
+    bg_card: Color32,
+) {
+    let stroke = Stroke::new(1.6, color);
+    match mode {
+        "auto" => {
+            let monitor = Rect::from_center_size(center + vec2(0.0, -2.5), vec2(18.0, 12.5));
+            painter.rect_stroke(monitor, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    pos2(center.x, monitor.max.y),
+                    pos2(center.x, monitor.max.y + 4.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(center.x - 3.5, monitor.max.y + 4.0),
+                    pos2(center.x + 3.5, monitor.max.y + 4.0),
+                ],
+                stroke,
+            );
+            let sc = monitor.center();
+            painter.circle_filled(sc, 2.0, color);
+            for k in 0..8 {
+                let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+                painter.line_segment(
+                    [
+                        sc + vec2(a.cos(), a.sin()) * 3.0,
+                        sc + vec2(a.cos(), a.sin()) * 4.0,
+                    ],
+                    Stroke::new(1.1, color),
+                );
+            }
+        }
+        "light" => {
+            painter.circle_filled(center, 4.0, color);
+            for k in 0..8 {
+                let a = (k as f32) * std::f32::consts::FRAC_PI_4;
+                painter.line_segment(
+                    [
+                        center + vec2(a.cos(), a.sin()) * 6.5,
+                        center + vec2(a.cos(), a.sin()) * 9.0,
+                    ],
+                    stroke,
+                );
+            }
+        }
+        _ => {
+            // dark crescent moon + star
+            painter.circle_filled(center + vec2(-0.5, 0.5), 7.5, color);
+            painter.circle_filled(center + vec2(3.2, -2.2), 6.0, bg_card);
+            let star = center + vec2(5.2, -5.5);
+            painter.line_segment(
+                [star + vec2(-2.0, 0.0), star + vec2(2.0, 0.0)],
+                Stroke::new(1.4, color),
+            );
+            painter.line_segment(
+                [star + vec2(0.0, -2.0), star + vec2(0.0, 2.0)],
+                Stroke::new(1.4, color),
+            );
+        }
+    }
+}
+
+fn draw_layout_mode_icon(painter: &egui::Painter, center: Pos2, mode: &str, color: Color32) {
+    let outer = Rect::from_center_size(center, vec2(20.0, 17.0));
+    painter.rect_stroke(
+        outer,
+        CornerRadius::same(2),
+        Stroke::new(1.6, color),
+        egui::StrokeKind::Inside,
+    );
+    let shade = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 88);
+    if mode == "side" {
+        let div_x = outer.min.x + 6.5;
+        painter.line_segment(
+            [pos2(div_x, outer.min.y), pos2(div_x, outer.max.y)],
+            Stroke::new(1.4, color),
+        );
+        let fill_r = Rect::from_min_max(
+            outer.min + vec2(1.5, 1.5),
+            pos2(div_x - 1.0, outer.max.y - 1.5),
+        );
+        painter.rect_filled(fill_r, CornerRadius::same(1), shade);
+    } else {
+        let div_y = outer.min.y + 5.5;
+        painter.line_segment(
+            [pos2(outer.min.x, div_y), pos2(outer.max.x, div_y)],
+            Stroke::new(1.4, color),
+        );
+        let fill_r = Rect::from_min_max(
+            outer.min + vec2(1.5, 1.5),
+            pos2(outer.max.x - 1.5, div_y - 1.0),
+        );
+        painter.rect_filled(fill_r, CornerRadius::same(1), shade);
+    }
+}
+
+fn ant_radio(ui: &mut egui::Ui, pal: &ThemePalette, selected: bool, label: &str) -> egui::Response {
+    let font = FontId::proportional(14.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, pal.text_primary);
+    let w = 16.0 + 8.0 + galley.size().x;
+    let h = 24.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let cc = pos2(rect.min.x + 8.0, rect.center().y);
+        if selected {
+            ui.painter()
+                .circle_stroke(cc, 7.5, Stroke::new(1.5, pal.primary));
+            ui.painter().circle_filled(cc, 4.0, pal.primary);
+        } else {
+            let bcol = if resp.hovered() {
+                pal.primary
+            } else {
+                pal.border_control
+            };
+            ui.painter().circle_filled(cc, 7.5, pal.bg_card);
+            ui.painter().circle_stroke(cc, 7.5, Stroke::new(1.0, bcol));
+        }
+        ui.painter().galley(
+            pos2(rect.min.x + 24.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            pal.text_primary,
+        );
+    }
+    resp
+}
+
+fn ant_text_input(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    Frame::new()
+        .fill(pal.bg_input)
+        .stroke(Stroke::new(1.0, pal.border_control))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 4))
+        .show(ui, |ui| {
+            ui.set_min_size(Vec2::new(width - 20.0, 22.0));
+            ui.set_max_size(Vec2::new(width - 20.0, 22.0));
+            ui.spacing_mut().interact_size.y = 22.0;
+            ui.centered_and_justified(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .hint_text(hint)
+                        .frame(Frame::NONE)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .desired_width(width - 20.0),
+                )
+            })
+            .inner
+        })
+        .inner
+}
+
+fn ant_input_number_addon(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    drag: egui::DragValue<'_>,
+    total_width: f32,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+) -> egui::Response {
+    let prefix_w = prefix.map_or(0.0, |p| (p.chars().count() as f32 * 13.0 + 18.0).max(38.0));
+    let suffix_w = suffix.map_or(0.0, |s| (s.chars().count() as f32 * 13.0 + 18.0).max(38.0));
+    let mid_w = (total_width - prefix_w - suffix_w).max(52.0);
+    let h = 30.0;
+
+    let frame_resp = Frame::new()
+        .fill(pal.bg_input)
+        .stroke(Stroke::new(1.0, pal.border_control))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                if let Some(pre) = prefix {
+                    let (pr, _) = ui.allocate_exact_size(Vec2::new(prefix_w, h), Sense::hover());
+                    ui.painter().rect_filled(
+                        pr,
+                        CornerRadius {
+                            nw: 6,
+                            sw: 6,
+                            ne: 0,
+                            se: 0,
+                        },
+                        pal.bg_block,
+                    );
+                    ui.painter().line_segment(
+                        [pr.right_top(), pr.right_bottom()],
+                        Stroke::new(1.0, pal.border_control),
+                    );
+                    ui.painter().text(
+                        pr.center(),
+                        Align2::CENTER_CENTER,
+                        pre,
+                        FontId::proportional(13.0),
+                        pal.text_secondary,
+                    );
+                }
+
+                let inner = ui
+                    .allocate_ui(Vec2::new(mid_w, h), |ui| {
+                        ui.centered_and_justified(|ui| {
+                            ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+                            ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
+                            ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
+                            ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+                            ui.visuals_mut().widgets.active.bg_fill = Color32::TRANSPARENT;
+                            ui.visuals_mut().widgets.active.weak_bg_fill = Color32::TRANSPARENT;
+                            ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
+                            ui.add_sized([mid_w - 8.0, h - 4.0], drag)
+                        })
+                        .inner
+                    })
+                    .inner;
+
+                if let Some(suf) = suffix {
+                    let (sr, _) = ui.allocate_exact_size(Vec2::new(suffix_w, h), Sense::hover());
+                    ui.painter().rect_filled(
+                        sr,
+                        CornerRadius {
+                            nw: 0,
+                            sw: 0,
+                            ne: 6,
+                            se: 6,
+                        },
+                        pal.bg_block,
+                    );
+                    ui.painter().line_segment(
+                        [sr.left_top(), sr.left_bottom()],
+                        Stroke::new(1.0, pal.border_control),
+                    );
+                    ui.painter().text(
+                        sr.center(),
+                        Align2::CENTER_CENTER,
+                        suf,
+                        FontId::proportional(13.0),
+                        pal.text_secondary,
+                    );
+                }
+
+                inner
+            })
+            .inner
+        });
+    frame_resp.inner
+}
+
+fn tips_box(ui: &mut egui::Ui, pal: &ThemePalette, tips: &[&str]) {
+    ui.add_space(4.0);
     Frame::new()
         .fill(pal.bg_block)
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 4.0;
             for tip in tips {
-                ui.label(RichText::new(format!("• {tip}")).size(12.0).color(pal.text_muted));
+                ui.label(
+                    RichText::new(format!("• {tip}"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
             }
         });
 }
@@ -1799,7 +2604,10 @@ fn next_refresh_text(at: Option<i64>) -> String {
     } else {
         format!("{seconds} 秒后")
     };
-    format!("下次刷新 {}（{countdown}）", format_checked_at(Some(target)))
+    format!(
+        "下次刷新 {}（{countdown}）",
+        format_checked_at(Some(target))
+    )
 }
 
 fn describe_backup_cycle(c: &BackupCycle) -> String {

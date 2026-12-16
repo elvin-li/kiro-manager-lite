@@ -21,16 +21,21 @@ use crate::ui::helpers::{
     copy_to_clipboard, display_email, display_key, display_note, endpoint_name, format_credits,
     format_credits_pair, format_full_datetime, usage_color,
 };
-use crate::ui::theme::ThemePalette;
+use crate::ui::icons::{paint_icon, Icon};
+use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::transfer::{
     api_key_export_filename, build_api_key_export_content, export_stamp, safe_name_part,
 };
 use crate::ui::views::context::{KeyModalRequest, UiShared};
 use crate::ui::widgets::{
-    badge_pill, line_chart, modal_window, section_card, stat_tile, LinePoint,
+    ant_button, ant_tag, bar_chart, chip_toggle, line_chart, modal_window, section_card,
+    stat_tile, strong, BtnKind, BtnSize, LinePoint,
 };
 use crate::utils::now_ms;
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke};
+use egui::{
+    pos2, vec2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Shape,
+    Stroke, Vec2,
+};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -106,7 +111,7 @@ pub fn region_selector_ui(ui: &mut egui::Ui, id_salt: &str, region: &mut String)
             .width(230.0)
             .show_ui(ui, |ui| {
                 for (group_name, opts) in AWS_REGION_GROUPS {
-                    ui.label(RichText::new(*group_name).size(11.0).strong());
+                    ui.label(strong(*group_name, 11.0).color(ui.visuals().weak_text_color()));
                     for (val, label) in *opts {
                         if ui.selectable_label(region == *val, *label).clicked() {
                             *region = (*val).to_string();
@@ -153,6 +158,503 @@ fn mask_short_key(key: &str, mask: bool) -> String {
     }
 }
 
+pub(crate) fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let k = t.clamp(0.0, 1.0);
+    let ch = |ca: u8, cb: u8| -> u8 {
+        ((ca as f32) * (1.0 - k) + (cb as f32) * k)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+}
+
+pub(crate) fn sub_tag_color(tier: &str) -> TagColor {
+    match tier {
+        "Power" => TagColor::Warning,
+        "Pro_Plus" => TagColor::Purple,
+        "Pro_Max" => TagColor::Error,
+        "Pro" => TagColor::Processing,
+        "Teams" => TagColor::Cyan,
+        "Student" => TagColor::Success,
+        _ => TagColor::Default,
+    }
+}
+
+pub(crate) fn status_tag_color(status: &str) -> TagColor {
+    match status {
+        "normal" => TagColor::Success,
+        "error" => TagColor::Error,
+        _ => TagColor::Default,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyGlyph {
+    Power,
+    Filter,
+    Sort,
+    Eye,
+    EyeOff,
+    Calendar,
+    Swap,
+    Edit,
+    Upload,
+    FileSearch,
+    Plug,
+    Down,
+    Play,
+    Stop,
+    Close,
+    Rollback,
+}
+
+pub(crate) fn paint_glyph(painter: &egui::Painter, rect: Rect, glyph: KeyGlyph, color: Color32) {
+    let side = rect.width().min(rect.height());
+    if side <= 2.0 {
+        return;
+    }
+    let c = rect.center();
+    let s = side;
+    let pt = |nx: f32, ny: f32| pos2(c.x + (nx - 0.5) * s, c.y + (ny - 0.5) * s);
+    let sw = (side / 14.0 * 1.25).clamp(1.0, 1.8);
+    let stroke = Stroke::new(sw, color);
+
+    match glyph {
+        KeyGlyph::Power => {
+            painter.line_segment([pt(0.50, 0.14), pt(0.50, 0.48)], stroke);
+            let r = s * 0.34;
+            let pts: Vec<Pos2> = (0..=16)
+                .map(|i| {
+                    let ang = -0.90 + (i as f32 / 16.0) * 4.94;
+                    c + vec2(ang.cos(), ang.sin()) * r
+                })
+                .collect();
+            painter.add(Shape::line(pts, stroke));
+        }
+        KeyGlyph::Filter => {
+            painter.add(Shape::line(
+                vec![
+                    pt(0.14, 0.22),
+                    pt(0.86, 0.22),
+                    pt(0.58, 0.54),
+                    pt(0.58, 0.84),
+                    pt(0.42, 0.76),
+                    pt(0.42, 0.54),
+                    pt(0.14, 0.22),
+                ],
+                stroke,
+            ));
+        }
+        KeyGlyph::Sort => {
+            painter.line_segment([pt(0.32, 0.20), pt(0.32, 0.80)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.18, 0.36), pt(0.32, 0.20), pt(0.46, 0.36)],
+                stroke,
+            ));
+            painter.line_segment([pt(0.68, 0.20), pt(0.68, 0.80)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.54, 0.64), pt(0.68, 0.80), pt(0.82, 0.64)],
+                stroke,
+            ));
+        }
+        KeyGlyph::Eye | KeyGlyph::EyeOff => {
+            painter.add(Shape::line(
+                vec![
+                    pt(0.12, 0.50),
+                    pt(0.30, 0.28),
+                    pt(0.50, 0.24),
+                    pt(0.70, 0.28),
+                    pt(0.88, 0.50),
+                    pt(0.70, 0.72),
+                    pt(0.50, 0.76),
+                    pt(0.30, 0.72),
+                    pt(0.12, 0.50),
+                ],
+                stroke,
+            ));
+            painter.circle_stroke(c, s * 0.13, stroke);
+            if matches!(glyph, KeyGlyph::EyeOff) {
+                painter.line_segment([pt(0.18, 0.82), pt(0.82, 0.18)], stroke);
+            }
+        }
+        KeyGlyph::Calendar => {
+            let r = Rect::from_min_max(pt(0.16, 0.24), pt(0.84, 0.84));
+            painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment([pt(0.16, 0.42), pt(0.84, 0.42)], stroke);
+            painter.line_segment([pt(0.34, 0.14), pt(0.34, 0.30)], stroke);
+            painter.line_segment([pt(0.66, 0.14), pt(0.66, 0.30)], stroke);
+        }
+        KeyGlyph::Swap => {
+            painter.line_segment([pt(0.16, 0.36), pt(0.84, 0.36)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.66, 0.20), pt(0.84, 0.36)],
+                stroke,
+            ));
+            painter.line_segment([pt(0.16, 0.64), pt(0.84, 0.64)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.34, 0.80), pt(0.16, 0.64)],
+                stroke,
+            ));
+        }
+        KeyGlyph::Edit => {
+            painter.add(Shape::line(
+                vec![
+                    pt(0.56, 0.20),
+                    pt(0.20, 0.20),
+                    pt(0.20, 0.80),
+                    pt(0.80, 0.80),
+                    pt(0.80, 0.46),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(0.46, 0.54), pt(0.84, 0.16)], stroke);
+        }
+        KeyGlyph::Upload => {
+            painter.line_segment([pt(0.50, 0.64), pt(0.50, 0.18)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.32, 0.36), pt(0.50, 0.18), pt(0.68, 0.36)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![pt(0.20, 0.68), pt(0.20, 0.82), pt(0.80, 0.82), pt(0.80, 0.68)],
+                stroke,
+            ));
+        }
+        KeyGlyph::FileSearch => {
+            painter.add(Shape::line(
+                vec![
+                    pt(0.48, 0.84),
+                    pt(0.20, 0.84),
+                    pt(0.20, 0.16),
+                    pt(0.72, 0.16),
+                    pt(0.72, 0.42),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(0.32, 0.36), pt(0.56, 0.36)], stroke);
+            painter.line_segment([pt(0.32, 0.52), pt(0.46, 0.52)], stroke);
+            painter.circle_stroke(pt(0.66, 0.64), s * 0.15, stroke);
+            painter.line_segment([pt(0.77, 0.75), pt(0.88, 0.86)], stroke);
+        }
+        KeyGlyph::Plug => {
+            painter.line_segment([pt(0.40, 0.20), pt(0.40, 0.36)], stroke);
+            painter.line_segment([pt(0.60, 0.20), pt(0.60, 0.36)], stroke);
+            let body = Rect::from_min_max(pt(0.28, 0.36), pt(0.72, 0.64));
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+            painter.line_segment([pt(0.50, 0.64), pt(0.50, 0.86)], stroke);
+        }
+        KeyGlyph::Down => {
+            painter.add(Shape::line(
+                vec![pt(0.24, 0.38), pt(0.50, 0.64), pt(0.76, 0.38)],
+                stroke,
+            ));
+        }
+        KeyGlyph::Play => {
+            painter.add(Shape::line(
+                vec![pt(0.28, 0.20), pt(0.78, 0.50), pt(0.28, 0.80), pt(0.28, 0.20)],
+                stroke,
+            ));
+        }
+        KeyGlyph::Stop => {
+            let r = Rect::from_min_max(pt(0.26, 0.26), pt(0.74, 0.74));
+            painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+        }
+        KeyGlyph::Close => {
+            painter.line_segment([pt(0.24, 0.24), pt(0.76, 0.76)], stroke);
+            painter.line_segment([pt(0.76, 0.24), pt(0.24, 0.76)], stroke);
+        }
+        KeyGlyph::Rollback => {
+            painter.add(Shape::line(
+                vec![pt(0.36, 0.24), pt(0.18, 0.40), pt(0.36, 0.56)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    pt(0.18, 0.40),
+                    pt(0.64, 0.40),
+                    pt(0.80, 0.50),
+                    pt(0.80, 0.68),
+                    pt(0.64, 0.78),
+                    pt(0.30, 0.78),
+                ],
+                stroke,
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn glyph_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    kind: BtnKind,
+    size: BtnSize,
+    glyph: Option<KeyGlyph>,
+    trailing: Option<KeyGlyph>,
+) -> egui::Response {
+    if glyph.is_none() && trailing.is_none() {
+        return ant_button(ui, p, label, kind, size, None);
+    }
+    let (height, pad_x, font_sz, radius) = match size {
+        BtnSize::Small => (24.0, 8.0, 12.5, 6),
+        BtnSize::Middle => (32.0, 14.0, 14.0, 8),
+        BtnSize::Large => (40.0, 15.0, 15.5, 8),
+    };
+    let icon_sz = match size {
+        BtnSize::Small => 12.0,
+        BtnSize::Middle => 14.0,
+        BtnSize::Large => 15.0,
+    };
+    let lead_gap = if glyph.is_some() && !label.is_empty() {
+        5.0
+    } else {
+        0.0
+    };
+    let trail_gap = if trailing.is_some() && !label.is_empty() {
+        4.0
+    } else {
+        0.0
+    };
+    let font = FontId::proportional(font_sz);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.text_primary);
+    let mut content_w = measure.size().x;
+    if glyph.is_some() {
+        content_w += icon_sz + lead_gap;
+    }
+    if trailing.is_some() {
+        content_w += icon_sz * 0.85 + trail_gap;
+    }
+    let w = if label.is_empty() && glyph.is_some() {
+        height
+    } else {
+        (pad_x * 2.0 + content_w).max(height)
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+    if resp.hovered() && ui.is_enabled() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let hovered = enabled && resp.hovered();
+        let active = enabled && resp.is_pointer_button_down_on();
+        let (fill, stroke_col, fg) = match kind {
+            BtnKind::Primary => {
+                let c = if !enabled {
+                    p.text_disabled
+                } else if active || hovered {
+                    p.primary_hover
+                } else {
+                    p.primary
+                };
+                (c, Some(c), Color32::WHITE)
+            }
+            BtnKind::Default | BtnKind::Dashed => {
+                let border = if !enabled {
+                    p.border
+                } else if active {
+                    p.primary
+                } else if hovered {
+                    p.primary_hover
+                } else {
+                    p.border_control
+                };
+                let text = if !enabled {
+                    p.text_disabled
+                } else if active {
+                    p.primary
+                } else if hovered {
+                    p.primary_hover
+                } else {
+                    p.text_primary
+                };
+                (
+                    if enabled { p.bg_card } else { p.bg_block },
+                    Some(border),
+                    text,
+                )
+            }
+            BtnKind::Text => (
+                if hovered {
+                    p.fill_hover
+                } else {
+                    Color32::TRANSPARENT
+                },
+                None,
+                if enabled {
+                    p.text_primary
+                } else {
+                    p.text_disabled
+                },
+            ),
+            BtnKind::Link => (
+                Color32::TRANSPARENT,
+                None,
+                if !enabled {
+                    p.text_disabled
+                } else if hovered {
+                    p.primary_hover
+                } else {
+                    p.primary
+                },
+            ),
+            BtnKind::Danger => {
+                let bg = if hovered {
+                    Color32::from_rgba_unmultiplied(p.danger.r(), p.danger.g(), p.danger.b(), 14)
+                } else {
+                    p.bg_card
+                };
+                let fg = if enabled { p.danger } else { p.text_disabled };
+                (bg, Some(fg), fg)
+            }
+        };
+
+        let painter = ui.painter();
+        let stroke = stroke_col.map_or(Stroke::NONE, |sc| Stroke::new(1.0, sc));
+        painter.rect(
+            rect,
+            CornerRadius::same(radius),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+
+        let mut cur_x = rect.center().x - content_w * 0.5;
+        if let Some(gl) = glyph {
+            let ir = Rect::from_min_size(
+                pos2(cur_x, rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_glyph(painter, ir, gl, fg);
+            cur_x += icon_sz + lead_gap;
+        }
+        if !label.is_empty() {
+            let galley = painter.layout_no_wrap(label.to_string(), font, fg);
+            painter.galley(
+                pos2(cur_x, rect.center().y - galley.size().y * 0.5),
+                galley,
+                fg,
+            );
+            cur_x += measure.size().x + trail_gap;
+        }
+        if let Some(tr) = trailing {
+            let tr_sz = icon_sz * 0.85;
+            let ir = Rect::from_min_size(
+                pos2(cur_x, rect.center().y - tr_sz * 0.5),
+                Vec2::splat(tr_sz),
+            );
+            paint_glyph(painter, ir, tr, fg);
+        }
+    }
+    resp
+}
+
+pub(crate) fn solid_danger_button(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    size: BtnSize,
+    glyph: Option<KeyGlyph>,
+) -> egui::Response {
+    let (height, pad_x, font_sz, radius) = match size {
+        BtnSize::Small => (24.0, 8.0, 12.5, 6),
+        BtnSize::Middle => (32.0, 14.0, 14.0, 8),
+        BtnSize::Large => (40.0, 15.0, 15.5, 8),
+    };
+    let icon_sz = match size {
+        BtnSize::Small => 12.0,
+        BtnSize::Middle => 14.0,
+        BtnSize::Large => 15.0,
+    };
+    let gap = if glyph.is_some() && !label.is_empty() {
+        6.0
+    } else {
+        0.0
+    };
+    let font = FontId::proportional(font_sz);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+    let content_w = if glyph.is_some() {
+        icon_sz + gap + measure.size().x
+    } else {
+        measure.size().x
+    };
+    let w = (pad_x * 2.0 + content_w).max(height);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
+    if resp.hovered() && ui.is_enabled() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let enabled = ui.is_enabled();
+        let bg = if !enabled {
+            p.text_disabled
+        } else if resp.hovered() {
+            mix_color(p.danger, Color32::WHITE, 0.14)
+        } else {
+            p.danger
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(radius), bg);
+        let mut cur_x = rect.center().x - content_w * 0.5;
+        if let Some(gl) = glyph {
+            let ir = Rect::from_min_size(
+                pos2(cur_x, rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_glyph(painter, ir, gl, Color32::WHITE);
+            cur_x += icon_sz + gap;
+        }
+        if !label.is_empty() {
+            let galley = painter.layout_no_wrap(label.to_string(), font, Color32::WHITE);
+            painter.galley(
+                pos2(cur_x, rect.center().y - galley.size().y * 0.5),
+                galley,
+                Color32::WHITE,
+            );
+        }
+    }
+    resp
+}
+
+pub(crate) fn badge_count_overlay(ui: &egui::Ui, btn_rect: Rect, count: usize, p: &ThemePalette) {
+    if count == 0 {
+        return;
+    }
+    let text = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+    let font = FontId::proportional(10.0);
+    let galley = ui.painter().layout_no_wrap(text, font, Color32::WHITE);
+    let w = (galley.size().x + 8.0).max(16.0);
+    let h = 16.0;
+    let badge_rect = Rect::from_center_size(
+        pos2(btn_rect.max.x - 2.0, btn_rect.min.y + 1.0),
+        vec2(w, h),
+    );
+    let painter = ui.painter();
+    painter.rect(
+        badge_rect,
+        CornerRadius::same(8),
+        p.danger,
+        Stroke::new(1.0, p.bg_card),
+        egui::StrokeKind::Outside,
+    );
+    painter.galley(
+        pos2(
+            badge_rect.center().x - galley.size().x * 0.5,
+            badge_rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        Color32::WHITE,
+    );
+}
+
+#[allow(dead_code)]
 pub fn primary_button(label: impl Into<String>, palette: &ThemePalette) -> egui::Button<'static> {
     egui::Button::new(RichText::new(label.into()).color(Color32::WHITE)).fill(palette.primary)
 }
@@ -164,20 +666,46 @@ pub fn alert_box(
     title: &str,
     body: Option<&str>,
 ) {
-    let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22);
-    let border = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 90);
+    let tag_kind = if color == palette.danger {
+        TagColor::Error
+    } else if color == palette.warning {
+        TagColor::Warning
+    } else if color == palette.success {
+        TagColor::Success
+    } else {
+        TagColor::Processing
+    };
+    let (bg, border, fg) = palette.tag(tag_kind);
+    let icon = if color == palette.danger {
+        Icon::AlertTriangle
+    } else if color == palette.warning {
+        Icon::AlertTriangle
+    } else if color == palette.success {
+        Icon::Check
+    } else {
+        Icon::Info
+    };
     Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).color(color).strong());
-            if let Some(desc) = body.filter(|s| !s.is_empty()) {
-                ui.add_space(2.0);
-                ui.label(RichText::new(desc).size(12.0).color(palette.text_primary));
-            }
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
+                paint_icon(ui.painter(), ir, icon, color);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    if let Some(desc) = body.filter(|s| !s.is_empty()) {
+                        ui.label(strong(title, 13.5).color(palette.text_primary));
+                        ui.label(RichText::new(desc).size(12.5).color(palette.text_secondary));
+                    } else {
+                        ui.label(RichText::new(title).size(13.0).color(if tag_kind == TagColor::Error { fg } else { palette.text_primary }));
+                    }
+                });
+            });
         });
 }
 
@@ -281,7 +809,7 @@ impl AddKeyState {
         let mut open = self.open;
         let palette = shared.palette;
         modal_window(ctx, "key_add_modal", "添加 Kiro API Key", 480.0, &mut open, |ui| {
-            ui.label(RichText::new("API Key *").strong());
+            ui.label(strong("API Key *", 13.5).color(palette.text_primary));
             let key_resp = ui.add_enabled(
                 !self.busy,
                 egui::TextEdit::singleline(&mut self.key)
@@ -289,20 +817,20 @@ impl AddKeyState {
                     .font(egui::TextStyle::Monospace)
                     .hint_text("ksk_..."),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            ui.label(RichText::new("区域 *").strong());
+            ui.label(strong("区域 *", 13.5).color(palette.text_primary));
             ui.add_enabled_ui(!self.busy, |ui| {
                 region_selector_ui(ui, "key_add_region", &mut self.region);
             });
             ui.label(
                 RichText::new("不同 Key 可能属于不同区域，选错会导致额度查询与请求失败")
-                    .size(11.5)
+                    .size(12.0)
                     .color(palette.text_muted),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
-            ui.label(RichText::new("备注").strong());
+            ui.label(strong("备注", 13.5).color(palette.text_primary));
             let note_resp = ui.add_enabled(
                 !self.busy,
                 egui::TextEdit::singleline(&mut self.note)
@@ -312,17 +840,29 @@ impl AddKeyState {
             let enter = (key_resp.lost_focus() || note_resp.lost_focus())
                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let submit_btn = ui.add_enabled(
-                        !self.busy,
-                        primary_button(if self.busy { "校验中…" } else { "确定" }, palette),
-                    );
-                    if submit_btn.clicked() || enter {
+                    let submit_btn = ui.add_enabled_ui(!self.busy, |ui| {
+                        ant_button(
+                            ui,
+                            palette,
+                            if self.busy { "校验中…" } else { "确定" },
+                            BtnKind::Primary,
+                            BtnSize::Middle,
+                            None,
+                        )
+                    });
+                    if submit_btn.inner.clicked() || enter {
                         self.submit();
                     }
-                    if ui.add_enabled(!self.busy, egui::Button::new("取消")).clicked() {
+                    if ui
+                        .add_enabled_ui(!self.busy, |ui| {
+                            ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                        })
+                        .inner
+                        .clicked()
+                    {
                         self.open = false;
                     }
                     if self.busy {
@@ -425,21 +965,34 @@ impl ImportKeysState {
         let mut open = self.open;
         let palette = shared.palette;
         modal_window(ctx, "key_import_modal", "批量导入 API Key", 540.0, &mut open, |ui| {
-            ui.label(RichText::new("区域 *").strong());
+            ui.label(strong("区域 *", 13.5).color(palette.text_primary));
             ui.add_enabled_ui(!self.busy, |ui| {
                 region_selector_ui(ui, "key_import_region", &mut self.region);
             });
             ui.label(
                 RichText::new("本批 Key 共用该区域，导入后可在卡片上逐个调整")
-                    .size(11.5)
+                    .size(12.0)
                     .color(palette.text_muted),
             );
-            ui.add_space(8.0);
+            ui.add_space(10.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("API Key *").strong());
+                ui.label(strong("API Key *", 13.5).color(palette.text_primary));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(!self.busy, egui::Button::new("粘贴")).clicked() {
+                    if ui
+                        .add_enabled_ui(!self.busy, |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                "粘贴",
+                                BtnKind::Default,
+                                BtnSize::Small,
+                                Some(Icon::Copy),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
                         match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
                             Ok(clip) => {
                                 let trimmed = clip.trim();
@@ -470,26 +1023,36 @@ impl ImportKeysState {
                     );
                 });
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(
-                            !self.busy,
-                            primary_button(
+                        .add_enabled_ui(!self.busy, |ui| {
+                            ant_button(
+                                ui,
+                                palette,
                                 if self.busy {
                                     "导入并校验中…"
                                 } else {
                                     "导入"
                                 },
-                                palette,
-                            ),
-                        )
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                Some(Icon::Download),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         self.submit();
                     }
-                    if ui.add_enabled(!self.busy, egui::Button::new("取消")).clicked() {
+                    if ui
+                        .add_enabled_ui(!self.busy, |ui| {
+                            ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                        })
+                        .inner
+                        .clicked()
+                    {
                         self.open = false;
                     }
                     if self.busy {
@@ -576,17 +1139,17 @@ impl ExportApiKeysModalState {
         };
 
         let mut open = self.open;
-        modal_window(ctx, id_salt, "导出 API Key", 540.0, &mut open, |ui| {
+        modal_window(ctx, id_salt, "导出 API Key", 560.0, &mut open, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("导出范围").strong());
-                badge_pill(ui, &scope_text, palette.primary);
+                ui.label(strong("导出范围", 13.5).color(palette.text_primary));
+                let _ = ant_tag(ui, palette, &scope_text, TagColor::Default);
             });
             ui.add_space(10.0);
 
             ui.columns(2, |cols| {
-                for (idx, (is_region, title, desc)) in [
-                    (true, "APIKey-地区", "每行 apikey----地区，可回导并还原区域"),
-                    (false, "APIKey", "每行一个完整 Key，便于直接粘贴使用"),
+                for (idx, (is_region, ic, title, desc)) in [
+                    (true, Icon::Globe, "APIKey-地区", "每行 apikey----地区，可回导并还原区域"),
+                    (false, Icon::Key, "APIKey", "每行一个完整 Key，便于直接粘贴使用"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -605,21 +1168,34 @@ impl ExportApiKeysModalState {
                     let resp = Frame::new()
                         .fill(fill)
                         .stroke(stroke)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::same(10))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
                         .show(&mut cols[idx], |ui| {
-                            ui.set_min_height(56.0);
+                            ui.set_min_height(60.0);
                             ui.set_width(ui.available_width());
-                            ui.radio_value(
-                                &mut self.with_region,
-                                is_region,
-                                RichText::new(title).strong(),
-                            );
-                            ui.add_space(2.0);
-                            ui.label(RichText::new(desc).size(11.5).color(palette.text_muted));
+                            ui.horizontal(|ui| {
+                                let (ir, _) =
+                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                paint_icon(
+                                    ui.painter(),
+                                    ir,
+                                    ic,
+                                    if selected {
+                                        palette.primary
+                                    } else {
+                                        palette.text_primary
+                                    },
+                                );
+                                ui.label(strong(title, 13.5).color(palette.text_primary));
+                            });
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(desc).size(12.0).color(palette.text_muted));
                         })
                         .response
                         .interact(egui::Sense::click());
+                    if resp.hovered() {
+                        cols[idx].ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     if resp.clicked() {
                         self.with_region = is_region;
                     }
@@ -631,18 +1207,26 @@ impl ExportApiKeysModalState {
                 ui,
                 palette,
                 palette.warning,
-                "安全提示",
-                Some("两种格式都包含可直接使用的完整 API Key，导出后请妥善保管，不要上传到公开位置。"),
+                "两种格式都包含可直接使用的完整 API Key，导出后请妥善保管，不要上传到公开位置。",
+                None,
             );
 
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(
-                            !self.busy && count > 0,
-                            primary_button(format!("导出{count_suffix}"), palette),
-                        )
+                        .add_enabled_ui(!self.busy && count > 0, |ui| {
+                            glyph_button(
+                                ui,
+                                palette,
+                                &format!("导出{count_suffix}"),
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                Some(KeyGlyph::Upload),
+                                None,
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         let content = build_api_key_export_content(self.with_region, &targets);
@@ -662,10 +1246,17 @@ impl ExportApiKeysModalState {
                         });
                     }
                     if ui
-                        .add_enabled(
-                            !self.busy && count > 0,
-                            egui::Button::new(format!("复制到剪贴板{count_suffix}")),
-                        )
+                        .add_enabled_ui(!self.busy && count > 0, |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                &format!("复制到剪贴板{count_suffix}"),
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                Some(Icon::Copy),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         let content = build_api_key_export_content(self.with_region, &targets);
@@ -677,7 +1268,13 @@ impl ExportApiKeysModalState {
                             Err(e) => toast("error", e),
                         }
                     }
-                    if ui.add_enabled(!self.busy, egui::Button::new("取消")).clicked() {
+                    if ui
+                        .add_enabled_ui(!self.busy, |ui| {
+                            ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                        })
+                        .inner
+                        .clicked()
+                    {
                         self.open = false;
                     }
                     if self.busy {
@@ -958,19 +1555,28 @@ impl KeyTestState {
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(primary_button("重试", palette))
-                            .clicked()
+                        if ant_button(
+                            ui,
+                            palette,
+                            "重试",
+                            BtnKind::Primary,
+                            BtnSize::Middle,
+                            Some(Icon::Refresh),
+                        )
+                        .clicked()
                         {
                             self.load_models();
                         }
-                        if ui.button("关闭").clicked() {
+                        if ant_button(ui, palette, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.open = false;
                         }
                     });
                 });
             } else {
-                ui.label(RichText::new(format!("模型（{}个）", self.models.len())).strong());
+                ui.label(strong(format!("模型（{}个）", self.models.len()), 13.5).color(palette.text_primary));
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let cur_model = self.models.get(self.selected_model_idx);
                     let cur_text = cur_model
@@ -1049,7 +1655,17 @@ impl KeyTestState {
                     });
 
                     if ui
-                        .add_enabled(!self.running, egui::Button::new("刷新"))
+                        .add_enabled_ui(!self.running, |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                "",
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                Some(Icon::Refresh),
+                            )
+                        })
+                        .inner
                         .on_hover_text("重新拉取模型列表")
                         .clicked()
                     {
@@ -1057,8 +1673,9 @@ impl KeyTestState {
                     }
                 });
 
-                ui.add_space(8.0);
-                ui.label(RichText::new("发送内容").strong());
+                ui.add_space(10.0);
+                ui.label(strong("发送内容", 13.5).color(palette.text_primary));
+                ui.add_space(4.0);
                 ui.add_enabled(
                     !self.running,
                     egui::TextEdit::multiline(&mut self.prompt)
@@ -1070,12 +1687,12 @@ impl KeyTestState {
                 // 响应结果面板
                 Frame::new()
                     .fill(palette.bg_block)
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("响应结果").strong());
+                            ui.label(strong("响应结果", 13.5).color(palette.text_primary));
                             if self.running {
                                 ui.spinner();
                             }
@@ -1088,7 +1705,16 @@ impl KeyTestState {
                                             .as_ref()
                                             .is_some_and(|t| !t.attempts.is_empty())
                                     {
-                                        if ui.small_button("查看完整响应").clicked() {
+                                        if ant_button(
+                                            ui,
+                                            palette,
+                                            "查看完整响应",
+                                            BtnKind::Link,
+                                            BtnSize::Small,
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
                                             let last = self
                                                 .raw_trace
                                                 .as_ref()
@@ -1124,10 +1750,13 @@ impl KeyTestState {
                                 {
                                     let attempts = &self.raw_trace.as_ref().unwrap().attempts;
                                     for (idx, att) in attempts.iter().enumerate() {
-                                        let (tag, col) = outcome_badge(&att.outcome, palette);
+                                        let (tag, tag_col) = outcome_tag(&att.outcome);
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.label(RichText::new(format!("第 {} 次", idx + 1)).strong());
-                                            badge_pill(ui, tag, col);
+                                            ui.label(
+                                                strong(format!("第 {} 次", idx + 1), 12.5)
+                                                    .color(palette.text_primary),
+                                            );
+                                            let _ = ant_tag(ui, palette, tag, tag_col);
                                             ui.label(endpoint_name(&att.url));
                                             if let Some(st) = att.status {
                                                 ui.label(
@@ -1141,7 +1770,16 @@ impl KeyTestState {
                                                     .monospace()
                                                     .color(palette.text_muted),
                                             );
-                                            if ui.small_button("详情").clicked() {
+                                            if ant_button(
+                                                ui,
+                                                palette,
+                                                "详情",
+                                                BtnKind::Link,
+                                                BtnSize::Small,
+                                                None,
+                                            )
+                                            .clicked()
+                                            {
                                                 self.raw_expanded_attempt = Some(idx);
                                                 self.raw_revealed_auth.clear();
                                                 self.raw_modal_open = true;
@@ -1188,29 +1826,44 @@ impl KeyTestState {
                     alert_box(ui, palette, palette.danger, &self.error, None);
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.running {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("⏹ 中止").color(Color32::WHITE))
-                                        .fill(palette.danger),
-                                )
-                                .clicked()
+                            if solid_danger_button(
+                                ui,
+                                palette,
+                                "中止",
+                                BtnSize::Middle,
+                                Some(KeyGlyph::Stop),
+                            )
+                            .clicked()
                             {
                                 self.cancel();
                             }
                         } else {
                             let ready = !self.models.is_empty();
                             if ui
-                                .add_enabled(ready, primary_button("▶ 开始测试", palette))
+                                .add_enabled_ui(ready, |ui| {
+                                    glyph_button(
+                                        ui,
+                                        palette,
+                                        "开始测试",
+                                        BtnKind::Primary,
+                                        BtnSize::Middle,
+                                        Some(KeyGlyph::Play),
+                                        None,
+                                    )
+                                })
+                                .inner
                                 .clicked()
                             {
                                 self.start_test();
                             }
                         }
-                        if ui.button("关闭").clicked() {
+                        if ant_button(ui, palette, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             if self.running {
                                 self.cancel();
                             }
@@ -1278,7 +1931,7 @@ impl KeyTestState {
                                 .unwrap_or_else(|| "无响应".to_string()),
                             att.duration_ms
                         );
-                        egui::CollapsingHeader::new(RichText::new(hdr).color(col).strong())
+                        egui::CollapsingHeader::new(strong(hdr, 13.0).color(col))
                             .id_salt(("key_raw_att", idx))
                             .default_open(default_open)
                             .show(ui, |ui| {
@@ -1305,15 +1958,21 @@ impl KeyTestState {
                                 }
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(RichText::new("请求头").strong());
+                                    ui.label(strong("请求头", 13.0).color(palette.text_primary));
                                     let revealed = self.raw_revealed_auth.contains(&idx);
-                                    if ui
-                                        .small_button(if revealed {
+                                    if ant_button(
+                                        ui,
+                                        palette,
+                                        if revealed {
                                             "隐藏 Authorization"
                                         } else {
                                             "显示完整 Authorization"
-                                        })
-                                        .clicked()
+                                        },
+                                        BtnKind::Link,
+                                        BtnSize::Small,
+                                        None,
+                                    )
+                                    .clicked()
                                     {
                                         if revealed {
                                             self.raw_revealed_auth.remove(&idx);
@@ -1365,7 +2024,7 @@ impl KeyTestState {
                                     );
                                 } else {
                                     ui.add_space(6.0);
-                                    ui.label(RichText::new("响应头").strong());
+                                    ui.label(strong("响应头", 13.0).color(palette.text_primary));
                                     let mut rkeys: Vec<&String> = att.headers.keys().collect();
                                     rkeys.sort();
                                     let hdr_txt = if rkeys.is_empty() {
@@ -1394,7 +2053,7 @@ impl KeyTestState {
 
                                     if let Some(ref body) = att.body {
                                         ui.add_space(6.0);
-                                        ui.label(RichText::new("响应体").strong());
+                                        ui.label(strong("响应体", 13.0).color(palette.text_primary));
                                         let pretty = serde_json::from_str::<Value>(body)
                                             .and_then(|v| serde_json::to_string_pretty(&v))
                                             .unwrap_or_else(|_| body.clone());
@@ -1428,31 +2087,48 @@ impl KeyTestState {
                                             > 3;
                                         ui.horizontal_wrapped(|ui| {
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "事件帧（共 {} 帧{}）",
-                                                    att.frames.len(),
-                                                    if att.truncated { "，已截断" } else { "" }
-                                                ))
-                                                .strong(),
+                                                strong(
+                                                    format!(
+                                                        "事件帧（共 {} 帧{}）",
+                                                        att.frames.len(),
+                                                        if att.truncated { "，已截断" } else { "" }
+                                                    ),
+                                                    13.0,
+                                                )
+                                                .color(palette.text_primary),
                                             );
                                             if !att.frames.is_empty() {
-                                                if can_fold {
-                                                    ui.selectable_value(
-                                                        &mut self.raw_view,
-                                                        TraceFrameView::Brief,
+                                                if can_fold
+                                                    && chip_toggle(
+                                                        ui,
+                                                        palette,
                                                         "精简（前3帧文本）",
-                                                    );
+                                                        self.raw_view == TraceFrameView::Brief,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.raw_view = TraceFrameView::Brief;
                                                 }
-                                                ui.selectable_value(
-                                                    &mut self.raw_view,
-                                                    TraceFrameView::All,
+                                                if chip_toggle(
+                                                    ui,
+                                                    palette,
                                                     "全部事件帧",
-                                                );
-                                                ui.selectable_value(
-                                                    &mut self.raw_view,
-                                                    TraceFrameView::Json,
+                                                    self.raw_view == TraceFrameView::All,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.raw_view = TraceFrameView::All;
+                                                }
+                                                if chip_toggle(
+                                                    ui,
+                                                    palette,
                                                     "JSON",
-                                                );
+                                                    self.raw_view == TraceFrameView::Json,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.raw_view = TraceFrameView::Json;
+                                                }
                                             }
                                         });
                                         if !att.frames.is_empty() {
@@ -1462,10 +2138,11 @@ impl KeyTestState {
                                             }
                                             ui.horizontal_wrapped(|ui| {
                                                 for (k, n) in counts {
-                                                    badge_pill(
+                                                    let _ = ant_tag(
                                                         ui,
+                                                        palette,
                                                         &format!("{k} × {n}"),
-                                                        palette.info,
+                                                        TagColor::Processing,
                                                     );
                                                 }
                                             });
@@ -1521,13 +2198,24 @@ impl KeyTestState {
                     }
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(primary_button("关闭", palette)).clicked() {
+                    if ant_button(ui, palette, "关闭", BtnKind::Primary, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         self.raw_modal_open = false;
                     }
-                    if ui.button("复制完整 JSON").clicked() {
+                    if ant_button(
+                        ui,
+                        palette,
+                        "复制完整 JSON",
+                        BtnKind::Default,
+                        BtnSize::Middle,
+                        Some(Icon::Copy),
+                    )
+                    .clicked()
+                    {
                         let safe_attempts: Vec<ChatRawAttempt> = trace
                             .attempts
                             .iter()
@@ -1567,6 +2255,14 @@ fn outcome_badge(outcome: &str, palette: &ThemePalette) -> (&'static str, Color3
         "success" => ("成功", palette.success),
         "cancelled" => ("已中止", palette.text_muted),
         _ => ("失败", palette.danger),
+    }
+}
+
+fn outcome_tag(outcome: &str) -> (&'static str, TagColor) {
+    match outcome {
+        "success" => ("成功", TagColor::Success),
+        "cancelled" => ("已中止", TagColor::Default),
+        _ => ("失败", TagColor::Error),
     }
 }
 
@@ -1818,24 +2514,25 @@ impl BatchTestState {
             ui.add_space(8.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("共 {total} 个")).color(palette.text_muted));
+                ui.label(RichText::new(format!("共 {total} 个")).size(12.5).color(palette.text_muted));
                 if ok_cnt > 0 {
-                    badge_pill(ui, &format!("可用 {ok_cnt}"), palette.success);
+                    let _ = ant_tag(ui, palette, &format!("可用 {ok_cnt}"), TagColor::Success);
                 }
                 if fail_cnt > 0 {
-                    badge_pill(ui, &format!("失败 {fail_cnt}"), palette.danger);
+                    let _ = ant_tag(ui, palette, &format!("失败 {fail_cnt}"), TagColor::Error);
                 }
                 if pending_cnt > 0 {
-                    badge_pill(ui, &format!("未测 {pending_cnt}"), palette.text_muted);
+                    let _ = ant_tag(ui, palette, &format!("未测 {pending_cnt}"), TagColor::Default);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
                         ui.label(
                             RichText::new(format!("正在测活 {}/{total}", total - pending_cnt))
+                                .size(12.5)
                                 .color(palette.primary),
                         );
                     } else if finished {
-                        ui.label(RichText::new("已完成").color(palette.success));
+                        ui.label(RichText::new("已完成").size(12.5).color(palette.success));
                     }
                 });
             });
@@ -1851,15 +2548,15 @@ impl BatchTestState {
                     for r in &rows {
                         let border = match r.status {
                             BatchProbeStatus::Testing => Stroke::new(1.0, palette.primary),
-                            BatchProbeStatus::Ok => Stroke::new(1.0, palette.success),
-                            BatchProbeStatus::Fail => Stroke::new(1.0, palette.danger),
-                            BatchProbeStatus::Pending => Stroke::NONE,
+                            BatchProbeStatus::Ok => Stroke::new(1.0, mix_color(palette.border, palette.success, 0.4)),
+                            BatchProbeStatus::Fail => Stroke::new(1.0, mix_color(palette.border, palette.danger, 0.4)),
+                            BatchProbeStatus::Pending => Stroke::new(1.0, palette.border_secondary),
                         };
                         Frame::new()
                             .fill(palette.bg_block)
                             .stroke(border)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 8))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 9))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
@@ -1867,13 +2564,14 @@ impl BatchTestState {
                                         ui.label(
                                             RichText::new(mask_short_key(&r.key, mask_key))
                                                 .monospace()
-                                                .size(12.0),
+                                                .size(12.5)
+                                                .color(palette.text_primary),
                                         );
                                         let n = display_note(r.note.as_deref(), mask_note);
                                         if !n.is_empty() {
                                             ui.label(
                                                 RichText::new(n)
-                                                    .size(11.5)
+                                                    .size(12.0)
                                                     .color(palette.text_muted),
                                             );
                                         }
@@ -1884,12 +2582,14 @@ impl BatchTestState {
                                             BatchProbeStatus::Pending => {
                                                 ui.label(
                                                     RichText::new("等待测活")
+                                                        .size(12.0)
                                                         .color(palette.text_muted),
                                                 );
                                             }
                                             BatchProbeStatus::Testing => {
                                                 ui.label(
                                                     RichText::new("测活中")
+                                                        .size(12.0)
                                                         .color(palette.primary),
                                                 );
                                                 ui.spinner();
@@ -1897,10 +2597,23 @@ impl BatchTestState {
                                             BatchProbeStatus::Ok => {
                                                 ui.label(
                                                     RichText::new(&r.detail)
+                                                        .size(12.0)
                                                         .color(palette.text_muted),
                                                 );
                                                 ui.label(
-                                                    RichText::new("✓ 可用").color(palette.success),
+                                                    RichText::new("可用")
+                                                        .size(12.0)
+                                                        .color(palette.success),
+                                                );
+                                                let (ir, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(13.0),
+                                                    Sense::hover(),
+                                                );
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    ir,
+                                                    Icon::Check,
+                                                    palette.success,
                                                 );
                                             }
                                             BatchProbeStatus::Fail => {
@@ -1915,40 +2628,48 @@ impl BatchTestState {
                                     );
                                 });
                             });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                     }
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("⏹ 中止").color(Color32::WHITE))
-                                    .fill(palette.danger),
-                            )
-                            .clicked()
+                        if solid_danger_button(
+                            ui,
+                            palette,
+                            "中止",
+                            BtnSize::Middle,
+                            Some(KeyGlyph::Stop),
+                        )
+                        .clicked()
                         {
                             self.abort();
                         }
                     } else if ui
-                        .add_enabled(
-                            total > 0,
-                            primary_button(
+                        .add_enabled_ui(total > 0, |ui| {
+                            ant_button(
+                                ui,
+                                palette,
                                 if finished {
                                     "重新测活"
                                 } else {
                                     "开始测活"
                                 },
-                                palette,
-                            ),
-                        )
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                Some(Icon::Zap),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         self.start();
                     }
-                    if ui.button("关闭").clicked() {
+                    if ant_button(ui, palette, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         if running {
                             self.abort();
                         }
@@ -2238,20 +2959,21 @@ impl BatchModelsState {
             ui.add_space(8.0);
 
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("共 {total} 个 Key")).color(palette.text_muted));
+                ui.label(RichText::new(format!("共 {total} 个 Key")).size(12.5).color(palette.text_muted));
                 if ok_cnt > 0 {
-                    badge_pill(ui, &format!("成功 {ok_cnt}"), palette.success);
+                    let _ = ant_tag(ui, palette, &format!("成功 {ok_cnt}"), TagColor::Success);
                 }
                 if fail_cnt > 0 {
-                    badge_pill(ui, &format!("失败 {fail_cnt}"), palette.danger);
+                    let _ = ant_tag(ui, palette, &format!("失败 {fail_cnt}"), TagColor::Error);
                 }
                 if pending_cnt > 0 {
-                    badge_pill(ui, &format!("未获取 {pending_cnt}"), palette.text_muted);
+                    let _ = ant_tag(ui, palette, &format!("未获取 {pending_cnt}"), TagColor::Default);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
                         ui.label(
                             RichText::new(format!("正在获取 {}/{total}", ok_cnt + fail_cnt + 1))
+                                .size(12.5)
                                 .color(palette.primary),
                         );
                     }
@@ -2261,34 +2983,37 @@ impl BatchModelsState {
             if !count_groups.is_empty() || fail_cnt > 0 {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("按模型数量").color(palette.text_muted));
-                    if ui
-                        .selectable_label(
-                            effective_filter == ModelCountFilter::All,
-                            format!("全部（{total}）"),
-                        )
-                        .clicked()
+                    ui.label(RichText::new("按模型数量").size(12.5).color(palette.text_muted));
+                    if chip_toggle(
+                        ui,
+                        palette,
+                        &format!("全部（{total}）"),
+                        effective_filter == ModelCountFilter::All,
+                    )
+                    .clicked()
                     {
                         self.filter = ModelCountFilter::All;
                     }
                     for (n, cnt) in &count_groups {
-                        if ui
-                            .selectable_label(
-                                effective_filter == ModelCountFilter::Count(*n),
-                                format!("{n} 个模型（{cnt}）"),
-                            )
-                            .clicked()
+                        if chip_toggle(
+                            ui,
+                            palette,
+                            &format!("{n} 个模型（{cnt}）"),
+                            effective_filter == ModelCountFilter::Count(*n),
+                        )
+                        .clicked()
                         {
                             self.filter = ModelCountFilter::Count(*n);
                         }
                     }
                     if fail_cnt > 0
-                        && ui
-                            .selectable_label(
-                                effective_filter == ModelCountFilter::Fail,
-                                format!("获取失败（{fail_cnt}）"),
-                            )
-                            .clicked()
+                        && chip_toggle(
+                            ui,
+                            palette,
+                            &format!("获取失败（{fail_cnt}）"),
+                            effective_filter == ModelCountFilter::Fail,
+                        )
+                        .clicked()
                     {
                         self.filter = ModelCountFilter::Fail;
                     }
@@ -2306,29 +3031,31 @@ impl BatchModelsState {
                     for r in &visible {
                         let border = match r.state {
                             BatchModelRowState::Running => Stroke::new(1.0, palette.primary),
-                            BatchModelRowState::Ok => Stroke::new(1.0, palette.success),
-                            BatchModelRowState::Fail => Stroke::new(1.0, palette.danger),
-                            BatchModelRowState::Pending => Stroke::NONE,
+                            BatchModelRowState::Ok => Stroke::new(1.0, mix_color(palette.border, palette.success, 0.4)),
+                            BatchModelRowState::Fail => Stroke::new(1.0, mix_color(palette.border, palette.danger, 0.4)),
+                            BatchModelRowState::Pending => Stroke::new(1.0, palette.border_secondary),
                         };
                         Frame::new()
                             .fill(palette.bg_block)
                             .stroke(border)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(10, 8))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(12, 9))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal_wrapped(|ui| {
                                     let k_lbl = display_key(&r.entry.key, mask_key);
-                                    if ui
+                                    let k_resp = ui
                                         .add(
                                             egui::Button::new(
-                                                RichText::new(k_lbl).monospace().strong(),
+                                                RichText::new(k_lbl)
+                                                    .monospace()
+                                                    .size(13.0)
+                                                    .color(palette.text_primary),
                                             )
                                             .frame(false),
                                         )
-                                        .on_hover_text("点击复制完整 API Key")
-                                        .clicked()
-                                    {
+                                        .on_hover_text("点击复制完整 API Key");
+                                    if k_resp.clicked() {
                                         match copy_to_clipboard(&r.entry.key) {
                                             Ok(()) => toast("success", "已复制 API Key"),
                                             Err(e) => toast("error", e),
@@ -2343,7 +3070,8 @@ impl BatchModelsState {
                                         .unwrap_or_else(|| "-".to_string());
                                     ui.label(RichText::new(e_lbl).size(12.0).color(palette.text_muted));
                                     if let Some(ref sub) = r.entry.subscription {
-                                        badge_pill(ui, sub, palette.info);
+                                        let tier = crate::types::normalize_subscription_type(sub);
+                                        let _ = ant_tag(ui, palette, sub, sub_tag_color(&tier));
                                     }
 
                                     ui.with_layout(
@@ -2352,12 +3080,14 @@ impl BatchModelsState {
                                             BatchModelRowState::Pending => {
                                                 ui.label(
                                                     RichText::new("等待获取")
+                                                        .size(12.0)
                                                         .color(palette.text_muted),
                                                 );
                                             }
                                             BatchModelRowState::Running => {
                                                 ui.label(
                                                     RichText::new("获取中")
+                                                        .size(12.0)
                                                         .color(palette.primary),
                                                 );
                                                 ui.spinner();
@@ -2365,10 +3095,21 @@ impl BatchModelsState {
                                             BatchModelRowState::Ok => {
                                                 ui.label(
                                                     RichText::new(format!(
-                                                        "✓ {} 个模型",
+                                                        "{} 个模型",
                                                         r.models.len()
                                                     ))
+                                                    .size(12.0)
                                                     .color(palette.success),
+                                                );
+                                                let (ir, _) = ui.allocate_exact_size(
+                                                    Vec2::splat(13.0),
+                                                    Sense::hover(),
+                                                );
+                                                paint_icon(
+                                                    ui.painter(),
+                                                    ir,
+                                                    Icon::Check,
+                                                    palette.success,
                                                 );
                                             }
                                             BatchModelRowState::Fail => {
@@ -2392,18 +3133,26 @@ impl BatchModelsState {
                                     );
                                 }
                             });
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                     }
                 });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 let no_dl = downloadable.is_empty() || running;
                 if ui
-                    .add_enabled(
-                        !no_dl,
-                        egui::Button::new(format!("📤 导出（{}）", downloadable.len())),
-                    )
+                    .add_enabled_ui(!no_dl, |ui| {
+                        glyph_button(
+                            ui,
+                            palette,
+                            &format!("导出（{}）", downloadable.len()),
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(KeyGlyph::Upload),
+                            None,
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     let alive: HashSet<String> = get_key_data_arc()
@@ -2423,13 +3172,33 @@ impl BatchModelsState {
                     }
                 }
                 if ui
-                    .add_enabled(!no_dl, egui::Button::new("导出 TXT"))
+                    .add_enabled_ui(!no_dl, |ui| {
+                        ant_button(
+                            ui,
+                            palette,
+                            "导出 TXT",
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(Icon::FileText),
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     self.download_kind = Some(ModelDownloadKind::Txt);
                 }
                 if ui
-                    .add_enabled(!no_dl, egui::Button::new("📊 导出 Excel"))
+                    .add_enabled_ui(!no_dl, |ui| {
+                        ant_button(
+                            ui,
+                            palette,
+                            "导出 Excel",
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(Icon::Download),
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     self.download_kind = Some(ModelDownloadKind::Xlsx);
@@ -2437,12 +3206,14 @@ impl BatchModelsState {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("⏹ 中止").color(Color32::WHITE))
-                                    .fill(palette.danger),
-                            )
-                            .clicked()
+                        if solid_danger_button(
+                            ui,
+                            palette,
+                            "中止",
+                            BtnSize::Middle,
+                            Some(KeyGlyph::Stop),
+                        )
+                        .clicked()
                         {
                             self.abort();
                         }
@@ -2457,13 +3228,25 @@ impl BatchModelsState {
                             "开始获取"
                         };
                         if ui
-                            .add_enabled(total > 0, primary_button(action_lbl, palette))
+                            .add_enabled_ui(total > 0, |ui| {
+                                ant_button(
+                                    ui,
+                                    palette,
+                                    action_lbl,
+                                    BtnKind::Primary,
+                                    BtnSize::Middle,
+                                    Some(Icon::Refresh),
+                                )
+                            })
+                            .inner
                             .clicked()
                         {
                             self.start(retry_fail, all_done);
                         }
                     }
-                    if ui.button("关闭").clicked() {
+                    if ant_button(ui, palette, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         if running {
                             self.abort();
                         }
@@ -2506,10 +3289,20 @@ impl BatchModelsState {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
-                            .add_enabled(
+                            .add_enabled_ui(
                                 any_field && !self.download_busy && !downloadable.is_empty(),
-                                primary_button("下载", palette),
+                                |ui| {
+                                    ant_button(
+                                        ui,
+                                        palette,
+                                        "下载",
+                                        BtnKind::Primary,
+                                        BtnSize::Middle,
+                                        Some(Icon::Download),
+                                    )
+                                },
                             )
+                            .inner
                             .clicked()
                         {
                             let list: Vec<BatchModelRow> =
@@ -2630,7 +3423,17 @@ impl BatchModelsState {
                             });
                         }
                         if ui
-                            .add_enabled(!self.download_busy, egui::Button::new("取消"))
+                            .add_enabled_ui(!self.download_busy, |ui| {
+                                ant_button(
+                                    ui,
+                                    palette,
+                                    "取消",
+                                    BtnKind::Default,
+                                    BtnSize::Middle,
+                                    None,
+                                )
+                            })
+                            .inner
                             .clicked()
                         {
                             self.download_kind = None;
@@ -2699,10 +3502,12 @@ impl BatchNoteState {
                     .desired_rows(3)
                     .hint_text("例如：本地网关 / 待观察 / 某渠道"),
             );
-            ui.add_space(12.0);
+            ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(primary_button("保存", palette)).clicked() {
+                    if ant_button(ui, palette, "保存", BtnKind::Primary, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         if self.ids.is_empty() {
                             toast("info", "没有选中的 Key");
                         } else {
@@ -2731,7 +3536,9 @@ impl BatchNoteState {
                             self.open = false;
                         }
                     }
-                    if ui.button("取消").clicked() {
+                    if ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -2842,7 +3649,7 @@ impl GroupManageState {
         let mut open = self.open;
         modal_window(ctx, "key_group_manage_modal", "管理分组", 720.0, &mut open, |ui| {
             ui.horizontal(|ui| {
-                let input_w = (ui.available_width() - 90.0).max(160.0);
+                let input_w = (ui.available_width() - 96.0).max(160.0);
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.new_name)
                         .desired_width(input_w)
@@ -2850,11 +3657,17 @@ impl GroupManageState {
                         .hint_text("新建分组名称"),
                 );
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let add_btn = ui.add_enabled(
-                    !self.new_name.trim().is_empty(),
-                    primary_button("＋ 添加", palette),
-                );
-                if add_btn.clicked() || enter {
+                let add_btn = ui.add_enabled_ui(!self.new_name.trim().is_empty(), |ui| {
+                    ant_button(
+                        ui,
+                        palette,
+                        "添加",
+                        BtnKind::Primary,
+                        BtnSize::Middle,
+                        Some(Icon::Plus),
+                    )
+                });
+                if add_btn.inner.clicked() || enter {
                     self.add_group(&groups);
                 }
             });
@@ -2869,16 +3682,26 @@ impl GroupManageState {
                 ui.label(RichText::new(hint).size(12.0).color(palette.text_muted));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(
-                            !self.checked.is_empty(),
-                            egui::Button::new(RichText::new("批量删除").color(palette.danger)),
-                        )
+                        .add_enabled_ui(!self.checked.is_empty(), |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                "批量删除",
+                                BtnKind::Danger,
+                                BtnSize::Small,
+                                Some(Icon::Trash),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         self.confirm_delete_ids = Some(self.checked.iter().cloned().collect());
                     }
                     if ui
-                        .add_enabled(!groups.is_empty(), egui::Button::new("反选"))
+                        .add_enabled_ui(!groups.is_empty(), |ui| {
+                            ant_button(ui, palette, "反选", BtnKind::Default, BtnSize::Small, None)
+                        })
+                        .inner
                         .clicked()
                     {
                         let next: HashSet<String> = groups
@@ -2889,10 +3712,17 @@ impl GroupManageState {
                         self.checked = next;
                     }
                     if ui
-                        .add_enabled(
-                            !groups.is_empty(),
-                            egui::Button::new(if all_checked { "取消全选" } else { "全选" }),
-                        )
+                        .add_enabled_ui(!groups.is_empty(), |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                if all_checked { "取消全选" } else { "全选" },
+                                BtnKind::Default,
+                                BtnSize::Small,
+                                None,
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         if all_checked {
@@ -2908,7 +3738,7 @@ impl GroupManageState {
             if groups.is_empty() {
                 Frame::new()
                     .fill(palette.bg_block)
-                    .corner_radius(CornerRadius::same(8))
+                    .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(24))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -2936,8 +3766,8 @@ impl GroupManageState {
                             Frame::new()
                                 .fill(palette.bg_block)
                                 .stroke(stroke)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 7))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
@@ -2949,7 +3779,7 @@ impl GroupManageState {
                                                 self.checked.remove(&g.id);
                                             }
                                         }
-                                        ui.label(RichText::new(&g.name).strong());
+                                        ui.label(strong(&g.name, 13.5).color(palette.text_primary));
                                         ui.label(
                                             RichText::new(format!("({cnt})"))
                                                 .size(12.0)
@@ -2958,34 +3788,61 @@ impl GroupManageState {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if ui
-                                                    .small_button(
-                                                        RichText::new("删").color(palette.danger),
-                                                    )
-                                                    .clicked()
+                                                if ant_button(
+                                                    ui,
+                                                    palette,
+                                                    "删除",
+                                                    BtnKind::Danger,
+                                                    BtnSize::Small,
+                                                    None,
+                                                )
+                                                .clicked()
                                                 {
                                                     self.confirm_delete_ids =
                                                         Some(vec![g.id.clone()]);
                                                 }
-                                                if ui.small_button("改名").clicked() {
+                                                if ant_button(
+                                                    ui,
+                                                    palette,
+                                                    "改名",
+                                                    BtnKind::Default,
+                                                    BtnSize::Small,
+                                                    None,
+                                                )
+                                                .clicked()
+                                                {
                                                     self.renaming_id = Some(g.id.clone());
                                                     self.rename_value = g.name.clone();
                                                     self.rename_error.clear();
                                                 }
                                                 if ui
-                                                    .add_enabled(
-                                                        idx + 1 < groups.len(),
-                                                        egui::Button::new("↓").small(),
-                                                    )
+                                                    .add_enabled_ui(idx + 1 < groups.len(), |ui| {
+                                                        ant_button(
+                                                            ui,
+                                                            palette,
+                                                            "下移",
+                                                            BtnKind::Default,
+                                                            BtnSize::Small,
+                                                            None,
+                                                        )
+                                                    })
+                                                    .inner
                                                     .clicked()
                                                 {
                                                     move_op = Some((idx, 1));
                                                 }
                                                 if ui
-                                                    .add_enabled(
-                                                        idx > 0,
-                                                        egui::Button::new("↑").small(),
-                                                    )
+                                                    .add_enabled_ui(idx > 0, |ui| {
+                                                        ant_button(
+                                                            ui,
+                                                            palette,
+                                                            "上移",
+                                                            BtnKind::Default,
+                                                            BtnSize::Small,
+                                                            None,
+                                                        )
+                                                    })
+                                                    .inner
                                                     .clicked()
                                                 {
                                                     move_op = Some((idx, -1));
@@ -2994,7 +3851,7 @@ impl GroupManageState {
                                         );
                                     });
                                 });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                         }
                         if let Some((idx, delta)) = move_op {
                             let target = (idx as isize + delta) as usize;
@@ -3007,10 +3864,12 @@ impl GroupManageState {
                     });
             }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("关闭").clicked() {
+                    if ant_button(ui, palette, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -3034,10 +3893,13 @@ impl GroupManageState {
                     ui.label(RichText::new(&self.rename_error).size(12.0).color(palette.danger));
                 }
                 let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(10.0);
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(primary_button("保存", palette)).clicked() || enter {
+                        if ant_button(ui, palette, "保存", BtnKind::Primary, BtnSize::Middle, None)
+                            .clicked()
+                            || enter
+                        {
                             let label = self.rename_value.trim().to_string();
                             if label.is_empty() {
                                 self.rename_error = "分组名称不能为空".to_string();
@@ -3063,7 +3925,9 @@ impl GroupManageState {
                                 toast("success", "已修改分组名称");
                             }
                         }
-                        if ui.button("取消").clicked() {
+                        if ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.renaming_id = None;
                         }
                     });
@@ -3096,14 +3960,10 @@ impl GroupManageState {
                     format!("确认删除{label}？")
                 };
                 ui.label(msg);
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("确认删除").color(Color32::WHITE))
-                                    .fill(palette.danger),
-                            )
+                        if solid_danger_button(ui, palette, "确认删除", BtnSize::Middle, None)
                             .clicked()
                         {
                             let del_set: HashSet<&str> =
@@ -3117,7 +3977,9 @@ impl GroupManageState {
                             self.confirm_delete_ids = None;
                             toast("success", format!("已删除 {} 个分组", del_ids.len()));
                         }
-                        if ui.button("取消").clicked() {
+                        if ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.confirm_delete_ids = None;
                         }
                     });
@@ -3218,12 +4080,12 @@ impl GroupPickerState {
                                     let resp = Frame::new()
                                         .fill(fill)
                                         .stroke(stroke)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(12, 9))
                                         .show(&mut cols[col_idx], |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.horizontal(|ui| {
-                                                ui.label(RichText::new(&g.name).strong());
+                                                ui.label(strong(&g.name, 13.5).color(palette.text_primary));
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
@@ -3252,19 +4114,25 @@ impl GroupPickerState {
                     });
             }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.button("管理分组").clicked() {
+                if ant_button(ui, palette, "管理分组", BtnKind::Default, BtnSize::Middle, None)
+                    .clicked()
+                {
                     open_manage = true;
                 }
                 if ui
-                    .add_enabled(
-                        !self.ids.is_empty(),
-                        egui::Button::new(
-                            RichText::new(format!("移出分组（{}）", self.ids.len()))
-                                .color(palette.danger),
-                        ),
-                    )
+                    .add_enabled_ui(!self.ids.is_empty(), |ui| {
+                        ant_button(
+                            ui,
+                            palette,
+                            &format!("移出分组（{}）", self.ids.len()),
+                            BtnKind::Danger,
+                            BtnSize::Middle,
+                            None,
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     self.confirm_unassign = true;
@@ -3276,7 +4144,17 @@ impl GroupPickerState {
                         format!("保存（{}）", self.picked.len())
                     };
                     if ui
-                        .add_enabled(can_submit, primary_button(save_lbl, palette))
+                        .add_enabled_ui(can_submit, |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                &save_lbl,
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                None,
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         let wanted: Vec<String> = groups
@@ -3311,7 +4189,9 @@ impl GroupPickerState {
                             Err(e) => toast("error", e),
                         }
                     }
-                    if ui.button("取消").clicked() {
+                    if ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
@@ -3332,14 +4212,10 @@ impl GroupPickerState {
                     "确认将所选 {} 个 Key 移出分组？Key 本身与分组都不会被删除。",
                     self.ids.len()
                 ));
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("移出分组").color(Color32::WHITE))
-                                    .fill(palette.danger),
-                            )
+                        if solid_danger_button(ui, palette, "移出分组", BtnSize::Middle, None)
                             .clicked()
                         {
                             match set_keys_group(&self.ids, &[]) {
@@ -3354,7 +4230,9 @@ impl GroupPickerState {
                                 Err(e) => toast("error", e),
                             }
                         }
-                        if ui.button("取消").clicked() {
+                        if ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.confirm_unassign = false;
                         }
                     });
@@ -3457,7 +4335,7 @@ impl KeyUsageHistoryState {
         let mut open = self.open;
         modal_window(ctx, "key_usage_history_modal", "积分变化", 840.0, &mut open, |ui| {
             ui.horizontal_wrapped(|ui| {
-                badge_pill(ui, &label, palette.primary);
+                let _ = ant_tag(ui, palette, &label, TagColor::Purple);
                 if let (Some(first), Some(last)) = (self.entries.first(), self.entries.last()) {
                     let consumed: f64 = self
                         .entries
@@ -3470,12 +4348,14 @@ impl KeyUsageHistoryState {
                             .color(palette.text_muted),
                     );
                     ui.label(
-                        RichText::new(format!(
-                            "期间累计消耗 {}",
-                            format_credits(Some(consumed), precision)
-                        ))
-                        .color(accent)
-                        .strong(),
+                        strong(
+                            format!(
+                                "期间累计消耗 {}",
+                                format_credits(Some(consumed), precision)
+                            ),
+                            13.0,
+                        )
+                        .color(accent),
                     );
                     ui.label(
                         RichText::new(format!(
@@ -3498,22 +4378,45 @@ impl KeyUsageHistoryState {
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(
-                            !self.entries.is_empty(),
-                            egui::Button::new(RichText::new("清空").color(palette.danger)),
-                        )
+                        .add_enabled_ui(!self.entries.is_empty(), |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                "清空",
+                                BtnKind::Danger,
+                                BtnSize::Small,
+                                Some(Icon::Trash),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         self.confirm_clear = true;
                     }
-                    if ui.button("刷新").clicked() {
+                    if ant_button(
+                        ui,
+                        palette,
+                        "刷新",
+                        BtnKind::Default,
+                        BtnSize::Small,
+                        Some(Icon::Refresh),
+                    )
+                    .clicked()
+                    {
                         self.reload();
                     }
                     if ui
-                        .add_enabled(
-                            !self.entries.is_empty() && !self.export_busy,
-                            egui::Button::new("导出 Excel"),
-                        )
+                        .add_enabled_ui(!self.entries.is_empty() && !self.export_busy, |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                "导出 Excel",
+                                BtnKind::Default,
+                                BtnSize::Small,
+                                Some(Icon::Download),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         let rows_desc: Vec<UsageHistoryEntry> =
@@ -3634,7 +4537,7 @@ impl KeyUsageHistoryState {
                         .spacing([14.0, 6.0])
                         .show(ui, |ui| {
                             for h in ["时间", "已用积分", "变化", "占比", "额度构成"] {
-                                ui.label(RichText::new(h).strong());
+                                ui.label(strong(h, 13.0).color(palette.text_primary));
                             }
                             ui.end_row();
                             for e in self.entries.iter().rev() {
@@ -3671,22 +4574,19 @@ impl KeyUsageHistoryState {
             let mut c_open = true;
             modal_window(ctx, "key_usage_clear_confirm", "清空积分日志", 400.0, &mut c_open, |ui| {
                 ui.label("清空该 API Key 的全部积分日志？此操作不可撤销。");
-                ui.add_space(12.0);
+                ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("清空").color(Color32::WHITE))
-                                    .fill(palette.danger),
-                            )
-                            .clicked()
+                        if solid_danger_button(ui, palette, "清空", BtnSize::Middle, None).clicked()
                         {
                             let cleared = clear_usage_history(&format!("key:{}", self.key_id));
                             self.entries.clear();
                             self.confirm_clear = false;
                             toast("success", format!("已清空 {cleared} 条记录"));
                         }
-                        if ui.button("取消").clicked() {
+                        if ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
+                            .clicked()
+                        {
                             self.confirm_clear = false;
                         }
                     });
@@ -3715,6 +4615,7 @@ pub struct GatewayHistoryModalState {
     pub key_id: String,
     pub allow_key_switch: bool,
     pub metric: GatewayHistoryMetric,
+    chart_as_bar: bool,
     points: Vec<GatewayCallPoint>,
     confirm_reset: bool,
 }
@@ -3792,10 +4693,10 @@ impl GatewayHistoryModalState {
         };
 
         let mut open = self.open;
-        modal_window(ctx, id_salt, &modal_title, 860.0, &mut open, |ui| {
+        modal_window(ctx, id_salt, &modal_title, 900.0, &mut open, |ui| {
             if self.allow_key_switch && data.keys.len() > 1 {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("选择 API Key").strong());
+                    ui.label(strong("选择 API Key", 13.5).color(palette.text_primary));
                     egui::ComboBox::from_id_salt((id_salt, "key_select"))
                         .selected_text(&title_label)
                         .width(340.0)
@@ -3884,71 +4785,139 @@ impl GatewayHistoryModalState {
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                ui.selectable_value(
-                    &mut self.metric,
-                    GatewayHistoryMetric::Requests,
+                if chip_toggle(
+                    ui,
+                    palette,
                     "请求数",
-                );
-                ui.selectable_value(
-                    &mut self.metric,
-                    GatewayHistoryMetric::SuccessRate,
+                    self.metric == GatewayHistoryMetric::Requests,
+                )
+                .clicked()
+                {
+                    self.metric = GatewayHistoryMetric::Requests;
+                }
+                if chip_toggle(
+                    ui,
+                    palette,
                     "成功率",
-                );
-                ui.selectable_value(
-                    &mut self.metric,
-                    GatewayHistoryMetric::Credits,
+                    self.metric == GatewayHistoryMetric::SuccessRate,
+                )
+                .clicked()
+                {
+                    self.metric = GatewayHistoryMetric::SuccessRate;
+                }
+                if chip_toggle(
+                    ui,
+                    palette,
                     "积分消耗",
-                );
+                    self.metric == GatewayHistoryMetric::Credits,
+                )
+                .clicked()
+                {
+                    self.metric = GatewayHistoryMetric::Credits;
+                }
+                ui.add_space(8.0);
+                if chip_toggle(ui, palette, "折线图", !self.chart_as_bar).clicked() {
+                    self.chart_as_bar = false;
+                }
+                if chip_toggle(ui, palette, "柱状图", self.chart_as_bar).clicked() {
+                    self.chart_as_bar = true;
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .add_enabled(
-                            !self.points.is_empty(),
-                            egui::Button::new(RichText::new("清空").color(palette.danger)),
-                        )
+                        .add_enabled_ui(!self.points.is_empty(), |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                "清空",
+                                BtnKind::Danger,
+                                BtnSize::Small,
+                                Some(Icon::Trash),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         self.confirm_reset = true;
                     }
-                    if ui.button("🔄 刷新").clicked() {
+                    if ant_button(
+                        ui,
+                        palette,
+                        "刷新",
+                        BtnKind::Default,
+                        BtnSize::Small,
+                        Some(Icon::Refresh),
+                    )
+                    .clicked()
+                    {
                         self.reload();
                     }
                 });
             });
 
-            ui.add_space(6.0);
+            ui.add_space(8.0);
             let accent = match self.metric {
                 GatewayHistoryMetric::Requests => palette.info,
                 GatewayHistoryMetric::SuccessRate => palette.success,
                 GatewayHistoryMetric::Credits => palette.primary,
             };
-            let chart_points: Vec<LinePoint> = self
-                .points
-                .iter()
-                .map(|p| {
-                    let req = p.requests.max(p.succeeded);
-                    let ok = p.succeeded.min(req);
-                    let rate = if req > 0 {
-                        ((ok as f64 / req as f64) * 100.0).min(100.0)
-                    } else {
-                        100.0
-                    };
-                    let val = match self.metric {
-                        GatewayHistoryMetric::Requests => p.requests as f64,
-                        GatewayHistoryMetric::SuccessRate => rate,
-                        GatewayHistoryMetric::Credits => p.credits,
-                    };
-                    let dt = format_full_datetime(Some(p.at));
-                    LinePoint {
-                        label: dt.clone(),
-                        value: val,
-                        detail: format!(
-                            "{dt}\n请求 {} · 成功 {} · 成功率 {:.2}%\n积分 {:.2}",
-                            p.requests, p.succeeded, rate, p.credits
-                        ),
-                    }
-                })
-                .collect();
-            line_chart(ui, palette, &chart_points, accent, 200.0);
+            if self.chart_as_bar {
+                let tail_start = self.points.len().saturating_sub(14);
+                let bars: Vec<(String, f64, Color32)> = self.points[tail_start..]
+                    .iter()
+                    .map(|p| {
+                        let req = p.requests.max(p.succeeded);
+                        let ok = p.succeeded.min(req);
+                        let rate = if req > 0 {
+                            ((ok as f64 / req as f64) * 100.0).min(100.0)
+                        } else {
+                            100.0
+                        };
+                        let val = match self.metric {
+                            GatewayHistoryMetric::Requests => p.requests as f64,
+                            GatewayHistoryMetric::SuccessRate => rate,
+                            GatewayHistoryMetric::Credits => p.credits,
+                        };
+                        let lbl = format_full_datetime(Some(p.at));
+                        let short_lbl = lbl
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|t| t.get(..5))
+                            .unwrap_or(&lbl)
+                            .to_string();
+                        (short_lbl, val, accent)
+                    })
+                    .collect();
+                bar_chart(ui, palette, &bars, 200.0);
+            } else {
+                let chart_points: Vec<LinePoint> = self
+                    .points
+                    .iter()
+                    .map(|p| {
+                        let req = p.requests.max(p.succeeded);
+                        let ok = p.succeeded.min(req);
+                        let rate = if req > 0 {
+                            ((ok as f64 / req as f64) * 100.0).min(100.0)
+                        } else {
+                            100.0
+                        };
+                        let val = match self.metric {
+                            GatewayHistoryMetric::Requests => p.requests as f64,
+                            GatewayHistoryMetric::SuccessRate => rate,
+                            GatewayHistoryMetric::Credits => p.credits,
+                        };
+                        let dt = format_full_datetime(Some(p.at));
+                        LinePoint {
+                            label: dt.clone(),
+                            value: val,
+                            detail: format!(
+                                "{dt}\n请求 {} · 成功 {} · 成功率 {:.2}%\n积分 {:.2}",
+                                p.requests, p.succeeded, rate, p.credits
+                            ),
+                        }
+                    })
+                    .collect();
+                line_chart(ui, palette, &chart_points, accent, 200.0);
+            }
 
             ui.add_space(10.0);
             egui::ScrollArea::vertical()
@@ -3962,7 +4931,7 @@ impl GatewayHistoryModalState {
                         .show(ui, |ui| {
                             for h in ["时间（按分钟）", "请求", "成功", "失败", "成功率", "积分"]
                             {
-                                ui.label(RichText::new(h).strong());
+                                ui.label(strong(h, 13.0).color(palette.text_primary));
                             }
                             ui.end_row();
                             for p in self.points.iter().rev() {
@@ -4010,14 +4979,10 @@ impl GatewayHistoryModalState {
                 &mut r_open,
                 |ui| {
                     ui.label("会同时清掉累计的请求数、成功率与积分消耗，以及全部历史曲线。此操作不可撤销。");
-                    ui.add_space(12.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(RichText::new("清空").color(Color32::WHITE))
-                                        .fill(palette.danger),
-                                )
+                            if solid_danger_button(ui, palette, "清空", BtnSize::Middle, None)
                                 .clicked()
                             {
                                 reset_gateway_stats(Some(&self.key_id));
@@ -4025,7 +4990,16 @@ impl GatewayHistoryModalState {
                                 self.confirm_reset = false;
                                 toast("success", "已清空该 Key 的网关统计");
                             }
-                            if ui.button("取消").clicked() {
+                            if ant_button(
+                                ui,
+                                palette,
+                                "取消",
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
                                 self.confirm_reset = false;
                             }
                         });
@@ -4196,7 +5170,7 @@ impl KiroCliConnectModalState {
 
             if self.allow_key_switch && data.keys.len() > 1 {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("选择 API Key").strong());
+                    ui.label(strong("选择 API Key", 13.5).color(palette.text_primary));
                     egui::ComboBox::from_id_salt((id_salt, "cli_key_select"))
                         .selected_text(&shown_key)
                         .width(360.0)
@@ -4226,7 +5200,7 @@ impl KiroCliConnectModalState {
 
             section_card(ui, palette, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("一键写入").strong());
+                    ui.label(strong("一键写入", 13.5).color(palette.text_primary));
                     let desc = if cfg!(target_os = "windows") {
                         "写入 Windows 用户环境变量，PowerShell、cmd 新开的窗口都能用"
                     } else {
@@ -4237,7 +5211,11 @@ impl KiroCliConnectModalState {
                 ui.add_space(6.0);
 
                 if written_this {
-                    ui.label(RichText::new("✓ 已写入这个 Key").color(palette.success));
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Check, palette.success);
+                        ui.label(RichText::new("已写入这个 Key").color(palette.success));
+                    });
                 } else if let Some(ref other) = written_other {
                     ui.label(
                         RichText::new(format!("当前写着另一个 Key：{other}"))
@@ -4265,20 +5243,34 @@ impl KiroCliConnectModalState {
                         "写入"
                     };
                     if ui
-                        .add_enabled(
-                            !written_this && self.busy.is_none() && !api_key.is_empty(),
-                            primary_button(write_lbl, palette),
-                        )
+                        .add_enabled_ui(!written_this && self.busy.is_none() && !api_key.is_empty(), |ui| {
+                            ant_button(
+                                ui,
+                                palette,
+                                write_lbl,
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                Some(Icon::Zap),
+                            )
+                        })
+                        .inner
                         .clicked()
                     {
                         self.write_env(api_key.clone());
                     }
                     if self.env_status.as_ref().is_some_and(|s| s.managed) {
                         if ui
-                            .add_enabled(
-                                self.busy.is_none(),
-                                egui::Button::new(RichText::new("移除").color(palette.danger)),
-                            )
+                            .add_enabled_ui(self.busy.is_none(), |ui| {
+                                ant_button(
+                                    ui,
+                                    palette,
+                                    "移除",
+                                    BtnKind::Danger,
+                                    BtnSize::Middle,
+                                    Some(Icon::Trash),
+                                )
+                            })
+                            .inner
                             .clicked()
                         {
                             self.remove_env();
@@ -4300,7 +5292,7 @@ impl KiroCliConnectModalState {
             ui.add_space(10.0);
             section_card(ui, palette, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("手动设置").strong());
+                    ui.label(strong("手动设置", 13.5).color(palette.text_primary));
                     ui.label(
                         RichText::new("复制到终端执行一次，以后新开的终端也都生效")
                             .size(12.0)
@@ -4309,17 +5301,23 @@ impl KiroCliConnectModalState {
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.shell, CliShellKind::Zsh, "macOS（zsh）");
-                    ui.selectable_value(&mut self.shell, CliShellKind::Bash, "Linux（bash）");
-                    ui.selectable_value(&mut self.shell, CliShellKind::PowerShell, "PowerShell");
-                    ui.selectable_value(&mut self.shell, CliShellKind::Cmd, "cmd");
+                    for (kind, lbl) in [
+                        (CliShellKind::Zsh, "macOS（zsh）"),
+                        (CliShellKind::Bash, "Linux（bash）"),
+                        (CliShellKind::PowerShell, "PowerShell"),
+                        (CliShellKind::Cmd, "cmd"),
+                    ] {
+                        if chip_toggle(ui, palette, lbl, self.shell == kind).clicked() {
+                            self.shell = kind;
+                        }
+                    }
                 });
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let cmd_shown = self.shell.command(&shown_key);
                 Frame::new()
                     .fill(palette.bg_block)
                     .corner_radius(CornerRadius::same(8))
-                    .inner_margin(Margin::same(10))
+                    .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_top(|ui| {
@@ -4334,7 +5332,17 @@ impl KiroCliConnectModalState {
                                 egui::Layout::right_to_left(egui::Align::TOP),
                                 |ui| {
                                     if ui
-                                        .add_enabled(!api_key.is_empty(), egui::Button::new("复制"))
+                                        .add_enabled_ui(!api_key.is_empty(), |ui| {
+                                            ant_button(
+                                                ui,
+                                                palette,
+                                                "复制",
+                                                BtnKind::Default,
+                                                BtnSize::Small,
+                                                Some(Icon::Copy),
+                                            )
+                                        })
+                                        .inner
                                         .clicked()
                                     {
                                         match copy_to_clipboard(&self.shell.command(&api_key)) {
@@ -4364,13 +5372,24 @@ impl KiroCliConnectModalState {
                 ui.label(RichText::new(line).size(11.5).color(palette.text_muted));
             }
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if ui.link("↗ 查看 Kiro 官方文档").clicked() {
+                if ant_button(
+                    ui,
+                    palette,
+                    "查看 Kiro 官方文档",
+                    BtnKind::Link,
+                    BtnSize::Small,
+                    Some(Icon::ExternalLink),
+                )
+                .clicked()
+                {
                     let _ = open::that(KIRO_CLI_DOC_URL);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("关闭").clicked() {
+                    if ant_button(ui, palette, "关闭", BtnKind::Default, BtnSize::Middle, None)
+                        .clicked()
+                    {
                         self.open = false;
                     }
                 });
