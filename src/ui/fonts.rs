@@ -1,6 +1,7 @@
-// 零拷贝系统字体栈：通过 memmap2 只读映射本地 UI / CJK / 等宽字体，兼具原生 macOS/Win/Linux 锐利观感与极低内存占用。
+// 零拷贝系统字体栈：通过 memmap2 只读映射本地 UI / CJK / Bold / 等宽字体，同一字体文件只 mmap 一次。
 use crate::logging::log;
 use memmap2::Mmap;
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
@@ -31,6 +32,24 @@ const CJK_FONT_CANDIDATES: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0),
 ];
 
+const BOLD_LATIN_CANDIDATES: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/HelveticaNeue.ttc", 1),
+    (r"C:\Windows\Fonts\segoeuib.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+    ("/usr/share/fonts/truetype/inter/Inter-Bold.ttf", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf", 0),
+];
+
+const BOLD_CJK_CANDIDATES: &[(&str, u32)] = &[
+    ("/System/Library/Fonts/Hiragino Sans GB.ttc", 3),
+    ("/System/Library/Fonts/STHeiti Medium.ttc", 1),
+    ("/System/Library/Fonts/STHeiti Medium.ttc", 0),
+    (r"C:\Windows\Fonts\msyhbd.ttc", 0),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 0),
+    ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 0),
+    ("/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc", 0),
+];
+
 const MONO_FONT_CANDIDATES: &[(&str, u32)] = &[
     ("/System/Library/Fonts/Menlo.ttc", 0),
     ("/System/Library/Fonts/SFNSMono.ttf", 0),
@@ -38,7 +57,16 @@ const MONO_FONT_CANDIDATES: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
 ];
 
-fn try_mmap_font(path: &Path, index: u32) -> Option<(egui::FontData, String)> {
+fn try_mmap_font(
+    cache: &mut HashMap<&'static str, egui::epaint::text::Blob>,
+    path_str: &'static str,
+    index: u32,
+) -> Option<(egui::FontData, String)> {
+    if let Some(blob) = cache.get(path_str) {
+        let data = egui::FontData::from_blob(Arc::clone(blob), index);
+        return Some((data, format!("{path_str}[{index}]")));
+    }
+    let path = Path::new(path_str);
     if !path.exists() {
         return None;
     }
@@ -48,26 +76,33 @@ fn try_mmap_font(path: &Path, index: u32) -> Option<(egui::FontData, String)> {
         return None;
     }
     let blob: egui::epaint::text::Blob = Arc::new(mmap);
+    cache.insert(path_str, Arc::clone(&blob));
     let data = egui::FontData::from_blob(blob, index);
-    Some((data, format!("{}[{index}]", path.display())))
+    Some((data, format!("{path_str}[{index}]")))
 }
 
-fn load_first(candidates: &[(&str, u32)]) -> Option<(egui::FontData, String)> {
+fn load_first(
+    cache: &mut HashMap<&'static str, egui::epaint::text::Blob>,
+    candidates: &[(&'static str, u32)],
+) -> Option<(egui::FontData, String)> {
     for &(candidate, index) in candidates {
-        if let Some(found) = try_mmap_font(Path::new(candidate), index) {
+        if let Some(found) = try_mmap_font(cache, candidate, index) {
             return Some(found);
         }
     }
     None
 }
 
-/// 为 egui 上下文注入只读 mmap 原生西文 UI / CJK / 等宽字体
+/// 为 egui 上下文注入只读 mmap 原生西文 UI / CJK / Bold / 等宽字体
 pub fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
+    let mut blob_cache: HashMap<&'static str, egui::epaint::text::Blob> = HashMap::new();
 
-    let latin = load_first(PROPORTIONAL_LATIN_CANDIDATES);
-    let cjk = load_first(CJK_FONT_CANDIDATES);
-    let mono = load_first(MONO_FONT_CANDIDATES);
+    let latin = load_first(&mut blob_cache, PROPORTIONAL_LATIN_CANDIDATES);
+    let cjk = load_first(&mut blob_cache, CJK_FONT_CANDIDATES);
+    let bold_latin = load_first(&mut blob_cache, BOLD_LATIN_CANDIDATES);
+    let bold_cjk = load_first(&mut blob_cache, BOLD_CJK_CANDIDATES);
+    let mono = load_first(&mut blob_cache, MONO_FONT_CANDIDATES);
 
     if let Some((font_data, used_path)) = latin {
         fonts
@@ -76,7 +111,10 @@ pub fn setup_fonts(ctx: &egui::Context) {
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
             family.insert(0, "system_ui_latin".to_string());
         }
-        log("info", &format!("[UI] Loaded zero-copy mmap UI font: {used_path}"));
+        log(
+            "info",
+            &format!("[UI] Loaded zero-copy mmap UI font: {used_path}"),
+        );
     }
 
     if let Some((font_data, used_path)) = cjk {
@@ -90,8 +128,44 @@ pub fn setup_fonts(ctx: &egui::Context) {
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
             family.push("system_cjk".to_string());
         }
-        log("info", &format!("[UI] Loaded zero-copy mmap CJK font: {used_path}"));
+        log(
+            "info",
+            &format!("[UI] Loaded zero-copy mmap CJK font: {used_path}"),
+        );
     }
+
+    // 粗体字体族：用于卡片标题、KPI 数字、按钮/导航选中态、弹窗标题等 font-weight >= 500 场景
+    let mut bold_family = Vec::new();
+    if let Some((font_data, used_path)) = bold_latin {
+        fonts
+            .font_data
+            .insert("system_ui_bold".to_string(), Arc::new(font_data));
+        bold_family.push("system_ui_bold".to_string());
+        log(
+            "info",
+            &format!("[UI] Loaded zero-copy mmap Bold UI font: {used_path}"),
+        );
+    }
+    if let Some((font_data, used_path)) = bold_cjk {
+        fonts
+            .font_data
+            .insert("system_cjk_bold".to_string(), Arc::new(font_data));
+        bold_family.push("system_cjk_bold".to_string());
+        log(
+            "info",
+            &format!("[UI] Loaded zero-copy mmap Bold CJK font: {used_path}"),
+        );
+    }
+    if let Some(prop) = fonts.families.get(&egui::FontFamily::Proportional) {
+        for name in prop {
+            if !bold_family.contains(name) {
+                bold_family.push(name.clone());
+            }
+        }
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("bold".into()), bold_family);
 
     if let Some((font_data, used_path)) = mono {
         fonts
@@ -100,7 +174,10 @@ pub fn setup_fonts(ctx: &egui::Context) {
         if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
             family.insert(0, "system_mono".to_string());
         }
-        log("info", &format!("[UI] Loaded zero-copy mmap Mono font: {used_path}"));
+        log(
+            "info",
+            &format!("[UI] Loaded zero-copy mmap Mono font: {used_path}"),
+        );
     }
 
     ctx.set_fonts(fonts);

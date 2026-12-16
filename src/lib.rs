@@ -251,12 +251,20 @@ pub fn run() {
         emit(AppEvent::ConfirmQuit);
     }
 
+    let snapshot_mode = std::env::var_os("KIRO_LITE_SNAPSHOT_DIR")
+        .is_some_and(|v| !v.is_empty());
+    let initial_size = if snapshot_mode {
+        [1280.0, 840.0]
+    } else {
+        [1080.0, 720.0]
+    };
+
     let mut is_reopen = false;
     loop {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title(format!("Kiro Manager Lite v{}", env!("CARGO_PKG_VERSION")))
-                .with_inner_size([1080.0, 720.0])
+                .with_inner_size(initial_size)
                 .with_min_inner_size([880.0, 560.0]),
             depth_buffer: 0,
             stencil_buffer: 0,

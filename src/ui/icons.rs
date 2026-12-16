@@ -1,4 +1,4 @@
-// 纯矢量 Painter 图标引擎：零纹理内存占用、全分辨率 Retina 锐利线条、统一 1.6px 几何美学
+// 纯矢量 Painter 图标引擎：零纹理内存占用、Ant Design Outlined 细线几何美学
 use crate::ui::theme::ThemePalette;
 use egui::{pos2, vec2, Color32, CornerRadius, Rect, RichText, Sense, Shape, Stroke, Vec2};
 
@@ -46,7 +46,7 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
     let c = rect.center();
     let s = side;
     let pt = |nx: f32, ny: f32| pos2(c.x + (nx - 0.5) * s, c.y + (ny - 0.5) * s);
-    let sw = (side / 16.0 * 1.55).clamp(1.2, 2.2);
+    let sw = (side / 14.0 * 1.25).clamp(1.0, 1.8);
     let stroke = Stroke::new(sw, color);
 
     match icon {
@@ -394,19 +394,10 @@ pub fn draw_icon(ui: &mut egui::Ui, icon: Icon, size: f32, color: Color32) -> eg
 }
 
 pub fn icon_badge(ui: &mut egui::Ui, icon: Icon, color: Color32, box_size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(box_size), Sense::hover());
+    let icon_sz = (box_size * 0.6).clamp(13.0, 18.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(icon_sz), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let p = ui.painter();
-        let bg = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 28);
-        let stroke = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 64);
-        p.rect(
-            rect,
-            CornerRadius::same(8),
-            bg,
-            Stroke::new(1.0, stroke),
-            egui::StrokeKind::Inside,
-        );
-        paint_icon(p, rect.shrink(box_size * 0.22), icon, color);
+        paint_icon(ui.painter(), rect, icon, color);
     }
 }
 
@@ -419,20 +410,19 @@ pub fn icon_label_button(
 ) -> egui::Response {
     let icon_sz = 14.0;
     let gap = if label.is_empty() { 0.0 } else { 6.0 };
-    let font = egui::FontId::proportional(13.0);
+    let font = egui::FontId::proportional(14.0);
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
-        font,
+        font.clone(),
         if primary {
             Color32::WHITE
         } else {
             palette.text_primary
         },
     );
-    let pad_x = 12.0;
-    let pad_y = 6.0;
+    let pad_x = if label.is_empty() { 9.0 } else { 15.0 };
     let w = pad_x * 2.0 + icon_sz + gap + galley.size().x;
-    let h = (galley.size().y.max(icon_sz) + pad_y * 2.0).max(30.0);
+    let h = 32.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -440,30 +430,25 @@ pub fn icon_label_button(
     if ui.is_rect_visible(rect) {
         let hovered = resp.hovered();
         let (fill, border, fg) = if primary {
+            let col = if hovered {
+                palette.primary_hover
+            } else {
+                palette.primary
+            };
+            (col, col, Color32::WHITE)
+        } else {
             (
+                palette.bg_card,
                 if hovered {
                     palette.primary_hover
                 } else {
-                    palette.primary
-                },
-                palette.primary,
-                Color32::WHITE,
-            )
-        } else {
-            (
-                if hovered {
-                    palette.bg_card_hover
-                } else if palette.is_dark {
-                    palette.bg_block
-                } else {
-                    palette.bg_card
+                    palette.border_control
                 },
                 if hovered {
-                    palette.primary_border
+                    palette.primary_hover
                 } else {
-                    palette.border
+                    palette.text_primary
                 },
-                palette.text_primary,
             )
         };
         ui.painter().rect(
@@ -479,9 +464,7 @@ pub fn icon_label_button(
         );
         paint_icon(ui.painter(), icon_rect, icon, fg);
         if !label.is_empty() {
-            let text_galley = ui
-                .painter()
-                .layout_no_wrap(label.to_string(), egui::FontId::proportional(13.0), fg);
+            let text_galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
             ui.painter().galley(
                 pos2(
                     icon_rect.max.x + gap,
