@@ -184,11 +184,28 @@ impl AboutViewState {
         Frame::new()
             .fill(pal.bg_card)
             .stroke(Stroke::new(1.0, pal.border))
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(12))
             .shadow(Shadow::NONE)
             .inner_margin(Margin::symmetric(24, 36))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
+                let glow_clip = ui.max_rect().expand2(vec2(24.0, 36.0));
+                if ui.is_rect_visible(glow_clip) {
+                    let gp = ui.painter().with_clip_rect(glow_clip);
+                    let c = pos2(glow_clip.max.x - 64.0, glow_clip.min.y + 24.0);
+                    for (rad, alpha) in [(168.0, 4u8), (118.0, 6), (72.0, 8)] {
+                        gp.circle_filled(
+                            c,
+                            rad,
+                            Color32::from_rgba_unmultiplied(
+                                pal.primary.r(),
+                                pal.primary.g(),
+                                pal.primary.b(),
+                                if pal.is_dark { alpha + 4 } else { alpha },
+                            ),
+                        );
+                    }
+                }
                 ui.vertical_centered(|ui| {
                     if let Some(ref tex) = self.logo_tex {
                         ui.add(
@@ -957,57 +974,75 @@ fn path_row(
     reveal_file: bool,
 ) {
     let text = path.to_string_lossy().into_owned();
-    ui.horizontal_wrapped(|ui| {
+    ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add_sized(
-            [86.0, 24.0],
-            egui::Label::new(RichText::new(label).size(13.0).color(pal.text_muted)),
+        ui.allocate_ui_with_layout(
+            Vec2::new(88.0, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(RichText::new(label).size(13.0).color(pal.text_muted));
+            },
         );
-        ui.label(
-            RichText::new(&text)
-                .monospace()
-                .size(12.0)
-                .color(pal.text_primary),
+        let btns_reserve = 170.0;
+        let path_w = (ui.available_width() - btns_reserve).max(120.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(path_w, 24.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&text)
+                            .monospace()
+                            .size(12.0)
+                            .color(pal.text_primary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&text);
+            },
         );
-        if ant_button(
-            ui,
-            pal,
-            if reveal_file { "定位文件" } else { "打开目录" },
-            BtnKind::Default,
-            BtnSize::Small,
-            Some(Icon::Folder),
-        )
-        .clicked()
-        {
-            if reveal_file && path.exists() {
-                reveal_exported(path);
-            } else {
-                let dir = if reveal_file {
-                    path.parent().unwrap_or(path)
-                } else {
-                    path
-                };
-                let _ = std::fs::create_dir_all(dir);
-                if let Err(e) = open::that_detached(dir) {
-                    toast("error", format!("打开失败：{e}"));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            if ant_button(
+                ui,
+                pal,
+                "复制",
+                BtnKind::Default,
+                BtnSize::Small,
+                Some(Icon::Copy),
+            )
+            .clicked()
+            {
+                match copy_to_clipboard(&text) {
+                    Ok(()) => toast("success", "路径已复制"),
+                    Err(e) => toast("error", e),
                 }
             }
-        }
-        if ant_button(
-            ui,
-            pal,
-            "复制",
-            BtnKind::Default,
-            BtnSize::Small,
-            Some(Icon::Copy),
-        )
-        .clicked()
-        {
-            match copy_to_clipboard(&text) {
-                Ok(()) => toast("success", "路径已复制"),
-                Err(e) => toast("error", e),
+            if ant_button(
+                ui,
+                pal,
+                if reveal_file { "定位文件" } else { "打开目录" },
+                BtnKind::Default,
+                BtnSize::Small,
+                Some(Icon::Folder),
+            )
+            .clicked()
+            {
+                if reveal_file && path.exists() {
+                    reveal_exported(path);
+                } else {
+                    let dir = if reveal_file {
+                        path.parent().unwrap_or(path)
+                    } else {
+                        path
+                    };
+                    let _ = std::fs::create_dir_all(dir);
+                    if let Err(e) = open::that_detached(dir) {
+                        toast("error", format!("打开失败：{e}"));
+                    }
+                }
             }
-        }
+        });
     });
     ui.add_space(4.0);
 }

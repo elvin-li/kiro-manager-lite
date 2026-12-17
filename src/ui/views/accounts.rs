@@ -37,14 +37,17 @@ use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::transfer::{build_export_content, default_export_fields, ExportFormat};
 use crate::ui::views::context::{AccountModalRequest, UiAction, UiShared};
 use crate::ui::widgets::{
-    ant_button, ant_switch_sized, ant_tag, chip_toggle, hover_shadow, modal_window, quota_bar,
-    section_card, side_drawer, strong, BtnKind, BtnSize,
+    ant_button, ant_checkbox, ant_checkbox_indeterminate, ant_percent_text,
+    ant_privacy_button_group, ant_search_scope_input, ant_segmented_bar, ant_select_btn,
+    ant_switch_sized, ant_tag, ant_tag_borderless_icon, ant_tag_width, ant_vertical_divider,
+    chip_toggle, hover_shadow, modal_window, quota_bar, section_card, side_drawer, strong,
+    BtnKind, BtnSize,
 };
 use crate::utils::now_ms;
 use chrono::{Local, NaiveDate, TimeZone};
 use egui::{
-    pos2, Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Rect, RichText, Sense,
-    Shadow, Stroke, Vec2,
+    Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText, Sense, Shadow,
+    Stroke, Vec2,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -376,15 +379,6 @@ fn token_life_compact(expires_at: i64) -> (String, bool) {
     }
 }
 
-fn measure_tag_width(ui: &egui::Ui, text: &str, has_icon: bool) -> f32 {
-    let font = FontId::proportional(12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), font, Color32::WHITE);
-    let icon_extra = if has_icon { 14.0 } else { 0.0 };
-    (galley.size().x + 14.0 + icon_extra).max(20.0)
-}
-
 fn soft_tag(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -393,47 +387,7 @@ fn soft_tag(
     trailing_icon: Option<Icon>,
     clickable: bool,
 ) -> egui::Response {
-    let (bg, _border, fg) = p.tag(color);
-    let font = FontId::proportional(12.0);
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let icon_sz = 11.0;
-    let icon_gap = if trailing_icon.is_some() { 4.0 } else { 0.0 };
-    let extra_w = if trailing_icon.is_some() {
-        icon_gap + icon_sz
-    } else {
-        0.0
-    };
-    let w = (galley.size().x + 14.0 + extra_w).max(20.0);
-    let h = 22.0;
-    let sense = if clickable { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
-    if clickable && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    if ui.is_rect_visible(rect) {
-        let fill = if clickable && resp.hovered() {
-            Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), bg.a().saturating_sub(20).max(180))
-        } else {
-            bg
-        };
-        let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(6), fill);
-        let content_w = galley.size().x + extra_w;
-        let start_x = rect.center().x - content_w * 0.5;
-        painter.galley(
-            pos2(start_x, rect.center().y - galley.size().y * 0.5),
-            galley,
-            fg,
-        );
-        if let Some(ic) = trailing_icon {
-            let ir = Rect::from_min_size(
-                pos2(start_x + content_w - icon_sz, rect.center().y - icon_sz * 0.5),
-                Vec2::splat(icon_sz),
-            );
-            paint_icon(painter, ir, ic, fg);
-        }
-    }
-    resp
+    ant_tag_borderless_icon(ui, p, text, color, None, trailing_icon, clickable)
 }
 
 fn compact_icon_btn(
@@ -527,35 +481,6 @@ fn ant_descriptions_row(
                 });
             });
         });
-}
-
-pub(crate) fn render_segmented_bar(
-    ui: &mut egui::Ui,
-    palette: &ThemePalette,
-    percent_0_to_100: f64,
-    segments: usize,
-    height: f32,
-    fill_color: Color32,
-) {
-    let w = ui.available_width().max(80.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, height), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    let count = segments.max(4);
-    let gap = 2.0;
-    let seg_w = ((rect.width() - gap * (count as f32 - 1.0)) / count as f32).max(2.0);
-    let ratio = (percent_0_to_100 / 100.0).clamp(0.0, 1.0);
-    let filled = (ratio * count as f64).round() as usize;
-
-    for i in 0..count {
-        let x = rect.left() + i as f32 * (seg_w + gap);
-        let seg_rect = egui::Rect::from_min_size(egui::pos2(x, rect.top()), Vec2::new(seg_w, height));
-        let col = if i < filled {
-            fill_color
-        } else {
-            palette.bar_off
-        };
-        painter.rect_filled(seg_rect, CornerRadius::same(2), col);
-    }
 }
 
 pub(crate) fn is_expiring_sub(acc: &Account) -> bool {
@@ -2653,7 +2578,7 @@ impl AccountsViewState {
             } else {
                 BtnKind::Primary
             };
-            if ant_button(ui, p, "", q_kind, BtnSize::Middle, Some(Icon::Search))
+            if ant_button(ui, p, "", q_kind, BtnSize::Middle, Some(Icon::FileSearch))
                 .on_hover_text("批量查询")
                 .clicked()
             {
@@ -2662,33 +2587,29 @@ impl AccountsViewState {
                 )));
             }
 
-            egui::ComboBox::from_id_salt(Id::NULL.with("acc_search_scope"))
-                .selected_text(self.filter.search_scope.label())
-                .width(88.0)
-                .show_ui(ui, |ui| {
-                    for scope in [
-                        SearchScope::All,
-                        SearchScope::Email,
-                        SearchScope::Nickname,
-                        SearchScope::Note,
-                    ] {
-                        ui.selectable_value(&mut self.filter.search_scope, scope, scope.label());
-                    }
-                });
-
-            let search_w = (avail_w * 0.28).clamp(180.0, 320.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter.search)
-                    .desired_width(search_w)
-                    .hint_text(self.filter.search_scope.hint()),
-            );
-
-            if !self.filter.search.is_empty()
-                && ant_button(ui, p, "×", BtnKind::Text, BtnSize::Small, None)
-                    .on_hover_text("清空搜索")
-                    .clicked()
-            {
-                self.filter.search.clear();
+            const SCOPES: [SearchScope; 4] = [
+                SearchScope::All,
+                SearchScope::Email,
+                SearchScope::Nickname,
+                SearchScope::Note,
+            ];
+            let scope_labels: Vec<&str> = SCOPES.iter().map(|s| s.label()).collect();
+            let mut scope_idx = SCOPES
+                .iter()
+                .position(|&s| s == self.filter.search_scope)
+                .unwrap_or(0);
+            let search_w = (avail_w * 0.36).clamp(260.0, 420.0);
+            if ant_search_scope_input(
+                ui,
+                p,
+                "acc_search_scope",
+                &mut scope_idx,
+                &scope_labels,
+                &mut self.filter.search,
+                self.filter.search_scope.hint(),
+                search_w,
+            ) {
+                self.filter.search_scope = SCOPES[scope_idx];
             }
 
             if !self.filter.queries.is_empty() {
@@ -2723,20 +2644,21 @@ impl AccountsViewState {
                     &export_lbl,
                     BtnKind::Default,
                     BtnSize::Middle,
-                    Some(Icon::ExternalLink),
+                    Some(Icon::Upload),
                 )
                 .clicked()
                 {
                     shared.push(UiAction::OpenAccountModal(AccountModalRequest::Export(export_ids)));
                 }
 
-                let import_resp = ant_button(
+                let import_resp = ant_select_btn(
                     ui,
                     p,
-                    "导入 ▾",
-                    BtnKind::Default,
+                    "导入",
+                    None,
                     BtnSize::Middle,
                     Some(Icon::Download),
+                    false,
                 );
                 egui::Popup::menu(&import_resp)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -2898,15 +2820,22 @@ impl AccountsViewState {
             );
         }
 
-        let all_selected = !visible_ids.is_empty()
-            && visible_ids.iter().all(|id| self.selected_ids.contains(id));
+        let sel_vis_count = visible_ids
+            .iter()
+            .filter(|id| self.selected_ids.contains(*id))
+            .count();
+        let all_selected = !visible_ids.is_empty() && sel_vis_count == visible_ids.len();
+        let some_selected = sel_vis_count > 0 && !all_selected;
         let mut cb_val = all_selected;
-        if ui
-            .add_enabled(
-                !visible_ids.is_empty(),
-                egui::Checkbox::new(&mut cb_val, RichText::new("全选").size(13.0)),
-            )
-            .changed()
+        if ant_checkbox_indeterminate(
+            ui,
+            p,
+            &mut cb_val,
+            some_selected,
+            "全选",
+            !visible_ids.is_empty(),
+        )
+        .changed()
         {
             if cb_val {
                 for id in visible_ids {
@@ -2919,7 +2848,7 @@ impl AccountsViewState {
             }
         }
 
-        ui.separator();
+        ant_vertical_divider(ui, p);
 
         if !self.selected_ids.is_empty() {
             let sel_vec: Vec<String> = self.selected_ids.iter().cloned().collect();
@@ -2957,13 +2886,14 @@ impl AccountsViewState {
                     self.selected_ids.clear();
                 }
             } else {
-                let batch_resp = ant_button(
+                let batch_resp = ant_select_btn(
                     ui,
                     p,
-                    &format!("批量操作（{}个） ▾", sel_vec.len()),
-                    BtnKind::Default,
+                    &format!("批量操作（{}个）", sel_vec.len()),
+                    None,
                     BtnSize::Small,
                     None,
+                    false,
                 );
                 egui::Popup::menu(&batch_resp)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -3000,12 +2930,12 @@ impl AccountsViewState {
 
         // DisplayModeSelect
         let cur_mode = settings.account_display_mode.as_str();
-        let mode_lbl = match cur_mode {
-            "compact" => "紧凑模式 ▾",
-            "list" => "列表模式 ▾",
-            _ => "卡片模式 ▾",
+        let (mode_lbl, mode_ic) = match cur_mode {
+            "compact" => ("紧凑模式", Icon::CompactGrid),
+            "list" => ("列表模式", Icon::List),
+            _ => ("卡片模式", Icon::Appstore),
         };
-        let mode_resp = ant_button(ui, p, mode_lbl, BtnKind::Default, BtnSize::Small, None);
+        let mode_resp = ant_select_btn(ui, p, mode_lbl, None, BtnSize::Small, Some(mode_ic), false);
         egui::Popup::menu(&mode_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -3021,46 +2951,24 @@ impl AccountsViewState {
                 }
             });
 
-        // PrivacyToggleButton (settings gear + main toggle tightly paired)
-        let priv_kind = if settings.privacy_mode {
-            BtnKind::Primary
-        } else {
-            BtnKind::Default
-        };
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if ant_button(
-                ui,
-                p,
-                "",
-                if self.privacy_panel_open {
-                    BtnKind::Primary
-                } else {
-                    priv_kind
-                },
-                BtnSize::Small,
-                Some(Icon::Settings),
-            )
-            .on_hover_text("设置打码内容")
-            .clicked()
-            {
-                self.privacy_panel_open = !self.privacy_panel_open;
-                if self.privacy_panel_open {
-                    self.filter_panel_open = false;
-                    self.group_panel_open = false;
-                }
+        // PrivacyToggleButton (joined small button group)
+        let (priv_toggle, priv_gear) = ant_privacy_button_group(
+            ui,
+            p,
+            settings.privacy_mode,
+            self.privacy_panel_open,
+            avail_w < 1080.0,
+        );
+        if priv_toggle {
+            set_settings(json!({ "privacyMode": !settings.privacy_mode }));
+        }
+        if priv_gear {
+            self.privacy_panel_open = !self.privacy_panel_open;
+            if self.privacy_panel_open {
+                self.filter_panel_open = false;
+                self.group_panel_open = false;
             }
-            let priv_lbl = if avail_w < 1080.0 {
-                if settings.privacy_mode { "隐私中" } else { "隐私" }
-            } else if settings.privacy_mode {
-                "隐私打码中"
-            } else {
-                "隐私打码"
-            };
-            if ant_button(ui, p, priv_lbl, priv_kind, BtnSize::Small, Some(Icon::Shield)).clicked() {
-                set_settings(json!({ "privacyMode": !settings.privacy_mode }));
-            }
-        });
+        }
 
         // Refresh dropdown
         if !self.filter.trash_view {
@@ -3074,17 +2982,18 @@ impl AccountsViewState {
             {
                 "正在刷新…".to_string()
             } else if avail_w < 1140.0 {
-                format!("刷新用量/密钥{suffix} ▾")
+                format!("刷新用量/密钥{suffix}")
             } else {
-                format!("刷新密钥/用量/积分{suffix} ▾")
+                format!("刷新密钥/用量/积分{suffix}")
             };
-            let ref_resp = ant_button(
+            let ref_resp = ant_select_btn(
                 ui,
                 p,
                 &ref_lbl,
-                BtnKind::Default,
+                None,
                 BtnSize::Small,
                 Some(Icon::Refresh),
+                false,
             );
             egui::Popup::menu(&ref_resp)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -3121,15 +3030,16 @@ impl AccountsViewState {
                 });
         }
 
-        ui.separator();
+        ant_vertical_divider(ui, p);
 
         // Sort menu
-        let sort_lbl = format!(
-            "{}{} ▾",
-            self.sort_key.label(),
-            self.sort_dir.dir_label()
-        );
-        let sort_resp = ant_button(ui, p, &sort_lbl, BtnKind::Default, BtnSize::Small, None);
+        let sort_lbl = format!("{}{}", self.sort_key.label(), self.sort_dir.dir_label());
+        let sort_ic = if self.sort_dir == SortDir::Asc {
+            Icon::SortAsc
+        } else {
+            Icon::SortDesc
+        };
+        let sort_resp = ant_select_btn(ui, p, &sort_lbl, None, BtnSize::Small, Some(sort_ic), false);
         egui::Popup::menu(&sort_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -3148,7 +3058,7 @@ impl AccountsViewState {
         } else {
             BtnKind::Default
         };
-        if ant_button(ui, p, &group_lbl, group_kind, BtnSize::Small, Some(Icon::Folder)).clicked()
+        if ant_button(ui, p, &group_lbl, group_kind, BtnSize::Small, Some(Icon::Appstore)).clicked()
         {
             self.group_panel_open = !self.group_panel_open;
             if self.group_panel_open {
@@ -3169,7 +3079,7 @@ impl AccountsViewState {
         } else {
             BtnKind::Default
         };
-        if ant_button(ui, p, &filter_lbl, filter_kind, BtnSize::Small, Some(Icon::Sliders))
+        if ant_button(ui, p, &filter_lbl, filter_kind, BtnSize::Small, Some(Icon::Filter))
             .clicked()
         {
             self.filter_panel_open = !self.filter_panel_open;
@@ -3192,7 +3102,7 @@ impl AccountsViewState {
         let fc = self.filter.active_filter_count();
         let filter_lbl = if fc > 0 { format!("筛选 ({fc})") } else { "筛选".to_string() };
         let filter_kind = if self.filter_panel_open || fc > 0 { BtnKind::Primary } else { BtnKind::Default };
-        if ant_button(ui, p, &filter_lbl, filter_kind, BtnSize::Small, Some(Icon::Sliders)).clicked() {
+        if ant_button(ui, p, &filter_lbl, filter_kind, BtnSize::Small, Some(Icon::Filter)).clicked() {
             self.filter_panel_open = !self.filter_panel_open;
             if self.filter_panel_open {
                 self.group_panel_open = false;
@@ -3203,7 +3113,7 @@ impl AccountsViewState {
         let gc = self.filter.group_ids.len();
         let group_lbl = if gc > 0 { format!("分组 ({gc})") } else { "分组".to_string() };
         let group_kind = if self.group_panel_open || gc > 0 { BtnKind::Primary } else { BtnKind::Default };
-        if ant_button(ui, p, &group_lbl, group_kind, BtnSize::Small, Some(Icon::Folder)).clicked() {
+        if ant_button(ui, p, &group_lbl, group_kind, BtnSize::Small, Some(Icon::Appstore)).clicked() {
             self.group_panel_open = !self.group_panel_open;
             if self.group_panel_open {
                 self.filter_panel_open = false;
@@ -3211,22 +3121,29 @@ impl AccountsViewState {
             }
         }
 
-        let sort_lbl = format!("{}{} ▾", self.sort_key.label(), self.sort_dir.dir_label());
-        let sort_resp = ant_button(ui, p, &sort_lbl, BtnKind::Default, BtnSize::Small, None);
+        let sort_lbl = format!("{}{}", self.sort_key.label(), self.sort_dir.dir_label());
+        let sort_ic = if self.sort_dir == SortDir::Asc {
+            Icon::SortAsc
+        } else {
+            Icon::SortDesc
+        };
+        let sort_resp = ant_select_btn(ui, p, &sort_lbl, None, BtnSize::Small, Some(sort_ic), false);
         egui::Popup::menu(&sort_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
                 self.render_sort_menu_items(ui);
             });
 
+        ant_vertical_divider(ui, p);
+
         if !self.filter.trash_view {
             let suffix = if self.selected_ids.is_empty() { String::new() } else { format!("（{}个）", self.selected_ids.len()) };
             let ref_lbl = if self.scheduler_snap.key_task.running || self.scheduler_snap.usage_task.running {
                 "正在刷新…".to_string()
             } else {
-                format!("刷新密钥/用量/积分{suffix} ▾")
+                format!("刷新密钥/用量/积分{suffix}")
             };
-            let ref_resp = ant_button(ui, p, &ref_lbl, BtnKind::Default, BtnSize::Small, Some(Icon::Refresh));
+            let ref_resp = ant_select_btn(ui, p, &ref_lbl, None, BtnSize::Small, Some(Icon::Refresh), false);
             egui::Popup::menu(&ref_resp)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
@@ -3250,12 +3167,17 @@ impl AccountsViewState {
                 });
         }
 
-        let priv_kind = if settings.privacy_mode { BtnKind::Primary } else { BtnKind::Default };
-        let priv_lbl = if settings.privacy_mode { "隐私打码中" } else { "隐私打码" };
-        if ant_button(ui, p, priv_lbl, priv_kind, BtnSize::Small, Some(Icon::Shield)).clicked() {
+        let (priv_toggle, priv_gear) = ant_privacy_button_group(
+            ui,
+            p,
+            settings.privacy_mode,
+            self.privacy_panel_open,
+            false,
+        );
+        if priv_toggle {
             set_settings(json!({ "privacyMode": !settings.privacy_mode }));
         }
-        if ant_button(ui, p, "", if self.privacy_panel_open { BtnKind::Primary } else { priv_kind }, BtnSize::Small, Some(Icon::Settings)).clicked() {
+        if priv_gear {
             self.privacy_panel_open = !self.privacy_panel_open;
             if self.privacy_panel_open {
                 self.filter_panel_open = false;
@@ -3264,12 +3186,12 @@ impl AccountsViewState {
         }
 
         let cur_mode = settings.account_display_mode.as_str();
-        let mode_lbl = match cur_mode {
-            "compact" => "卡片紧凑模式 ▾",
-            "list" => "列表模式 ▾",
-            _ => "卡片模式 ▾",
+        let (mode_lbl, mode_ic) = match cur_mode {
+            "compact" => ("紧凑模式", Icon::CompactGrid),
+            "list" => ("列表模式", Icon::List),
+            _ => ("卡片模式", Icon::Appstore),
         };
-        let mode_resp = ant_button(ui, p, mode_lbl, BtnKind::Default, BtnSize::Small, None);
+        let mode_resp = ant_select_btn(ui, p, mode_lbl, None, BtnSize::Small, Some(mode_ic), false);
         egui::Popup::menu(&mode_resp)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
@@ -3299,7 +3221,7 @@ impl AccountsViewState {
                     self.selected_ids.clear();
                 }
             } else {
-                let batch_resp = ant_button(ui, p, &format!("批量操作（{}个） ▾", sel_vec.len()), BtnKind::Default, BtnSize::Small, None);
+                let batch_resp = ant_select_btn(ui, p, &format!("批量操作（{}个）", sel_vec.len()), None, BtnSize::Small, None, false);
                 egui::Popup::menu(&batch_resp)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
@@ -3320,12 +3242,24 @@ impl AccountsViewState {
             }
         }
 
-        let all_selected = !visible_ids.is_empty()
-            && visible_ids.iter().all(|id| self.selected_ids.contains(id));
+        ant_vertical_divider(ui, p);
+
+        let sel_vis_count = visible_ids
+            .iter()
+            .filter(|id| self.selected_ids.contains(*id))
+            .count();
+        let all_selected = !visible_ids.is_empty() && sel_vis_count == visible_ids.len();
+        let some_selected = sel_vis_count > 0 && !all_selected;
         let mut cb_val = all_selected;
-        if ui
-            .add_enabled(!visible_ids.is_empty(), egui::Checkbox::new(&mut cb_val, RichText::new("全选").size(13.0)))
-            .changed()
+        if ant_checkbox_indeterminate(
+            ui,
+            p,
+            &mut cb_val,
+            some_selected,
+            "全选",
+            !visible_ids.is_empty(),
+        )
+        .changed()
         {
             if cb_val {
                 for id in visible_ids {
@@ -3719,7 +3653,7 @@ impl AccountsViewState {
                 if row_top > vis_bottom || row_top + est_h < vis_top {
                     ui.allocate_space(Vec2::new(ui.available_width().max(1.0), est_h));
                 } else {
-                    self.render_account_row_or_card(
+                    let _ = self.render_account_row_or_card(
                         ui,
                         shared,
                         settings,
@@ -3729,6 +3663,7 @@ impl AccountsViewState {
                         shift_held,
                         now,
                         "list",
+                        0.0,
                     );
                     let measured = ui.cursor().top() - row_top;
                     if acc.last_error.as_deref().is_none_or(|s| s.trim().is_empty())
@@ -3740,7 +3675,7 @@ impl AccountsViewState {
                 ui.add_space(8.0);
             }
             if !self.filter.trash_view {
-                self.render_add_card(ui, shared, true);
+                self.render_add_card(ui, shared, true, 0.0);
             }
             if !self.filter.trash_view && filtered.is_empty() {
                 ui.add_space(10.0);
@@ -3769,22 +3704,48 @@ impl AccountsViewState {
             } else {
                 let mut clean_row = false;
                 let mut has_error = false;
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    if idx < filtered.len() {
+                        clean_row = true;
+                        if filtered[idx]
+                            .last_error
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            has_error = true;
+                        }
+                    }
+                }
+                let foot_extra = if mode != "compact" { 48.0 } else { 44.0 };
+                let row_h_id = ui.make_persistent_id((
+                    "acc_row_body_h",
+                    mode,
+                    r,
+                    cols,
+                    (col_w / 12.0).round() as i32,
+                ));
+                let row_body_min_h: f32 = ui.data(|d| d.get_temp(row_h_id)).unwrap_or(0.0);
+                let add_card_min_h = if row_body_min_h > 0.0 {
+                    row_body_min_h + foot_extra
+                } else if mode == "compact" {
+                    174.0
+                } else {
+                    246.0
+                };
+                let mut row_max_body_h = 0.0f32;
                 let row_resp = ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for c in 0..cols {
                         let idx = r * cols + c;
                         if idx < filtered.len() {
                             let acc = filtered[idx];
-                            clean_row = true;
-                            if acc.last_error.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                                has_error = true;
-                            }
                             ui.allocate_ui_with_layout(
                                 Vec2::new(col_w, 0.0),
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_width(col_w);
-                                    self.render_account_row_or_card(
+                                    let bh = self.render_account_row_or_card(
                                         ui,
                                         shared,
                                         settings,
@@ -3794,7 +3755,9 @@ impl AccountsViewState {
                                         shift_held,
                                         now,
                                         mode,
+                                        row_body_min_h,
                                     );
+                                    row_max_body_h = row_max_body_h.max(bh);
                                 },
                             );
                         } else if idx == filtered.len() && !self.filter.trash_view {
@@ -3803,12 +3766,15 @@ impl AccountsViewState {
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_width(col_w);
-                                    self.render_add_card(ui, shared, false);
+                                    self.render_add_card(ui, shared, false, add_card_min_h);
                                 },
                             );
                         }
                     }
                 });
+                if row_max_body_h > 0.0 {
+                    ui.data_mut(|d| d.insert_temp(row_h_id, row_max_body_h));
+                }
                 let measured = row_resp.response.rect.height();
                 if clean_row && !has_error && measured > 100.0 {
                     self.cached_row_height = measured;
@@ -3837,7 +3803,8 @@ impl AccountsViewState {
         shift_held: bool,
         _now: i64,
         mode: &str,
-    ) {
+        row_body_min_h: f32,
+    ) -> f32 {
         let p = shared.palette;
         let is_selected = self.selected_ids.contains(&acc.id);
         let busy = self.actions.busy_ids.contains(&acc.id);
@@ -3871,18 +3838,20 @@ impl AccountsViewState {
         let margin = if mode == "list" {
             Margin::symmetric(14, 10)
         } else if mode == "compact" {
-            Margin { left: 14, right: 14, top: 11, bottom: 8 }
+            Margin { left: 15, right: 15, top: 13, bottom: 9 }
         } else {
-            Margin { left: 14, right: 14, top: 12, bottom: 9 }
+            Margin { left: 15, right: 15, top: 13, bottom: 9 }
         };
 
+        let mut body_h = 0.0f32;
         let card_frame = Frame::new()
             .fill(p.bg_card)
             .stroke(Stroke::new(stroke_w, border_col))
-            .corner_radius(CornerRadius::same(12))
+            .corner_radius(CornerRadius::same(14))
             .shadow(shadow)
             .inner_margin(margin)
             .show(ui, |ui| {
+                let content_top = ui.cursor().top();
                 let (st_text, _) = status_badge(&acc.status);
                 let (sub_text, _) =
                     subscription_badge(&acc.subscription.sub_type, acc.subscription.title.as_deref());
@@ -3987,7 +3956,7 @@ impl AccountsViewState {
                 }
 
                 // Card & Compact modes
-                ui.spacing_mut().item_spacing.y = if mode == "compact" { 6.0 } else { 8.0 };
+                ui.spacing_mut().item_spacing.y = if mode == "compact" { 7.0 } else { 9.0 };
 
                 child_interacted |= self.render_card_head(
                     ui,
@@ -4036,6 +4005,11 @@ impl AccountsViewState {
 
                 if let Some(err) = acc.last_error.as_deref().filter(|s| !s.trim().is_empty()) {
                     render_card_error_line(ui, p, err);
+                }
+
+                body_h = (ui.cursor().top() - content_top).max(0.0);
+                if row_body_min_h > body_h {
+                    ui.add_space(row_body_min_h - body_h);
                 }
 
                 child_interacted |= self.render_card_foot(
@@ -4203,6 +4177,7 @@ impl AccountsViewState {
                 }
             }
         });
+        body_h
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4223,28 +4198,28 @@ impl AccountsViewState {
     ) -> bool {
         let mut interacted = false;
         let inner_w = ui.available_width();
-        let st_w = measure_tag_width(ui, st_text, false);
+        let st_w = ant_tag_width(ui, st_text, false);
         let ide_w = if acc.is_active {
-            measure_tag_width(ui, "IDE 使用中", false) + 5.0
+            ant_tag_width(ui, "IDE 使用中", false) + 4.0
         } else {
             0.0
         };
         let cli_w = if acc.is_active_cli == Some(true) {
-            measure_tag_width(ui, "CLI 使用中", false) + 5.0
+            ant_tag_width(ui, "CLI 使用中", false) + 4.0
         } else {
             0.0
         };
         let spin_w = if busy { 20.0 } else { 0.0 };
         let tags_w = st_w + ide_w + cli_w + spin_w;
-        let cb_w = 20.0;
-        let gaps = 16.0;
+        let cb_w = 16.0;
+        let gaps = 18.0;
         let id_w = (inner_w - cb_w - tags_w - gaps).max(48.0);
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
 
             let mut checked = is_selected;
-            let cb_resp = ui.checkbox(&mut checked, "");
+            let cb_resp = ant_checkbox(ui, p, &mut checked, "");
             if cb_resp.changed() {
                 self.handle_selection_click(&acc.id, checked, shift_held, visible_ids);
                 interacted = true;
@@ -4386,7 +4361,7 @@ impl AccountsViewState {
                         delete_or_trash_accounts(&[acc.id.clone()], false);
                     }
                 }
-                if compact_icon_btn(ui, p, Icon::Sliders, None, "编辑", !busy).clicked() {
+                if compact_icon_btn(ui, p, Icon::Edit, None, "编辑", !busy).clicked() {
                     interacted = true;
                     shared.push(UiAction::OpenAccountModal(AccountModalRequest::Edit(acc.id.clone())));
                 }
@@ -4428,7 +4403,7 @@ impl AccountsViewState {
                 let login_resp = compact_icon_btn(
                     ui,
                     p,
-                    Icon::ExternalLink,
+                    Icon::Login,
                     login_tint,
                     "登录 / 退出登录",
                     !busy,
@@ -4470,11 +4445,17 @@ impl AccountsViewState {
         interacted
     }
 
-    fn render_add_card(&self, ui: &mut egui::Ui, shared: &mut UiShared<'_>, list_mode: bool) {
+    fn render_add_card(
+        &self,
+        ui: &mut egui::Ui,
+        shared: &mut UiShared<'_>,
+        list_mode: bool,
+        min_h: f32,
+    ) {
         let p = shared.palette;
         let add_id = ui.make_persistent_id("acc_add_card");
         let hovered = ui.ctx().read_response(add_id).is_some_and(|r| r.hovered());
-        let border_col = if hovered { p.primary } else { p.border };
+        let border_col = if hovered { p.primary } else { p.border_control };
         let shadow = if hovered && !list_mode {
             hover_shadow(p)
         } else {
@@ -4484,11 +4465,14 @@ impl AccountsViewState {
         let frame_resp = Frame::new()
             .fill(p.bg_card)
             .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(14))
             .shadow(shadow)
             .inner_margin(Margin::same(if list_mode { 10 } else { 20 }))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if !list_mode && min_h > 40.0 {
+                    ui.set_min_height((min_h - 40.0).max(80.0));
+                }
                 if list_mode {
                     ui.horizontal(|ui| {
                         ui.add_space((ui.available_width() * 0.5 - 80.0).max(0.0));
@@ -4498,14 +4482,18 @@ impl AccountsViewState {
                         ui.label(RichText::new("在线登录或粘贴凭证").size(12.0).color(p.text_muted));
                     });
                 } else {
+                    let vpad = if min_h > 100.0 {
+                        ((min_h - 40.0 - 66.0) * 0.5).max(16.0)
+                    } else {
+                        42.0
+                    };
                     ui.vertical_centered(|ui| {
-                        ui.add_space(46.0);
+                        ui.add_space(vpad);
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                         paint_icon(ui.painter(), ir, Icon::Plus, p.primary);
                         ui.add_space(6.0);
                         ui.label(strong("添加账号", 15.0).color(p.text_primary));
                         ui.label(RichText::new("在线登录或粘贴凭证").size(12.0).color(p.text_muted));
-                        ui.add_space(46.0);
                     });
                 }
             });
@@ -4652,76 +4640,85 @@ fn render_card_usage_block(
 
     let frame = Frame::new()
         .fill(bg)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(
-            10,
+            11,
             if mode == "list" {
-                6
-            } else if mode == "compact" {
                 7
-            } else {
+            } else if mode == "compact" {
                 8
+            } else {
+                9
             },
         ))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().interact_size.y = 16.0;
-            ui.spacing_mut().item_spacing.y = if mode == "card" { 5.0 } else { 4.0 };
+            ui.spacing_mut().item_spacing.y = if mode == "card" { 5.0 } else { 5.0 };
             let pair = format_credits_pair(
                 Some(acc.usage.current),
                 Some(acc.usage.limit),
                 precision,
                 false,
             );
+            let ratio_0_1 = (raw_pct / 100.0).clamp(0.0, 1.0);
             if mode == "card" {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new("使用量").size(12.0).color(p.text_muted));
                     ui.label(RichText::new(updated_at).size(11.0).color(p.text_muted));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(strong(&format!("{pct_text}%"), 18.0).color(u_col));
+                        ant_percent_text(ui, pct_text, 19.0, 12.0, u_col);
                     });
                 });
-                render_segmented_bar(ui, p, raw_pct, 40, 12.0, u_col);
+                ant_segmented_bar(ui, p, ratio_0_1, 13.0, u_col);
                 ui.horizontal(|ui| {
                     ui.label(strong(&pair, 12.5).color(p.text_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         let reset_d = format_date_str(acc.usage.next_reset_date.as_deref());
                         ui.label(
                             RichText::new(format!("{reset_d} 重置"))
                                 .size(11.5)
                                 .color(p.text_muted),
                         );
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.5), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Calendar, p.text_muted);
                     });
                 });
             } else {
-                let segs = if mode == "list" { 28 } else { 40 };
-                let pct_str = format!("{pct_text}%");
-                let pct_galley = ui.painter().layout_no_wrap(
-                    pct_str.clone(),
-                    FontId::new(15.0, egui::FontFamily::Name("bold".into())),
-                    u_col,
-                );
-                let pct_w = pct_galley.size().x;
+                let pct_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        format!("{pct_text}%"),
+                        FontId::new(16.0, egui::FontFamily::Name("bold".into())),
+                        u_col,
+                    )
+                    .size()
+                    .x
+                    + 4.0;
                 let bar_w = (ui.available_width() - pct_w - 8.0).max(50.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.allocate_ui_with_layout(
-                        Vec2::new(bar_w, 12.0),
+                        Vec2::new(bar_w, 13.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.set_width(bar_w);
-                            render_segmented_bar(ui, p, raw_pct, segs, 11.0, u_col);
+                            ant_segmented_bar(ui, p, ratio_0_1, 13.0, u_col);
                         },
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(strong(&pct_str, 15.0).color(u_col));
+                        ant_percent_text(ui, pct_text, 16.0, 11.5, u_col);
                     });
                 });
                 ui.horizontal(|ui| {
                     ui.label(strong(&pair, 12.0).color(p.text_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(RichText::new(updated_at).size(11.0).color(p.text_muted));
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Clock, p.text_muted);
                     });
                 });
             }

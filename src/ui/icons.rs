@@ -35,6 +35,29 @@ pub enum Icon {
     Clock,
     Sliders,
     Activity,
+    CloudServer,
+    ChevronDown,
+    ChevronUp,
+    Filter,
+    Appstore,
+    CompactGrid,
+    List,
+    SortDesc,
+    SortAsc,
+    Eye,
+    EyeOff,
+    FileSearch,
+    Upload,
+    Calendar,
+    Power,
+    Swap,
+    Edit,
+    Login,
+    TrendUp,
+    BarChart,
+    CheckCircleFilled,
+    ExclamationCircleFilled,
+    InfoCircleFilled,
 }
 
 /// 在指定矩形内绘制居中矢量图标
@@ -108,9 +131,23 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             ));
         }
         Icon::Wrench => {
-            painter.line_segment([pt(0.22, 0.78), pt(0.58, 0.42)], Stroke::new(sw * 1.15, color));
-            painter.circle_stroke(pt(0.68, 0.32), s * 0.16, stroke);
-            painter.circle_filled(pt(0.22, 0.78), sw * 0.75, color);
+            // Ant ToolOutlined: angled handle + open-jaw wrench head
+            painter.line_segment([pt(0.18, 0.82), pt(0.56, 0.44)], Stroke::new(sw * 1.25, color));
+            painter.add(Shape::line(
+                vec![
+                    pt(0.54, 0.46),
+                    pt(0.46, 0.30),
+                    pt(0.56, 0.16),
+                    pt(0.68, 0.22),
+                    pt(0.62, 0.34),
+                    pt(0.70, 0.40),
+                    pt(0.82, 0.32),
+                    pt(0.86, 0.46),
+                    pt(0.72, 0.56),
+                    pt(0.56, 0.48),
+                ],
+                stroke,
+            ));
         }
         Icon::FileText => {
             let r = Rect::from_min_max(pt(0.22, 0.14), pt(0.78, 0.86));
@@ -119,24 +156,23 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.line_segment([pt(0.34, 0.52), pt(0.66, 0.52)], stroke);
             painter.line_segment([pt(0.34, 0.68), pt(0.54, 0.68)], stroke);
         }
-        Icon::Settings | Icon::Sliders => {
-            if matches!(icon, Icon::Settings) {
-                painter.circle_stroke(c, s * 0.28, stroke);
-                painter.circle_stroke(c, s * 0.11, stroke);
-                for k in 0..4 {
-                    let a = (k as f32) * std::f32::consts::FRAC_PI_4;
-                    let dx = a.cos() * s * 0.38;
-                    let dy = a.sin() * s * 0.38;
-                    let ix = a.cos() * s * 0.28;
-                    let iy = a.sin() * s * 0.28;
-                    painter.line_segment([c + vec2(ix, iy), c + vec2(dx, dy)], stroke);
-                    painter.line_segment([c - vec2(ix, iy), c - vec2(dx, dy)], stroke);
-                }
-            } else {
-                for (y, x_knob) in [(0.26, 0.36), (0.50, 0.66), (0.74, 0.44)] {
-                    painter.line_segment([pt(0.14, y), pt(0.86, y)], stroke);
-                    painter.circle_filled(pt(x_knob, y), s * 0.08, color);
-                }
+        Icon::Settings => {
+            painter.circle_stroke(c, s * 0.13, stroke);
+            let mut pts = Vec::with_capacity(25);
+            let teeth = 6;
+            let steps = teeth * 4;
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32 * std::f32::consts::TAU;
+                let phase = i % 4;
+                let r = if phase == 0 || phase == 1 { s * 0.40 } else { s * 0.29 };
+                pts.push(c + vec2(t.cos(), t.sin()) * r);
+            }
+            painter.add(Shape::line(pts, stroke));
+        }
+        Icon::Sliders => {
+            for (y, x_knob) in [(0.26, 0.36), (0.50, 0.66), (0.74, 0.44)] {
+                painter.line_segment([pt(0.14, y), pt(0.86, y)], stroke);
+                painter.circle_filled(pt(x_knob, y), s * 0.08, color);
             }
         }
         Icon::Info => {
@@ -154,20 +190,29 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             }
         }
         Icon::Moon => {
-            painter.add(Shape::line(
-                vec![
-                    pt(0.62, 0.18),
-                    pt(0.38, 0.24),
-                    pt(0.24, 0.46),
-                    pt(0.30, 0.70),
-                    pt(0.52, 0.82),
-                    pt(0.78, 0.74),
-                    pt(0.54, 0.66),
-                    pt(0.46, 0.44),
-                    pt(0.62, 0.18),
-                ],
-                stroke,
-            ));
+            // Smooth circular crescent arc
+            let mut pts = Vec::with_capacity(28);
+            let outer_r = s * 0.34;
+            let a0 = -std::f32::consts::FRAC_PI_2 + 0.35;
+            let a1 = std::f32::consts::PI - 0.15;
+            for i in 0..=14 {
+                let t = i as f32 / 14.0;
+                let a = egui::lerp(a0..=a1, t);
+                pts.push(c + vec2(a.cos(), a.sin()) * outer_r);
+            }
+            let ic = c + vec2(s * 0.14, -s * 0.14);
+            let inner_r = s * 0.26;
+            let b0 = std::f32::consts::PI * 0.72;
+            let b1 = -std::f32::consts::FRAC_PI_2 + 0.75;
+            for i in 0..=10 {
+                let t = i as f32 / 10.0;
+                let b = egui::lerp(b0..=b1, t);
+                pts.push(ic + vec2(b.cos(), b.sin()) * inner_r);
+            }
+            if let Some(&first) = pts.first() {
+                pts.push(first);
+            }
+            painter.add(Shape::line(pts, stroke));
         }
         Icon::SidebarCollapse => {
             let box_r = Rect::from_min_max(pt(0.14, 0.18), pt(0.86, 0.82));
@@ -381,6 +426,234 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 ],
                 stroke,
             ));
+        }
+        Icon::CloudServer => {
+            let top = Rect::from_min_max(pt(0.14, 0.18), pt(0.86, 0.46));
+            let bot = Rect::from_min_max(pt(0.14, 0.54), pt(0.86, 0.82));
+            painter.rect_stroke(top, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(bot, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.circle_filled(pt(0.28, 0.32), sw * 0.7, color);
+            painter.circle_filled(pt(0.28, 0.68), sw * 0.7, color);
+            painter.line_segment([pt(0.44, 0.32), pt(0.72, 0.32)], stroke);
+            painter.line_segment([pt(0.44, 0.68), pt(0.72, 0.68)], stroke);
+        }
+        Icon::ChevronDown => {
+            painter.add(Shape::line(
+                vec![pt(0.20, 0.35), pt(0.50, 0.65), pt(0.80, 0.35)],
+                stroke,
+            ));
+        }
+        Icon::ChevronUp => {
+            painter.add(Shape::line(
+                vec![pt(0.20, 0.65), pt(0.50, 0.35), pt(0.80, 0.65)],
+                stroke,
+            ));
+        }
+        Icon::Filter => {
+            painter.add(Shape::line(
+                vec![
+                    pt(0.16, 0.22),
+                    pt(0.84, 0.22),
+                    pt(0.58, 0.54),
+                    pt(0.58, 0.82),
+                    pt(0.42, 0.74),
+                    pt(0.42, 0.54),
+                    pt(0.16, 0.22),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Appstore => {
+            for r in [
+                Rect::from_min_max(pt(0.16, 0.16), pt(0.44, 0.44)),
+                Rect::from_min_max(pt(0.56, 0.16), pt(0.84, 0.44)),
+                Rect::from_min_max(pt(0.16, 0.56), pt(0.44, 0.84)),
+                Rect::from_min_max(pt(0.56, 0.56), pt(0.84, 0.84)),
+            ] {
+                painter.rect_stroke(r, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            }
+        }
+        Icon::CompactGrid => {
+            for (y0, y1) in [(0.16, 0.32), (0.42, 0.58), (0.68, 0.84)] {
+                painter.rect_stroke(
+                    Rect::from_min_max(pt(0.14, y0), pt(0.45, y1)),
+                    CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+                painter.rect_stroke(
+                    Rect::from_min_max(pt(0.55, y0), pt(0.86, y1)),
+                    CornerRadius::same(1),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        Icon::List => {
+            for y in [0.28, 0.50, 0.72] {
+                painter.circle_filled(pt(0.20, y), sw * 0.7, color);
+                painter.line_segment([pt(0.34, y), pt(0.84, y)], stroke);
+            }
+        }
+        Icon::SortDesc => {
+            painter.line_segment([pt(0.16, 0.28), pt(0.54, 0.28)], stroke);
+            painter.line_segment([pt(0.16, 0.50), pt(0.44, 0.50)], stroke);
+            painter.line_segment([pt(0.16, 0.72), pt(0.34, 0.72)], stroke);
+            painter.line_segment([pt(0.72, 0.20), pt(0.72, 0.80)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.58, 0.64), pt(0.72, 0.80), pt(0.86, 0.64)],
+                stroke,
+            ));
+        }
+        Icon::SortAsc => {
+            painter.line_segment([pt(0.16, 0.28), pt(0.34, 0.28)], stroke);
+            painter.line_segment([pt(0.16, 0.50), pt(0.44, 0.50)], stroke);
+            painter.line_segment([pt(0.16, 0.72), pt(0.54, 0.72)], stroke);
+            painter.line_segment([pt(0.72, 0.20), pt(0.72, 0.80)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.58, 0.36), pt(0.72, 0.20), pt(0.86, 0.36)],
+                stroke,
+            ));
+        }
+        Icon::Eye => {
+            painter.add(Shape::line(
+                vec![
+                    pt(0.12, 0.50),
+                    pt(0.28, 0.30),
+                    pt(0.50, 0.24),
+                    pt(0.72, 0.30),
+                    pt(0.88, 0.50),
+                    pt(0.72, 0.70),
+                    pt(0.50, 0.76),
+                    pt(0.28, 0.70),
+                    pt(0.12, 0.50),
+                ],
+                stroke,
+            ));
+            painter.circle_stroke(c, s * 0.13, stroke);
+        }
+        Icon::EyeOff => {
+            painter.add(Shape::line(
+                vec![
+                    pt(0.12, 0.50),
+                    pt(0.28, 0.30),
+                    pt(0.50, 0.24),
+                    pt(0.72, 0.30),
+                    pt(0.88, 0.50),
+                    pt(0.72, 0.70),
+                    pt(0.50, 0.76),
+                    pt(0.28, 0.70),
+                    pt(0.12, 0.50),
+                ],
+                stroke,
+            ));
+            painter.circle_stroke(c, s * 0.12, stroke);
+            painter.line_segment([pt(0.18, 0.82), pt(0.82, 0.18)], stroke);
+        }
+        Icon::FileSearch => {
+            let r = Rect::from_min_max(pt(0.18, 0.14), pt(0.74, 0.86));
+            painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment([pt(0.30, 0.34), pt(0.60, 0.34)], stroke);
+            painter.line_segment([pt(0.30, 0.50), pt(0.50, 0.50)], stroke);
+            painter.circle_stroke(pt(0.66, 0.66), s * 0.14, stroke);
+            painter.line_segment([pt(0.76, 0.76), pt(0.88, 0.88)], stroke);
+        }
+        Icon::Upload => {
+            painter.line_segment([pt(0.50, 0.64), pt(0.50, 0.18)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.32, 0.36), pt(0.50, 0.18), pt(0.68, 0.36)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![pt(0.20, 0.68), pt(0.20, 0.82), pt(0.80, 0.82), pt(0.80, 0.68)],
+                stroke,
+            ));
+        }
+        Icon::Calendar => {
+            let r = Rect::from_min_max(pt(0.16, 0.24), pt(0.84, 0.84));
+            painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Inside);
+            painter.line_segment([pt(0.16, 0.42), pt(0.84, 0.42)], stroke);
+            painter.line_segment([pt(0.34, 0.14), pt(0.34, 0.30)], stroke);
+            painter.line_segment([pt(0.66, 0.14), pt(0.66, 0.30)], stroke);
+        }
+        Icon::Power => {
+            let mut pts = Vec::with_capacity(20);
+            let r = s * 0.32;
+            let a0 = -std::f32::consts::FRAC_PI_2 + 0.55;
+            let a1 = 1.5 * std::f32::consts::PI - 0.55;
+            for i in 0..=18 {
+                let a = egui::lerp(a0..=a1, i as f32 / 18.0);
+                pts.push(c + vec2(a.cos(), a.sin()) * r);
+            }
+            painter.add(Shape::line(pts, stroke));
+            painter.line_segment([pt(0.50, 0.14), pt(0.50, 0.48)], stroke);
+        }
+        Icon::Swap => {
+            painter.line_segment([pt(0.18, 0.36), pt(0.82, 0.36)], stroke);
+            painter.add(Shape::line(vec![pt(0.66, 0.22), pt(0.82, 0.36)], stroke));
+            painter.line_segment([pt(0.18, 0.64), pt(0.82, 0.64)], stroke);
+            painter.add(Shape::line(vec![pt(0.34, 0.78), pt(0.18, 0.64)], stroke));
+        }
+        Icon::Edit => {
+            painter.add(Shape::line(
+                vec![
+                    pt(0.20, 0.64),
+                    pt(0.20, 0.80),
+                    pt(0.36, 0.80),
+                    pt(0.80, 0.36),
+                    pt(0.64, 0.20),
+                    pt(0.20, 0.64),
+                ],
+                stroke,
+            ));
+            painter.line_segment([pt(0.20, 0.86), pt(0.84, 0.86)], stroke);
+        }
+        Icon::Login => {
+            painter.add(Shape::line(
+                vec![pt(0.50, 0.18), pt(0.82, 0.18), pt(0.82, 0.82), pt(0.50, 0.82)],
+                stroke,
+            ));
+            painter.line_segment([pt(0.16, 0.50), pt(0.62, 0.50)], stroke);
+            painter.add(Shape::line(
+                vec![pt(0.46, 0.34), pt(0.62, 0.50), pt(0.46, 0.66)],
+                stroke,
+            ));
+        }
+        Icon::TrendUp => {
+            painter.add(Shape::line(
+                vec![pt(0.14, 0.74), pt(0.40, 0.48), pt(0.56, 0.62), pt(0.84, 0.26)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![pt(0.66, 0.26), pt(0.84, 0.26), pt(0.84, 0.44)],
+                stroke,
+            ));
+        }
+        Icon::BarChart => {
+            painter.line_segment([pt(0.14, 0.82), pt(0.86, 0.82)], stroke);
+            painter.line_segment([pt(0.28, 0.82), pt(0.28, 0.54)], Stroke::new(sw * 1.4, color));
+            painter.line_segment([pt(0.50, 0.82), pt(0.50, 0.26)], Stroke::new(sw * 1.4, color));
+            painter.line_segment([pt(0.72, 0.82), pt(0.72, 0.42)], Stroke::new(sw * 1.4, color));
+        }
+        Icon::CheckCircleFilled => {
+            painter.circle_filled(c, s * 0.44, color);
+            let wstroke = Stroke::new((sw * 1.15).clamp(1.2, 2.0), Color32::WHITE);
+            painter.add(Shape::line(
+                vec![pt(0.28, 0.52), pt(0.44, 0.68), pt(0.74, 0.34)],
+                wstroke,
+            ));
+        }
+        Icon::ExclamationCircleFilled => {
+            painter.circle_filled(c, s * 0.44, color);
+            let wstroke = Stroke::new((sw * 1.25).clamp(1.3, 2.2), Color32::WHITE);
+            painter.line_segment([pt(0.50, 0.26), pt(0.50, 0.54)], wstroke);
+            painter.circle_filled(pt(0.50, 0.71), (sw * 0.75).clamp(0.9, 1.5), Color32::WHITE);
+        }
+        Icon::InfoCircleFilled => {
+            painter.circle_filled(c, s * 0.44, color);
+            let wstroke = Stroke::new((sw * 1.25).clamp(1.3, 2.2), Color32::WHITE);
+            painter.circle_filled(pt(0.50, 0.30), (sw * 0.75).clamp(0.9, 1.5), Color32::WHITE);
+            painter.line_segment([pt(0.50, 0.44), pt(0.50, 0.72)], wstroke);
         }
     }
 }

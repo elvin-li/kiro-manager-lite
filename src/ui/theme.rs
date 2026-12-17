@@ -47,6 +47,22 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
+    /// Ant Design 预设无边框 Tag 配色：返回 `(bg, fg)`
+    pub fn tag_borderless(&self, color: TagColor) -> (Color32, Color32) {
+        if color == TagColor::Default {
+            if self.is_dark {
+                return (Color32::from_rgb(0x2c, 0x30, 0x3a), self.text_primary);
+            } else {
+                return (
+                    Color32::from_rgb(0xf0, 0xf1, 0xf3),
+                    Color32::from_rgb(0x43, 0x43, 0x43),
+                );
+            }
+        }
+        let (bg, _, fg) = self.tag(color);
+        (bg, fg)
+    }
+
     /// Ant Design 预设 Tag 配色：返回 `(bg, border, fg)`
     pub fn tag(&self, color: TagColor) -> (Color32, Color32, Color32) {
         if !self.is_dark {
@@ -154,9 +170,9 @@ pub fn palette_for(is_dark: bool, primary_hex: &str) -> ThemePalette {
     let primary_hover = mix_color(primary, Color32::WHITE, 0.14);
     let primary_border = mix_color(
         if is_dark {
-            Color32::from_rgb(0x1a, 0x1d, 0x23)
+            Color32::from_rgb(0x2c, 0x30, 0x39)
         } else {
-            Color32::WHITE
+            Color32::from_rgb(0xe7, 0xe8, 0xec)
         },
         primary,
         if is_dark { 0.45 } else { 0.35 },
@@ -176,19 +192,19 @@ pub fn palette_for(is_dark: bool, primary_hex: &str) -> ThemePalette {
             bg_sidebar,
             bg_card: Color32::from_rgb(0x1a, 0x1d, 0x23),
             bg_card_hover: Color32::from_rgb(0x21, 0x25, 0x2d),
-            bg_block: Color32::from_rgb(0x23, 0x26, 0x2e),
-            bg_code: Color32::from_rgb(0x27, 0x2a, 0x33),
+            bg_block: Color32::from_rgb(0x22, 0x26, 0x2e),
+            bg_code: Color32::from_rgb(0x27, 0x2b, 0x34),
             bg_input: Color32::from_rgb(0x1a, 0x1d, 0x23),
-            bar_off: Color32::from_rgb(0x35, 0x38, 0x41),
-            border: Color32::from_rgb(0x2b, 0x2e, 0x36),
-            border_control: Color32::from_rgb(0x42, 0x42, 0x42),
-            border_secondary: Color32::from_rgb(0x25, 0x28, 0x30),
-            border_subtle: Color32::from_rgb(0x25, 0x28, 0x30),
+            bar_off: Color32::from_rgb(0x34, 0x38, 0x42),
+            border: Color32::from_rgb(0x2c, 0x30, 0x39),
+            border_control: Color32::from_rgb(0x3d, 0x42, 0x4d),
+            border_secondary: Color32::from_rgb(0x25, 0x29, 0x32),
+            border_subtle: Color32::from_rgb(0x25, 0x29, 0x32),
             fill_hover: Color32::from_rgb(0x28, 0x2c, 0x35),
-            text_primary: Color32::from_rgb(0xe2, 0xe4, 0xe9),
-            text_secondary: Color32::from_rgb(0xa6, 0xa9, 0xb2),
-            text_muted: Color32::from_rgb(0x7b, 0x7f, 0x8a),
-            text_disabled: Color32::from_rgb(0x50, 0x54, 0x5e),
+            text_primary: Color32::from_rgb(0xe5, 0xe7, 0xeb),
+            text_secondary: Color32::from_rgb(0xa8, 0xad, 0xb7),
+            text_muted: Color32::from_rgb(0x7d, 0x82, 0x8e),
+            text_disabled: Color32::from_rgb(0x50, 0x55, 0x60),
             success: Color32::from_rgb(0x49, 0xaa, 0x19),
             warning: Color32::from_rgb(0xd8, 0x96, 0x14),
             danger: Color32::from_rgb(0xdc, 0x44, 0x46),
@@ -196,7 +212,7 @@ pub fn palette_for(is_dark: bool, primary_hex: &str) -> ThemePalette {
             shadow_color: Color32::from_rgba_unmultiplied(0, 0, 0, 89),
         }
     } else {
-        let primary_bg = mix_color(Color32::WHITE, primary, 0.08);
+        let primary_bg = mix_color(Color32::WHITE, primary, 0.09);
         ThemePalette {
             is_dark: false,
             primary,
@@ -208,15 +224,15 @@ pub fn palette_for(is_dark: bool, primary_hex: &str) -> ThemePalette {
             bg_sidebar: Color32::from_rgb(0xff, 0xff, 0xff),
             bg_card: Color32::from_rgb(0xff, 0xff, 0xff),
             bg_card_hover: Color32::from_rgb(0xfa, 0xfa, 0xfd),
-            bg_block: Color32::from_rgb(0xf8, 0xf9, 0xfb),
+            bg_block: Color32::from_rgb(0xf9, 0xf9, 0xfa),
             bg_code: Color32::from_rgb(0xf5, 0xf5, 0xf5),
             bg_input: Color32::from_rgb(0xff, 0xff, 0xff),
-            bar_off: Color32::from_rgb(0xe5, 0xe5, 0xe5),
-            border: Color32::from_rgb(0xef, 0xf0, 0xf2),
+            bar_off: Color32::from_rgb(0xe6, 0xe6, 0xe6),
+            border: Color32::from_rgb(0xe7, 0xe8, 0xec),
             border_control: Color32::from_rgb(0xd9, 0xd9, 0xd9),
             border_secondary: Color32::from_rgb(0xf0, 0xf0, 0xf0),
             border_subtle: Color32::from_rgb(0xf0, 0xf0, 0xf0),
-            fill_hover: Color32::from_rgb(0xf2, 0xf2, 0xf4),
+            fill_hover: Color32::from_rgb(0xf3, 0xf4, 0xf6),
             text_primary: Color32::from_rgb(0x1f, 0x1f, 0x1f),
             text_secondary: Color32::from_rgb(0x59, 0x59, 0x59),
             text_muted: Color32::from_rgb(0x8c, 0x8c, 0x8c),
@@ -278,7 +294,7 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) -> ThemePalette 
 
     visuals.widgets.noninteractive.bg_fill = palette.bg_card;
     visuals.widgets.noninteractive.weak_bg_fill = palette.bg_block;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, palette.border_secondary);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text_primary);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
     visuals.widgets.noninteractive.expansion = 0.0;
@@ -334,10 +350,14 @@ pub fn apply_theme(ctx: &egui::Context, settings: &AppSettings) -> ThemePalette 
     let mut scroll = egui::style::ScrollStyle::floating();
     scroll.bar_width = 6.0;
     scroll.handle_min_length = 60.0;
+    scroll.floating = true;
     style.spacing.scroll = scroll;
     style.spacing.window_margin = Margin::same(16);
     style.spacing.menu_margin = Margin::same(6);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.icon_width = 16.0;
+    style.spacing.icon_width_inner = 10.0;
+    style.spacing.icon_spacing = 6.0;
 
     match settings.component_size.as_str() {
         "small" => {

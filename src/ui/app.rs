@@ -12,7 +12,7 @@ use crate::ui::modals::{account_modals, global_modals, key_modals, proxy_modals}
 use crate::ui::theme::{apply_theme, resolve_is_dark, TagColor, ThemePalette};
 use crate::ui::views::context::{AppRoute, UiAction, UiShared};
 use crate::ui::views::{about, accounts, home, keys, logs, proxy, settings, tools};
-use crate::ui::widgets::{ant_button, ant_tag, strong, BtnKind, BtnSize};
+use crate::ui::widgets::{ant_button, ant_tag_with_icon, strong, BtnKind, BtnSize};
 use crate::utils::now_ms;
 use crate::IS_QUITTING;
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Shadow, Stroke, Vec2};
@@ -401,7 +401,7 @@ impl KiroApp {
             AppRoute::Home => Icon::Home,
             AppRoute::Accounts => Icon::Users,
             AppRoute::Keys => Icon::Key,
-            AppRoute::Proxy => Icon::Globe,
+            AppRoute::Proxy => Icon::CloudServer,
             AppRoute::Tools => Icon::Wrench,
             AppRoute::Logs => Icon::FileText,
             AppRoute::Settings => Icon::Settings,
@@ -425,7 +425,7 @@ impl KiroApp {
         }
         if ui.is_rect_visible(outer_rect) {
             let p = ui.painter();
-            let rect = outer_rect.shrink2(egui::vec2(4.0, 0.0));
+            let rect = outer_rect.shrink2(egui::vec2(8.0, 0.0));
             let hovered = resp.hovered();
             if active {
                 p.rect_filled(rect, CornerRadius::same(8), self.palette.primary_bg);
@@ -438,21 +438,32 @@ impl KiroApp {
             } else {
                 self.palette.text_primary
             };
+            let icon_fg = if active {
+                self.palette.primary
+            } else if hovered {
+                self.palette.text_primary
+            } else {
+                self.palette.text_secondary
+            };
 
-            let icon_sz = 14.0;
+            let icon_sz = 15.0;
             if collapsed {
                 let ir = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_sz));
-                paint_icon(p, ir, icon, fg);
+                paint_icon(p, ir, icon, icon_fg);
             } else {
-                let ir = egui::Rect::from_min_size(
-                    egui::pos2(outer_rect.min.x + 24.0, rect.center().y - icon_sz * 0.5),
+                let ir = egui::Rect::from_center_size(
+                    egui::pos2(outer_rect.min.x + 28.0, rect.center().y),
                     Vec2::splat(icon_sz),
                 );
-                paint_icon(p, ir, icon, fg);
-                let font = egui::FontId::proportional(14.0);
+                paint_icon(p, ir, icon, icon_fg);
+                let font = if active {
+                    egui::FontId::new(14.0, egui::FontFamily::Name("bold".into()))
+                } else {
+                    egui::FontId::proportional(14.0)
+                };
                 let galley = p.layout_no_wrap(label.to_string(), font, fg);
                 p.galley(
-                    egui::pos2(ir.max.x + 10.0, rect.center().y - galley.size().y * 0.5),
+                    egui::pos2(outer_rect.min.x + 46.0, rect.center().y - galley.size().y * 0.5),
                     galley,
                     fg,
                 );
@@ -490,8 +501,9 @@ impl KiroApp {
                 let ir = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
                 paint_icon(p, ir, icon, fg);
             } else {
-                let ir = egui::Rect::from_min_size(
-                    egui::pos2(rect.min.x + 15.0, rect.center().y - icon_size * 0.5),
+                // Footer sits inside a 10px margin, so +18px aligns with nav icon center (+28px total).
+                let ir = egui::Rect::from_center_size(
+                    egui::pos2(rect.min.x + 18.0, rect.center().y),
                     Vec2::splat(icon_size),
                 );
                 paint_icon(p, ir, icon, fg);
@@ -501,7 +513,7 @@ impl KiroApp {
                     fg,
                 );
                 p.galley(
-                    egui::pos2(ir.max.x + 8.0, rect.center().y - galley.size().y * 0.5),
+                    egui::pos2(rect.min.x + 36.0, rect.center().y - galley.size().y * 0.5),
                     galley,
                     fg,
                 );
@@ -903,6 +915,11 @@ impl KiroApp {
     }
 
     fn render_titlebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+        self.home.poll_detect();
+        let mut open_acc_detail: Option<String> = None;
+        let mut trigger_acc_detect = false;
+        let mut trigger_key_detect = false;
+
         egui::Panel::top("app_titlebar")
             .resizable(false)
             .show_separator_line(false)
@@ -915,7 +932,7 @@ impl KiroApp {
             .show(ui, |ui| {
                 let bar_rect = ui.max_rect();
                 ui.horizontal_centered(|ui| {
-                    ui.label(strong(self.route.title(), 16.0).color(self.palette.text_primary));
+                    ui.label(strong(self.route.title(), 14.5).color(self.palette.text_primary));
                     ui.add_space(4.0);
 
                     let acc_sched = crate::accounts::scheduler::scheduler_snapshot();
@@ -1060,7 +1077,27 @@ impl KiroApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if self.route == AppRoute::Accounts {
+                            let detecting = self.home.is_detecting();
+                            let btn_lbl = if detecting { "检测中…" } else { "重新检测" };
+                            if ui
+                                .add_enabled_ui(!detecting, |ui| {
+                                    ant_button(
+                                        ui,
+                                        &self.palette,
+                                        btn_lbl,
+                                        BtnKind::Default,
+                                        BtnSize::Small,
+                                        Some(Icon::Refresh),
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                trigger_acc_detect = true;
+                            }
+
                             let data = get_account_data_arc();
                             let privacy_email = self.settings.privacy_mode
                                 && self
@@ -1072,37 +1109,78 @@ impl KiroApp {
                                 data.accounts.iter().find(|a| a.is_active_cli == Some(true))
                             {
                                 let label = display_email(&cli_active.email, privacy_email);
-                                let _ = ant_tag(
+                                let resp = ant_tag_with_icon(
                                     ui,
                                     &self.palette,
                                     &format!("Kiro CLI：{label}"),
                                     TagColor::Processing,
-                                );
+                                    Some(Icon::CheckCircleFilled),
+                                    None,
+                                )
+                                .on_hover_text("点击查看该账号详情");
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    open_acc_detail = Some(cli_active.id.clone());
+                                }
                             } else {
-                                let _ = ant_tag(
+                                let _ = ant_tag_with_icon(
                                     ui,
                                     &self.palette,
                                     "Kiro CLI 未匹配到账号",
                                     TagColor::Default,
+                                    Some(Icon::Info),
+                                    None,
                                 );
                             }
                             if let Some(active) = data.accounts.iter().find(|a| a.is_active) {
                                 let label = display_email(&active.email, privacy_email);
-                                let _ = ant_tag(
+                                let resp = ant_tag_with_icon(
                                     ui,
                                     &self.palette,
                                     &format!("IDE：{label}"),
                                     TagColor::Success,
-                                );
+                                    Some(Icon::CheckCircleFilled),
+                                    None,
+                                )
+                                .on_hover_text("点击查看该账号详情");
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    open_acc_detail = Some(active.id.clone());
+                                }
                             } else {
-                                let _ = ant_tag(
+                                let _ = ant_tag_with_icon(
                                     ui,
                                     &self.palette,
                                     "IDE 未匹配到账号",
                                     TagColor::Default,
+                                    Some(Icon::Info),
+                                    None,
                                 );
                             }
                         } else if self.route == AppRoute::Keys {
+                            let detecting = self.keys.is_detecting_gateway();
+                            let btn_lbl = if detecting { "检测中…" } else { "重新检测" };
+                            if ui
+                                .add_enabled_ui(!detecting, |ui| {
+                                    ant_button(
+                                        ui,
+                                        &self.palette,
+                                        btn_lbl,
+                                        BtnKind::Default,
+                                        BtnSize::Small,
+                                        Some(Icon::Refresh),
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                trigger_key_detect = true;
+                            }
+
                             let key_data = crate::gateway::service::load_keys();
                             let mask_key = self.settings.privacy_mode
                                 && self.settings.key_privacy_fields.iter().any(|f| f == "apiKey");
@@ -1111,23 +1189,37 @@ impl KiroApp {
                             if let Some(active) = key_data
                                 .active_key_id
                                 .as_deref()
+                                .filter(|_| key_data.enabled)
                                 .and_then(|id| key_data.keys.iter().find(|k| k.id == id))
                             {
                                 let k = display_key(&active.key, mask_key);
                                 let n = display_note(active.note.as_deref(), mask_note);
                                 let txt = if n.is_empty() { k } else { format!("{n} · {k}") };
-                                let _ = ant_tag(
+                                let _ = ant_tag_with_icon(
                                     ui,
                                     &self.palette,
                                     &format!("当前 API Key：{txt}"),
                                     TagColor::Success,
+                                    Some(Icon::CheckCircleFilled),
+                                    None,
+                                );
+                            } else if key_data.enabled {
+                                let _ = ant_tag_with_icon(
+                                    ui,
+                                    &self.palette,
+                                    "网关已开启，未选中 API Key",
+                                    TagColor::Warning,
+                                    Some(Icon::ExclamationCircleFilled),
+                                    None,
                                 );
                             } else {
-                                let _ = ant_tag(
+                                let _ = ant_tag_with_icon(
                                     ui,
                                     &self.palette,
                                     "API Key 网关未开启",
                                     TagColor::Default,
+                                    Some(Icon::Info),
+                                    None,
                                 );
                             }
                         }
@@ -1141,6 +1233,16 @@ impl KiroApp {
                     Stroke::new(1.0, self.palette.border),
                 );
             });
+
+        if trigger_acc_detect {
+            self.home.trigger_detect(true);
+        }
+        if trigger_key_detect {
+            self.keys.trigger_detect_gateway();
+        }
+        if let Some(acc_id) = open_acc_detail {
+            self.accounts.actions.open_detail(acc_id);
+        }
     }
 
     fn render_toasts(&mut self, ctx: &egui::Context) {
@@ -1162,17 +1264,17 @@ impl KiroApp {
                 ui.vertical_centered(|ui| {
                     for toast_item in self.toasts.iter().rev().take(4) {
                         let (icon, color) = match toast_item.level.as_str() {
-                            "success" => (Icon::Check, self.palette.success),
-                            "error" => (Icon::AlertTriangle, self.palette.danger),
-                            "warn" | "warning" => (Icon::AlertTriangle, self.palette.warning),
-                            _ => (Icon::Info, self.palette.info),
+                            "success" => (Icon::CheckCircleFilled, self.palette.success),
+                            "error" => (Icon::ExclamationCircleFilled, self.palette.danger),
+                            "warn" | "warning" => (Icon::ExclamationCircleFilled, self.palette.warning),
+                            _ => (Icon::InfoCircleFilled, self.palette.info),
                         };
                         Frame::new()
                             .fill(self.palette.bg_card)
-                            .stroke(Stroke::NONE)
+                            .stroke(Stroke::new(1.0, self.palette.border))
                             .corner_radius(CornerRadius::same(8))
                             .shadow(shadow)
-                            .inner_margin(Margin::symmetric(12, 9))
+                            .inner_margin(Margin::symmetric(14, 9))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;

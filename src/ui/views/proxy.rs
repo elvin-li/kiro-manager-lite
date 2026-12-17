@@ -1152,7 +1152,7 @@ impl ProxyViewState {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                            paint_icon(ui.painter(), ir, Icon::Server, palette.text_primary);
+                            paint_icon(ui.painter(), ir, Icon::CloudServer, palette.primary);
                             ui.label(strong("本地反代", 16.0).color(palette.text_primary));
                             if self.status.running {
                                 ant_tag(ui, palette, "运行中", TagColor::Success);
@@ -1185,7 +1185,7 @@ impl ProxyViewState {
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     if self.status.running {
                         let lbl = if self.server_busy { "停止中…" } else { "关闭反代" };
-                        if ant_solid_danger_btn(ui, palette, lbl, !self.server_busy, Some(Icon::Zap))
+                        if ant_solid_danger_btn(ui, palette, lbl, !self.server_busy, Some(Icon::Power))
                             .clicked()
                         {
                             self.stop_proxy_now();
@@ -1199,7 +1199,7 @@ impl ProxyViewState {
                                 lbl,
                                 BtnKind::Primary,
                                 BtnSize::Middle,
-                                Some(Icon::Zap),
+                                Some(Icon::Power),
                             )
                             .clicked()
                             {
@@ -1246,7 +1246,7 @@ impl ProxyViewState {
                         ui.add_space(6.0);
                         let base = self.base_url();
                         let openai = self.openai_base_url();
-                        let label_col_w = 132.0;
+                        let label_col_w = 142.0;
 
                         for (idx, (lbl, url)) in [
                             ("Anthropic 客户端 URL：", base),

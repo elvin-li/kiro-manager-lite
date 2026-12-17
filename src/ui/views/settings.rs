@@ -33,7 +33,8 @@ use crate::ui::views::tools::{
     solid_danger_button, RECOMMENDED_RETRY_STATUSES, RETRYABLE_STATUS_OPTIONS,
 };
 use crate::ui::widgets::{
-    ant_button, ant_switch, chip_toggle, modal_window, section_card, strong, BtnKind, BtnSize,
+    ant_button, ant_checkbox_indeterminate, ant_select_btn, ant_switch, chip_toggle, modal_window,
+    section_card, strong, BtnKind, BtnSize,
 };
 use crate::utils::now_ms;
 use egui::{
@@ -535,8 +536,7 @@ impl SettingsViewState {
                         let locked = field == "email";
                         let mut checked =
                             locked || s.account_privacy_fields.iter().any(|f| f == field);
-                        if ui
-                            .add_enabled(!locked, egui::Checkbox::new(&mut checked, label))
+                        if ant_checkbox_indeterminate(ui, pal, &mut checked, false, label, !locked)
                             .changed()
                         {
                             let mut next: Vec<String> = vec!["email".to_string()];
@@ -566,8 +566,7 @@ impl SettingsViewState {
                         let locked = field == "apiKey";
                         let mut checked =
                             locked || s.key_privacy_fields.iter().any(|f| f == field);
-                        if ui
-                            .add_enabled(!locked, egui::Checkbox::new(&mut checked, label))
+                        if ant_checkbox_indeterminate(ui, pal, &mut checked, false, label, !locked)
                             .changed()
                         {
                             let mut next: Vec<String> = vec!["apiKey".to_string()];
@@ -638,10 +637,19 @@ impl SettingsViewState {
             setting_row(ui, pal, "Enterprise 区域", |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    egui::ComboBox::from_id_salt("settings_enterprise_region")
-                        .selected_text(&self.enterprise_region_draft)
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
+                    let reg_resp = ant_select_btn(
+                        ui,
+                        pal,
+                        &self.enterprise_region_draft,
+                        Some(148.0),
+                        BtnSize::Middle,
+                        None,
+                        false,
+                    );
+                    egui::Popup::menu(&reg_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(148.0);
                             for reg in ENTERPRISE_REGIONS {
                                 if ui
                                     .selectable_label(self.enterprise_region_draft == reg, reg)
@@ -650,6 +658,7 @@ impl SettingsViewState {
                                     self.enterprise_region_draft = reg.to_string();
                                     self.last_enterprise_region = reg.to_string();
                                     self.save_patch(json!({ "enterpriseRegion": reg }), shared);
+                                    ui.close();
                                 }
                             }
                         });
@@ -1312,10 +1321,19 @@ impl SettingsViewState {
                             .map(|(_, l)| (*l).to_string())
                             .unwrap_or_else(|| current_locale.to_string())
                     };
-                    egui::ComboBox::from_id_salt("settings_portal_locale")
-                        .selected_text(selected_label)
-                        .width(260.0)
-                        .show_ui(ui, |ui| {
+                    let loc_resp = ant_select_btn(
+                        ui,
+                        pal,
+                        &selected_label,
+                        Some(260.0),
+                        BtnSize::Middle,
+                        None,
+                        false,
+                    );
+                    egui::Popup::menu(&loc_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(260.0);
                             for (val, label) in PORTAL_LOCALE_PRESETS {
                                 if ui
                                     .selectable_label(
@@ -1328,6 +1346,7 @@ impl SettingsViewState {
                                     self.locale_draft = val.to_string();
                                     self.last_locale = val.to_string();
                                     self.save_patch(json!({ "portalLocale": val }), shared);
+                                    ui.close();
                                 }
                             }
                             if ui
@@ -1336,6 +1355,7 @@ impl SettingsViewState {
                             {
                                 self.locale_custom_mode = true;
                                 self.locale_draft = current_locale.to_string();
+                                ui.close();
                             }
                         });
                     ui.label(
@@ -1477,10 +1497,19 @@ impl SettingsViewState {
                             "quit" => "退出程序",
                             _ => "最小化到托盘",
                         };
-                        egui::ComboBox::from_id_salt("settings_close_action")
-                            .selected_text(label)
-                            .width(180.0)
-                            .show_ui(ui, |ui| {
+                        let close_resp = ant_select_btn(
+                            ui,
+                            pal,
+                            label,
+                            Some(168.0),
+                            BtnSize::Middle,
+                            None,
+                            false,
+                        );
+                        egui::Popup::menu(&close_resp)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_min_width(168.0);
                                 for (val, lbl) in [
                                     ("ask", "每次询问"),
                                     ("minimize", "最小化到托盘"),
@@ -1488,6 +1517,7 @@ impl SettingsViewState {
                                 ] {
                                     if ui.selectable_label(s.close_action == val, lbl).clicked() {
                                         self.save_patch(json!({ "closeAction": val }), shared);
+                                        ui.close();
                                     }
                                 }
                             });
@@ -1701,10 +1731,19 @@ impl SettingsViewState {
                         let mut next_cycle = cycle.clone();
                         let mut changed = false;
 
-                        egui::ComboBox::from_id_salt("settings_backup_cycle_type")
-                            .selected_text(cur_label)
-                            .width(120.0)
-                            .show_ui(ui, |ui| {
+                        let cyc_resp = ant_select_btn(
+                            ui,
+                            pal,
+                            cur_label,
+                            Some(118.0),
+                            BtnSize::Middle,
+                            None,
+                            false,
+                        );
+                        egui::Popup::menu(&cyc_resp)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_min_width(118.0);
                                 for (val, lbl) in BACKUP_CYCLE_OPTIONS {
                                     if ui
                                         .selectable_label(cycle.cycle_type == val, lbl)
@@ -1715,6 +1754,7 @@ impl SettingsViewState {
                                             next_cycle.n = next_cycle.n.max(30);
                                         }
                                         changed = true;
+                                        ui.close();
                                     }
                                 }
                             });
@@ -1756,10 +1796,19 @@ impl SettingsViewState {
                                 .get(next_cycle.weekday as usize)
                                 .copied()
                                 .unwrap_or("周一");
-                            egui::ComboBox::from_id_salt("settings_backup_weekday")
-                                .selected_text(wd_lbl)
-                                .width(100.0)
-                                .show_ui(ui, |ui| {
+                            let wd_resp = ant_select_btn(
+                                ui,
+                                pal,
+                                wd_lbl,
+                                Some(96.0),
+                                BtnSize::Middle,
+                                None,
+                               false,
+                            );
+                            egui::Popup::menu(&wd_resp)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    ui.set_min_width(96.0);
                                     for (idx, lbl) in WEEKDAY_LABELS.iter().enumerate() {
                                         if ui
                                             .selectable_label(
@@ -1770,16 +1819,27 @@ impl SettingsViewState {
                                         {
                                             next_cycle.weekday = idx as i64;
                                             changed = true;
+                                            ui.close();
                                         }
                                     }
                                 });
                         }
 
                         if ct == "month" {
-                            egui::ComboBox::from_id_salt("settings_backup_month_day")
-                                .selected_text(format!("{} 号", next_cycle.day))
-                                .width(100.0)
-                                .show_ui(ui, |ui| {
+                            let md_lbl = format!("{} 号", next_cycle.day);
+                            let md_resp = ant_select_btn(
+                                ui,
+                                pal,
+                                &md_lbl,
+                                Some(96.0),
+                                BtnSize::Middle,
+                                None,
+                                false,
+                            );
+                            egui::Popup::menu(&md_resp)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    ui.set_min_width(96.0);
                                     for d in 1..=31 {
                                         if ui
                                             .selectable_label(
@@ -1790,6 +1850,7 @@ impl SettingsViewState {
                                         {
                                             next_cycle.day = d;
                                             changed = true;
+                                            ui.close();
                                         }
                                     }
                                 });

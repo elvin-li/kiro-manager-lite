@@ -188,6 +188,7 @@ pub(crate) fn status_tag_color(status: &str) -> TagColor {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyGlyph {
     Power,

@@ -71,26 +71,67 @@ pub fn ant_tag(
     text: &str,
     color: TagColor,
 ) -> egui::Response {
+    ant_tag_with_icon(ui, p, text, color, None, None)
+}
+
+pub fn ant_tag_with_icon(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    text: &str,
+    color: TagColor,
+    leading_icon: Option<Icon>,
+    trailing_icon: Option<Icon>,
+) -> egui::Response {
     let (bg, border, fg) = p.tag(color);
     let font = FontId::proportional(12.0);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let w = (galley.size().x + 14.0).max(20.0);
-    let h = 22.0;
+    let icon_sz = 11.0;
+    let lead_w = if leading_icon.is_some() {
+        icon_sz + 4.0
+    } else {
+        0.0
+    };
+    let trail_w = if trailing_icon.is_some() {
+        icon_sz + 4.0
+    } else {
+        0.0
+    };
+    let content_w = lead_w + galley.size().x + trail_w;
+    let w = (content_w + 14.0).max(20.0);
+    let h = 20.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect(
             rect,
-            CornerRadius::same(6),
+            CornerRadius::same(4),
             bg,
             Stroke::new(1.0, border),
             egui::StrokeKind::Inside,
         );
-        let text_pos = pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+        let mut x = rect.center().x - content_w * 0.5;
+        if let Some(ic) = leading_icon {
+            let ir = Rect::from_min_size(
+                pos2(x, rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_icon(painter, ir, ic, fg);
+            x += lead_w;
+        }
+        let text_w = galley.size().x;
+        painter.galley(
+            pos2(x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
         );
-        painter.galley(text_pos, galley, fg);
+        x += text_w;
+        if let Some(ic) = trailing_icon {
+            let ir = Rect::from_min_size(
+                pos2(x + 4.0, rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_icon(painter, ir, ic, fg);
+        }
     }
     resp
 }
@@ -101,27 +142,85 @@ pub fn ant_tag_borderless(
     text: &str,
     color: TagColor,
 ) -> egui::Response {
-    let (bg, fg) = if color == TagColor::Default {
-        (p.bg_code, p.text_primary)
-    } else {
-        let (b, _, f) = p.tag(color);
-        (b, f)
-    };
+    ant_tag_borderless_icon(ui, p, text, color, None, None, false)
+}
+
+pub fn ant_tag_borderless_icon(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    text: &str,
+    color: TagColor,
+    leading_icon: Option<Icon>,
+    trailing_icon: Option<Icon>,
+    clickable: bool,
+) -> egui::Response {
+    let (bg, fg) = p.tag_borderless(color);
     let font = FontId::proportional(12.0);
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
-    let w = (galley.size().x + 14.0).max(20.0);
+    let icon_sz = 11.0;
+    let lead_w = if leading_icon.is_some() {
+        icon_sz + 4.0
+    } else {
+        0.0
+    };
+    let trail_w = if trailing_icon.is_some() {
+        icon_sz + 4.0
+    } else {
+        0.0
+    };
+    let content_w = lead_w + galley.size().x + trail_w;
+    let w = (content_w + 14.0).max(20.0);
     let h = 20.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let sense = if clickable { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    if clickable && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(4), bg);
-        let text_pos = pos2(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
+        let fill = if clickable && resp.hovered() {
+            Color32::from_rgb(
+                bg.r().saturating_sub(if p.is_dark { 0 } else { 8 }),
+                bg.g().saturating_sub(if p.is_dark { 0 } else { 8 }),
+                bg.b().saturating_sub(if p.is_dark { 0 } else { 8 }),
+            )
+        } else {
+            bg
+        };
+        painter.rect_filled(rect, CornerRadius::same(4), fill);
+        let mut x = rect.center().x - content_w * 0.5;
+        if let Some(ic) = leading_icon {
+            let ir = Rect::from_min_size(
+                pos2(x, rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_icon(painter, ir, ic, fg);
+            x += lead_w;
+        }
+        let text_w = galley.size().x;
+        painter.galley(
+            pos2(x, rect.center().y - galley.size().y * 0.5),
+            galley,
+            fg,
         );
-        painter.galley(text_pos, galley, fg);
+        x += text_w;
+        if let Some(ic) = trailing_icon {
+            let ir = Rect::from_min_size(
+                pos2(x + 4.0, rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_icon(painter, ir, ic, fg);
+        }
     }
     resp
+}
+
+pub fn ant_tag_width(ui: &egui::Ui, text: &str, has_icon: bool) -> f32 {
+    let font = FontId::proportional(12.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, Color32::WHITE);
+    (galley.size().x + 14.0 + if has_icon { 15.0 } else { 0.0 }).max(20.0)
 }
 
 pub fn ant_button(
@@ -348,10 +447,611 @@ pub fn section_card<R>(
     Frame::new()
         .fill(palette.bg_card)
         .stroke(Stroke::new(1.0, palette.border))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .shadow(Shadow::NONE)
         .inner_margin(Margin::same(16))
         .show(ui, add_contents)
+}
+
+pub fn ant_checkbox(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    checked: &mut bool,
+    label: &str,
+) -> egui::Response {
+    ant_checkbox_indeterminate(ui, p, checked, false, label, true)
+}
+
+pub fn ant_checkbox_indeterminate(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    checked: &mut bool,
+    indeterminate: bool,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let box_sz = 16.0;
+    let font = FontId::proportional(13.0);
+    let label_fg = if enabled { p.text_primary } else { p.text_disabled };
+    let galley = if label.is_empty() {
+        None
+    } else {
+        Some(ui.painter().layout_no_wrap(label.to_string(), font, label_fg))
+    };
+    let total_w = if let Some(ref g) = galley {
+        box_sz + 6.0 + g.size().x
+    } else {
+        box_sz
+    };
+    let total_h = if label.is_empty() { 18.0 } else { 24.0 };
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(total_w, total_h), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if enabled && resp.clicked() {
+        *checked = !*checked;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let hovered = enabled && resp.hovered();
+        let box_rect = Rect::from_min_size(
+            pos2(rect.min.x, rect.center().y - box_sz * 0.5),
+            Vec2::splat(box_sz),
+        );
+        let filled = *checked || indeterminate;
+        let (fill, border_col) = if !enabled {
+            if filled {
+                (p.text_disabled, p.text_disabled)
+            } else {
+                (p.bg_block, p.border)
+            }
+        } else if filled {
+            let c = if hovered { p.primary_hover } else { p.primary };
+            (c, c)
+        } else {
+            (
+                p.bg_card,
+                if hovered { p.primary } else { p.border_control },
+            )
+        };
+        painter.rect(
+            box_rect,
+            CornerRadius::same(4),
+            fill,
+            Stroke::new(1.0, border_col),
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let pt = |nx: f32, ny: f32| {
+                pos2(
+                    box_rect.min.x + nx * box_rect.width(),
+                    box_rect.min.y + ny * box_rect.height(),
+                )
+            };
+            painter.add(Shape::line(
+                vec![pt(0.24, 0.52), pt(0.43, 0.71), pt(0.77, 0.31)],
+                Stroke::new(1.7, Color32::WHITE),
+            ));
+        } else if indeterminate {
+            let half = 4.0;
+            let mid_y = box_rect.center().y;
+            let mid_x = box_rect.center().x;
+            painter.line_segment(
+                [pos2(mid_x - half, mid_y), pos2(mid_x + half, mid_y)],
+                Stroke::new(1.8, Color32::WHITE),
+            );
+        }
+        if let Some(g) = galley {
+            painter.galley(
+                pos2(
+                    box_rect.max.x + 6.0,
+                    rect.center().y - g.size().y * 0.5,
+                ),
+                g,
+                label_fg,
+            );
+        }
+    }
+    resp
+}
+
+pub fn ant_select_btn(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    width: Option<f32>,
+    size: BtnSize,
+    leading_icon: Option<Icon>,
+    active: bool,
+) -> egui::Response {
+    let (h, pad_x, font_sz, radius, icon_sz) = match size {
+        BtnSize::Small => (24.0, 8.0, 12.5, 6, 12.0),
+        BtnSize::Middle => (32.0, 12.0, 13.5, 8, 14.0),
+        BtnSize::Large => (40.0, 14.0, 14.5, 8, 15.0),
+    };
+    let chev_sz = 10.0;
+    let lead_w = if leading_icon.is_some() {
+        icon_sz + 5.0
+    } else {
+        0.0
+    };
+    let font = FontId::proportional(font_sz);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.text_primary);
+    let w = width.unwrap_or(pad_x * 2.0 + lead_w + measure.size().x + 6.0 + chev_sz);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        let border = if active {
+            p.primary
+        } else if hovered {
+            p.primary_hover
+        } else {
+            p.border_control
+        };
+        let fg = if active || hovered {
+            p.primary_hover
+        } else {
+            p.text_primary
+        };
+        let chev_col = if active || hovered {
+            p.primary
+        } else {
+            p.text_muted
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(radius),
+            p.bg_card,
+            Stroke::new(1.0, border),
+            egui::StrokeKind::Inside,
+        );
+        let mut x = rect.min.x + pad_x;
+        if let Some(ic) = leading_icon {
+            let ir = Rect::from_min_size(
+                pos2(x, rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_icon(painter, ir, ic, fg);
+            x += lead_w;
+        }
+        let max_text_w = (rect.max.x - pad_x - chev_sz - 6.0 - x).max(16.0);
+        let text_galley = painter.layout_no_wrap(label.to_string(), font, fg);
+        let clipped_painter = painter.with_clip_rect(Rect::from_min_max(
+            pos2(x, rect.min.y),
+            pos2(x + max_text_w, rect.max.y),
+        ));
+        clipped_painter.galley(
+            pos2(x, rect.center().y - text_galley.size().y * 0.5),
+            text_galley,
+            fg,
+        );
+        let chev_r = Rect::from_min_size(
+            pos2(rect.max.x - pad_x - chev_sz, rect.center().y - chev_sz * 0.5),
+            Vec2::splat(chev_sz),
+        );
+        paint_icon(painter, chev_r, Icon::ChevronDown, chev_col);
+    }
+    resp
+}
+
+pub fn ant_input_box(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut String,
+    placeholder: &str,
+    width: f32,
+    leading_icon: Option<Icon>,
+    allow_clear: bool,
+) -> bool {
+    let mut changed = false;
+    let id = ui.make_persistent_id(("ant_input_box", id_salt));
+    let focus_id = id.with("te");
+    let focused = ui.ctx().memory(|m| m.has_focus(focus_id));
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let border = if focused {
+        p.primary
+    } else if hovered {
+        p.primary_hover
+    } else {
+        p.border_control
+    };
+    let h = 32.0;
+    let frame_resp = Frame::new()
+        .fill(p.bg_card)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 0))
+        .show(ui, |ui| {
+            let inner_w = (width - 20.0).max(40.0);
+            ui.set_width(inner_w);
+            ui.set_height(h);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(ic) = leading_icon {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, ic, p.text_muted);
+                }
+                let clear_w = if allow_clear && !value.is_empty() {
+                    20.0
+                } else {
+                    0.0
+                };
+                let lead_w = if leading_icon.is_some() { 20.0 } else { 0.0 };
+                let te_w = (inner_w - lead_w - clear_w).max(24.0);
+                let te_resp = ui.add_sized(
+                    [te_w, 20.0],
+                    egui::TextEdit::singleline(value)
+                        .id(focus_id)
+                        .hint_text(placeholder)
+                        .frame(Frame::NONE)
+                        .font(FontId::proportional(13.5))
+                        .clip_text(true),
+                );
+                if te_resp.changed() {
+                    changed = true;
+                }
+                if allow_clear && !value.is_empty() {
+                    let (cr, cresp) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+                    if cresp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if ui.is_rect_visible(cr) {
+                        let bg = if cresp.hovered() {
+                            p.text_muted
+                        } else {
+                            p.text_disabled
+                        };
+                        ui.painter().circle_filled(cr.center(), 6.5, bg);
+                        let c_stroke = Stroke::new(1.2, Color32::WHITE);
+                        let d = 2.6;
+                        ui.painter().line_segment(
+                            [cr.center() - vec2(d, d), cr.center() + vec2(d, d)],
+                            c_stroke,
+                        );
+                        ui.painter().line_segment(
+                            [cr.center() + vec2(d, -d), cr.center() + vec2(-d, d)],
+                            c_stroke,
+                        );
+                    }
+                    if cresp.on_hover_text("清空").clicked() {
+                        value.clear();
+                        changed = true;
+                    }
+                }
+            });
+        });
+    let _ = ui.interact(frame_resp.response.rect, id, Sense::hover());
+    changed
+}
+
+pub fn ant_search_scope_input(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    scope_idx: &mut usize,
+    scope_labels: &[&str],
+    query: &mut String,
+    placeholder: &str,
+    total_width: f32,
+) -> bool {
+    let mut changed = false;
+    let id = ui.make_persistent_id(("ant_search_scope", id_salt));
+    let focus_id = id.with("query");
+    let focused = ui.ctx().memory(|m| m.has_focus(focus_id));
+    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
+    let border = if focused {
+        p.primary
+    } else if hovered {
+        p.primary_hover
+    } else {
+        p.border_control
+    };
+    let scope_w = 96.0;
+    let h = 32.0;
+    let outer_w = total_width.max(180.0);
+    let cur_label = scope_labels.get(*scope_idx).copied().unwrap_or("智能搜索");
+
+    let frame_resp = Frame::new()
+        .fill(p.bg_card)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            ui.set_width(outer_w);
+            ui.set_height(h);
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+
+                // Left scope selector cell
+                let (s_rect, s_resp) =
+                    ui.allocate_exact_size(Vec2::new(scope_w, h), Sense::click());
+                if s_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if ui.is_rect_visible(s_rect) {
+                    let painter = ui.painter();
+                    let fg = if s_resp.hovered() {
+                        p.primary_hover
+                    } else {
+                        p.text_primary
+                    };
+                    let font = FontId::proportional(13.0);
+                    let galley = painter.layout_no_wrap(cur_label.to_string(), font, fg);
+                    painter.galley(
+                        pos2(
+                            s_rect.min.x + 11.0,
+                            s_rect.center().y - galley.size().y * 0.5,
+                        ),
+                        galley,
+                        fg,
+                    );
+                    let chev_r = Rect::from_min_size(
+                        pos2(s_rect.max.x - 18.0, s_rect.center().y - 5.0),
+                        Vec2::splat(10.0),
+                    );
+                    paint_icon(painter, chev_r, Icon::ChevronDown, p.text_muted);
+                    painter.line_segment(
+                        [
+                            pos2(s_rect.max.x - 0.5, s_rect.min.y + 4.0),
+                            pos2(s_rect.max.x - 0.5, s_rect.max.y - 4.0),
+                        ],
+                        Stroke::new(1.0, p.border),
+                    );
+                }
+                egui::Popup::menu(&s_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        for (idx, lbl) in scope_labels.iter().enumerate() {
+                            if ui.selectable_label(*scope_idx == idx, *lbl).clicked() {
+                                *scope_idx = idx;
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+
+                // Right search input area
+                let right_w = (outer_w - scope_w).max(60.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, h),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.add_space(10.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                        paint_icon(ui.painter(), ir, Icon::Search, p.text_muted);
+                        let clear_w = if !query.is_empty() { 20.0 } else { 0.0 };
+                        let te_w = (right_w - 38.0 - clear_w).max(24.0);
+                        let te_resp = ui.add_sized(
+                            [te_w, 20.0],
+                            egui::TextEdit::singleline(query)
+                                .id(focus_id)
+                                .hint_text(placeholder)
+                                .frame(Frame::NONE)
+                                .font(FontId::proportional(13.5))
+                                .clip_text(true),
+                        );
+                        if te_resp.changed() {
+                            changed = true;
+                        }
+                        if !query.is_empty() {
+                            let (cr, cresp) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::click());
+                            if cresp.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if ui.is_rect_visible(cr) {
+                                let bg = if cresp.hovered() {
+                                    p.text_muted
+                                } else {
+                                    p.text_disabled
+                                };
+                                ui.painter().circle_filled(cr.center(), 6.5, bg);
+                                let c_stroke = Stroke::new(1.2, Color32::WHITE);
+                                let d = 2.6;
+                                ui.painter().line_segment(
+                                    [cr.center() - vec2(d, d), cr.center() + vec2(d, d)],
+                                    c_stroke,
+                                );
+                                ui.painter().line_segment(
+                                    [cr.center() + vec2(d, -d), cr.center() + vec2(-d, d)],
+                                    c_stroke,
+                                );
+                            }
+                            if cresp.on_hover_text("清空搜索").clicked() {
+                                query.clear();
+                                changed = true;
+                            }
+                        }
+                    },
+                );
+            });
+        });
+    let _ = ui.interact(frame_resp.response.rect, id, Sense::hover());
+    changed
+}
+
+pub fn ant_privacy_button_group(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    privacy_on: bool,
+    panel_open: bool,
+    compact_label: bool,
+) -> (bool, bool) {
+    let mut toggle_clicked = false;
+    let mut gear_clicked = false;
+    let h = 24.0;
+    let icon_sz = 12.0;
+    let label = if compact_label {
+        if privacy_on { "隐私中" } else { "隐私" }
+    } else if privacy_on {
+        "隐私打码中"
+    } else {
+        "隐私打码"
+    };
+    let font = FontId::proportional(12.5);
+    let measure = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), p.text_primary);
+    let left_w = 8.0 + icon_sz + 5.0 + measure.size().x + 9.0;
+    let right_w = 24.0;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (l_rect, l_resp) = ui.allocate_exact_size(Vec2::new(left_w, h), Sense::click());
+        let (r_rect, r_resp) = ui.allocate_exact_size(Vec2::new(right_w, h), Sense::click());
+        let l_hovered = l_resp.hovered();
+        let r_hovered = r_resp.hovered();
+        if l_hovered || r_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if l_resp.clicked() {
+            toggle_clicked = true;
+        }
+        if r_resp.on_hover_text("设置打码内容").clicked() {
+            gear_clicked = true;
+        }
+
+        if ui.is_rect_visible(l_rect) || ui.is_rect_visible(r_rect) {
+            let painter = ui.painter();
+            let l_cr = CornerRadius { nw: 6, sw: 6, ne: 0, se: 0 };
+            let r_cr = CornerRadius { nw: 0, sw: 0, ne: 6, se: 6 };
+
+            let (l_fill, l_stroke, l_fg) = if privacy_on {
+                let c = if l_hovered { p.primary_hover } else { p.primary };
+                (c, c, Color32::WHITE)
+            } else {
+                let border = if l_hovered { p.primary_hover } else { p.border_control };
+                let fg = if l_hovered { p.primary_hover } else { p.text_primary };
+                (p.bg_card, border, fg)
+            };
+            painter.rect(l_rect, l_cr, l_fill, Stroke::new(1.0, l_stroke), egui::StrokeKind::Inside);
+
+            let (r_fill, r_stroke, r_fg) = if privacy_on || panel_open {
+                let c = if r_hovered { p.primary_hover } else { p.primary };
+                (c, c, Color32::WHITE)
+            } else {
+                let border = if r_hovered { p.primary_hover } else { p.border_control };
+                let fg = if r_hovered { p.primary_hover } else { p.text_primary };
+                (p.bg_card, border, fg)
+            };
+            painter.rect(r_rect, r_cr, r_fill, Stroke::new(1.0, r_stroke), egui::StrokeKind::Inside);
+
+            // Seam line between left toggle and right settings button
+            let seam_col = if privacy_on {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 72)
+            } else if l_hovered || r_hovered || panel_open {
+                p.primary_hover
+            } else {
+                p.border_control
+            };
+            painter.line_segment(
+                [
+                    pos2(l_rect.max.x, l_rect.min.y + 1.0),
+                    pos2(l_rect.max.x, l_rect.max.y - 1.0),
+                ],
+                Stroke::new(1.0, seam_col),
+            );
+
+            let lead_ic = if privacy_on { Icon::EyeOff } else { Icon::Eye };
+            let lir = Rect::from_min_size(
+                pos2(l_rect.min.x + 8.0, l_rect.center().y - icon_sz * 0.5),
+                Vec2::splat(icon_sz),
+            );
+            paint_icon(painter, lir, lead_ic, l_fg);
+            let galley = painter.layout_no_wrap(label.to_string(), font, l_fg);
+            painter.galley(
+                pos2(lir.max.x + 5.0, l_rect.center().y - galley.size().y * 0.5),
+                galley,
+                l_fg,
+            );
+            let rir = Rect::from_center_size(r_rect.center(), Vec2::splat(icon_sz));
+            paint_icon(painter, rir, Icon::Settings, r_fg);
+        }
+    });
+
+    (toggle_clicked, gear_clicked)
+}
+
+pub fn ant_vertical_divider(ui: &mut egui::Ui, p: &ThemePalette) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(7.0, 16.0), Sense::hover());
+    if ui.is_rect_visible(r) {
+        let x = r.center().x;
+        ui.painter().line_segment(
+            [pos2(x, r.center().y - 7.0), pos2(x, r.center().y + 7.0)],
+            Stroke::new(1.0, p.border),
+        );
+    }
+}
+
+pub fn ant_segmented_bar(
+    ui: &mut egui::Ui,
+    palette: &ThemePalette,
+    ratio_0_to_1: f64,
+    height: f32,
+    fill_color: Color32,
+) {
+    let avail = ui.available_width().max(60.0);
+    let gap = 2.0;
+    let count = ((avail + gap) / 8.0).floor().clamp(16.0, 64.0) as usize;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(avail, height), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let seg_w = ((rect.width() - gap * (count as f32 - 1.0)) / count as f32).max(2.0);
+        let filled = (ratio_0_to_1.clamp(0.0, 1.0) * count as f64).round() as usize;
+        for i in 0..count {
+            let x = rect.left() + i as f32 * (seg_w + gap);
+            let seg_rect = Rect::from_min_size(pos2(x, rect.top()), Vec2::new(seg_w, height));
+            let col = if i < filled { fill_color } else { palette.bar_off };
+            painter.rect_filled(seg_rect, CornerRadius::same(2), col);
+        }
+    }
+}
+
+pub fn ant_percent_text(
+    ui: &mut egui::Ui,
+    pct_str: &str,
+    num_size: f32,
+    pct_size: f32,
+    color: Color32,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        let num_g = ui.painter().layout_no_wrap(
+            pct_str.to_string(),
+            FontId::new(num_size, FontFamily::Name("bold".into())),
+            color,
+        );
+        let sym_g = ui.painter().layout_no_wrap(
+            "%".to_string(),
+            FontId::new(pct_size, FontFamily::Name("bold".into())),
+            color,
+        );
+        let w = num_g.size().x + 1.0 + sym_g.size().x;
+        let h = num_g.size().y.max(sym_g.size().y);
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let num_w = num_g.size().x;
+            let num_h = num_g.size().y;
+            let sym_h = sym_g.size().y;
+            ui.painter()
+                .galley(pos2(rect.min.x, rect.max.y - num_h), num_g, color);
+            ui.painter().galley(
+                pos2(rect.min.x + num_w + 1.0, rect.max.y - sym_h - 1.0),
+                sym_g,
+                color,
+            );
+        }
+    });
 }
 
 pub fn section_header(

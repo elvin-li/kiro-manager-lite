@@ -18,13 +18,13 @@ use crate::ui::icons::{draw_icon, Icon};
 use crate::ui::modals::key_modals::region_label;
 use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::views::accounts::{
-    account_display_email, account_display_note, privacy_enabled_for, render_segmented_bar,
-    request_filter_reset, AccountLoginDrawerState,
+    account_display_email, account_display_note, privacy_enabled_for, request_filter_reset,
+    AccountLoginDrawerState,
 };
 use crate::ui::views::context::{AppRoute, UiAction, UiShared};
 use crate::ui::widgets::{
-    ant_button, ant_tag, ant_tag_borderless, hover_shadow, section_card, strong, BtnKind,
-    BtnSize,
+    ant_button, ant_percent_text, ant_segmented_bar, ant_tag, ant_tag_borderless, ant_tag_width,
+    hover_shadow, section_card, strong, BtnKind, BtnSize,
 };
 use crate::utils::now_ms;
 use chrono::Timelike;
@@ -87,7 +87,11 @@ impl HomeViewState {
         });
     }
 
-    fn trigger_detect(&mut self, manual: bool) {
+    pub(crate) fn is_detecting(&self) -> bool {
+        self.detecting
+    }
+
+    pub(crate) fn trigger_detect(&mut self, manual: bool) {
         if self.detecting {
             return;
         }
@@ -165,7 +169,7 @@ impl HomeViewState {
         });
     }
 
-    fn poll_detect(&mut self) {
+    pub(crate) fn poll_detect(&mut self) {
         let outcome = self.detect_queue.lock().ok().and_then(|mut s| s.take());
         if let Some(out) = outcome {
             self.detecting = false;
@@ -212,7 +216,7 @@ impl HomeViewState {
 
         // 1. 欢迎横幅
         self.render_greeting_banner(ui, p);
-        ui.add_space(10.0);
+        ui.add_space(14.0);
 
         // 2. 5 项凭据统计卡片
         let normal_acc = active_accounts
@@ -239,66 +243,69 @@ impl HomeViewState {
         let purple = Color32::from_rgb(0x72, 0x2e, 0xd1);
         let cyan = Color32::from_rgb(0x13, 0xc2, 0xc2);
 
-        ui.columns(5, |cols| {
-            render_stat_card(
-                &mut cols[0],
-                p,
-                "home_stat_total",
-                Icon::Shield,
-                purple,
-                "凭据总数",
-                total_creds,
-                false,
-            );
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            ui.columns(5, |cols| {
+                render_stat_card(
+                    &mut cols[0],
+                    p,
+                    "home_stat_total",
+                    Icon::Shield,
+                    purple,
+                    "凭据总数",
+                    total_creds,
+                    false,
+                );
 
-            if render_stat_card(
-                &mut cols[1],
-                p,
-                "home_stat_accounts",
-                Icon::Users,
-                p.info,
-                "账号数",
-                active_accounts.len(),
-                true,
-            ) {
-                request_filter_reset();
-                shared.push(UiAction::Navigate(AppRoute::Accounts));
-            }
+                if render_stat_card(
+                    &mut cols[1],
+                    p,
+                    "home_stat_accounts",
+                    Icon::Users,
+                    p.info,
+                    "账号数",
+                    active_accounts.len(),
+                    true,
+                ) {
+                    request_filter_reset();
+                    shared.push(UiAction::Navigate(AppRoute::Accounts));
+                }
 
-            if render_stat_card(
-                &mut cols[2],
-                p,
-                "home_stat_keys",
-                Icon::Key,
-                cyan,
-                "API Key 数",
-                active_keys.len(),
-                true,
-            ) {
-                shared.push(UiAction::Navigate(AppRoute::Keys));
-            }
+                if render_stat_card(
+                    &mut cols[2],
+                    p,
+                    "home_stat_keys",
+                    Icon::Key,
+                    cyan,
+                    "API Key 数",
+                    active_keys.len(),
+                    true,
+                ) {
+                    shared.push(UiAction::Navigate(AppRoute::Keys));
+                }
 
-            render_stat_card(
-                &mut cols[3],
-                p,
-                "home_stat_normal",
-                Icon::Check,
-                p.success,
-                "正常",
-                total_normal,
-                false,
-            );
+                render_stat_card(
+                    &mut cols[3],
+                    p,
+                    "home_stat_normal",
+                    Icon::CheckCircleFilled,
+                    p.success,
+                    "正常",
+                    total_normal,
+                    false,
+                );
 
-            render_stat_card(
-                &mut cols[4],
-                p,
-                "home_stat_abnormal",
-                Icon::AlertTriangle,
-                p.danger,
-                "异常",
-                total_abnormal,
-                false,
-            );
+                render_stat_card(
+                    &mut cols[4],
+                    p,
+                    "home_stat_abnormal",
+                    Icon::AlertTriangle,
+                    p.danger,
+                    "异常",
+                    total_abnormal,
+                    false,
+                );
+            });
         });
 
         // 3. 双栏额度统计（账户与 API Key 左右排列，两边都没有数据时整行不显示）
@@ -307,38 +314,41 @@ impl HomeViewState {
         if acc_quota.valid_count > 0 || key_quota.valid_count > 0 {
             let quota_min_h = if acc_quota.over_quota_count > 0 || key_quota.over_quota_count > 0
             {
-                218.0
+                226.0
             } else {
-                172.0
+                182.0
             };
-            ui.add_space(10.0);
-            ui.columns(2, |cols| {
-                render_quota_stats_card(
-                    &mut cols[0],
-                    p,
-                    "账户额度统计",
-                    Icon::Users,
-                    p.info,
-                    "账号",
-                    &acc_quota,
-                    settings.usage_precision,
-                    quota_min_h,
-                );
-                render_quota_stats_card(
-                    &mut cols[1],
-                    p,
-                    "API Key 额度统计",
-                    Icon::Key,
-                    cyan,
-                    "API Key",
-                    &key_quota,
-                    settings.usage_precision,
-                    quota_min_h,
-                );
+            ui.add_space(14.0);
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.columns(2, |cols| {
+                    render_quota_stats_card(
+                        &mut cols[0],
+                        p,
+                        "账户额度统计",
+                        Icon::Users,
+                        p.info,
+                        "账号",
+                        &acc_quota,
+                        settings.usage_precision,
+                        quota_min_h,
+                    );
+                    render_quota_stats_card(
+                        &mut cols[1],
+                        p,
+                        "API Key 额度统计",
+                        Icon::Key,
+                        cyan,
+                        "API Key",
+                        &key_quota,
+                        settings.usage_precision,
+                        quota_min_h,
+                    );
+                });
             });
         }
 
-        ui.add_space(10.0);
+        ui.add_space(14.0);
 
         // 4. 当前使用（外层分区卡片 + 内部三栏等高卡片）
         let ide_acc = active_accounts.iter().copied().find(|a| a.is_active);
@@ -383,7 +393,8 @@ impl HomeViewState {
             draw_card_head_divider(ui, p);
             ui.add_space(8.0);
 
-            let card_min_h = 158.0;
+            let card_min_h = 166.0;
+            ui.spacing_mut().item_spacing.x = 16.0;
             ui.columns(3, |cols| {
                 // Card 1: Kiro IDE
                 if let Some(acc) = ide_acc {
@@ -501,7 +512,7 @@ impl HomeViewState {
             .stroke(Stroke::new(1.0, p.border))
             .corner_radius(CornerRadius::same(12))
             .shadow(Shadow::NONE)
-            .inner_margin(Margin::symmetric(20, 14))
+            .inner_margin(Margin::symmetric(24, 18))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 let clipped = ui.painter().with_clip_rect(hero_rect);
@@ -521,36 +532,36 @@ impl HomeViewState {
                 paint_radial_glow(
                     &clipped,
                     pos2(hero_rect.max.x - 40.0, hero_rect.center().y - 6.0),
-                    110.0,
+                    115.0,
                     right_a,
                     zero_a,
                 );
                 paint_radial_glow(
                     &clipped,
                     pos2(hero_rect.min.x + 50.0, hero_rect.max.y - 6.0),
-                    85.0,
+                    88.0,
                     left_a,
                     zero_a,
                 );
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.spacing_mut().item_spacing.x = 16.0;
                     if let Some(ref tex) = self.logo_tex {
                         ui.add(
                             egui::Image::new(tex)
-                                .fit_to_exact_size(Vec2::splat(44.0))
+                                .fit_to_exact_size(Vec2::splat(48.0))
                                 .corner_radius(CornerRadius::same(12)),
                         );
                     }
                     ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(
-                            strong(format!("{greeting}，欢迎使用 Kiro Manager Lite"), 19.0)
+                            strong(format!("{greeting}，欢迎使用 Kiro Manager Lite"), 20.0)
                                 .color(p.primary),
                         );
                         ui.label(
                             RichText::new(APP_TAGLINE)
-                                .size(12.5)
+                                .size(13.0)
                                 .color(p.text_muted),
                         );
                     });
@@ -592,7 +603,7 @@ fn pastel_icon_box(
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(box_sz), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let bg = mix_rgb(p.bg_card, accent, if p.is_dark { 0.18 } else { 0.12 });
+        let bg = mix_rgb(p.bg_card, accent, if p.is_dark { 0.18 } else { 0.10 });
         ui.painter()
             .rect_filled(rect, CornerRadius::same(radius), bg);
         let ir = egui::Rect::from_center_size(rect.center(), Vec2::splat(icon_sz));
@@ -636,17 +647,17 @@ fn render_stat_card(
     let inner = Frame::new()
         .fill(fill)
         .stroke(stroke)
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(12))
         .shadow(shadow)
-        .inner_margin(Margin::symmetric(14, 12))
+        .inner_margin(Margin::symmetric(16, 14))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 12.0;
                 pastel_icon_box(ui, p, icon, icon_color, 38.0, 18.0, 10);
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.label(RichText::new(label).size(13.0).color(p.text_muted));
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.label(RichText::new(label).size(13.5).color(p.text_muted));
                     ui.label(strong(value.to_string(), 20.0).color(p.text_primary));
                 });
             });
@@ -781,8 +792,8 @@ fn render_quota_stats_card(
         ui.set_min_height(min_h);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            pastel_icon_box(ui, p, icon, icon_color, 24.0, 14.0, 6);
-            ui.label(strong(title, 15.0).color(p.text_primary));
+            pastel_icon_box(ui, p, icon, icon_color, 26.0, 14.0, 8);
+            ui.label(strong(title, 14.5).color(p.text_primary));
             ui.label(
                 RichText::new(format!("基于 {} 个有效{noun}", agg.valid_count))
                     .size(12.0)
@@ -790,7 +801,7 @@ fn render_quota_stats_card(
             );
         });
         draw_card_head_divider(ui, p);
-        ui.add_space(8.0);
+        ui.add_space(10.0);
 
         if agg.valid_count == 0 {
             ui.add_space(48.0);
@@ -818,7 +829,7 @@ fn render_quota_stats_card(
 
         let tiles = [
             (
-                Icon::Activity,
+                Icon::TrendUp,
                 Color32::from_rgb(0x16, 0x77, 0xff),
                 "总额度",
                 format_credits_grouped(Some(agg.total_limit), false),
@@ -839,7 +850,7 @@ fn render_quota_stats_card(
                 avail_col,
             ),
             (
-                Icon::Activity,
+                Icon::BarChart,
                 Color32::from_rgb(0x72, 0x2e, 0xd1),
                 "使用率",
                 format!("{pct_text}%"),
@@ -848,52 +859,61 @@ fn render_quota_stats_card(
         ];
 
         if ui.available_width() >= 715.0 {
-            ui.columns(4, |cols| {
-                for (idx, (ic, ic_col, lbl, val, val_col)) in tiles.iter().enumerate() {
-                    quota_tile(&mut cols[idx], p, *ic, *ic_col, lbl, val, *val_col);
-                }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.columns(4, |cols| {
+                    for (idx, (ic, ic_col, lbl, val, val_col)) in tiles.iter().enumerate() {
+                        quota_tile(&mut cols[idx], p, *ic, *ic_col, lbl, val, *val_col);
+                    }
+                });
             });
         } else {
-            ui.columns(2, |cols| {
-                quota_tile(
-                    &mut cols[0],
-                    p,
-                    tiles[0].0,
-                    tiles[0].1,
-                    tiles[0].2,
-                    &tiles[0].3,
-                    tiles[0].4,
-                );
-                quota_tile(
-                    &mut cols[1],
-                    p,
-                    tiles[1].0,
-                    tiles[1].1,
-                    tiles[1].2,
-                    &tiles[1].3,
-                    tiles[1].4,
-                );
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.columns(2, |cols| {
+                    quota_tile(
+                        &mut cols[0],
+                        p,
+                        tiles[0].0,
+                        tiles[0].1,
+                        tiles[0].2,
+                        &tiles[0].3,
+                        tiles[0].4,
+                    );
+                    quota_tile(
+                        &mut cols[1],
+                        p,
+                        tiles[1].0,
+                        tiles[1].1,
+                        tiles[1].2,
+                        &tiles[1].3,
+                        tiles[1].4,
+                    );
+                });
             });
             ui.add_space(10.0);
-            ui.columns(2, |cols| {
-                quota_tile(
-                    &mut cols[0],
-                    p,
-                    tiles[2].0,
-                    tiles[2].1,
-                    tiles[2].2,
-                    &tiles[2].3,
-                    tiles[2].4,
-                );
-                quota_tile(
-                    &mut cols[1],
-                    p,
-                    tiles[3].0,
-                    tiles[3].1,
-                    tiles[3].2,
-                    &tiles[3].3,
-                    tiles[3].4,
-                );
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.columns(2, |cols| {
+                    quota_tile(
+                        &mut cols[0],
+                        p,
+                        tiles[2].0,
+                        tiles[2].1,
+                        tiles[2].2,
+                        &tiles[2].3,
+                        tiles[2].4,
+                    );
+                    quota_tile(
+                        &mut cols[1],
+                        p,
+                        tiles[3].0,
+                        tiles[3].1,
+                        tiles[3].2,
+                        &tiles[3].3,
+                        tiles[3].4,
+                    );
+                });
             });
         }
 
@@ -944,29 +964,30 @@ fn render_quota_stats_card(
                 .fill(bg)
                 .stroke(Stroke::new(1.0, border))
                 .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 6))
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal_top(|ui| {
                         ui.spacing_mut().interact_size.y = 18.0;
-                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-                        ui.painter().circle_filled(ir.center(), 7.0, p.warning);
-                        ui.painter().text(
-                            ir.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "!",
-                            egui::FontId::new(11.0, egui::FontFamily::Name("bold".into())),
-                            Color32::WHITE,
+                        crate::ui::icons::paint_icon(
+                            ui.painter(),
+                            ir,
+                            Icon::ExclamationCircleFilled,
+                            p.warning,
                         );
-                        ui.label(
-                            RichText::new(format!(
-                                "{} 个{noun}的已用积分超过当前额度（合计 {}），多为订阅降档所致，其可用额度按 0 计算",
-                                agg.over_quota_count,
-                                format_credits_grouped(Some(agg.excess), precision)
-                            ))
-                            .size(11.5)
-                            .color(p.text_primary),
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} 个{noun}的已用积分超过当前额度（合计 {}），多为订阅降档所致，其可用额度按 0 计算",
+                                    agg.over_quota_count,
+                                    format_credits_grouped(Some(agg.excess), precision)
+                                ))
+                                .size(12.0)
+                                .color(p.text_primary),
+                            )
+                            .wrap(),
                         );
                     });
                 });
@@ -986,7 +1007,7 @@ fn quota_tile(
     Frame::new()
         .fill(p.bg_code)
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().interact_size.y = 16.0;
@@ -1091,7 +1112,7 @@ fn render_active_account_card(
     settings: &AppSettings,
     min_h: f32,
 ) -> bool {
-    let border_col = if acc.is_active {
+    let border_col = if card_title == "Kiro IDE" {
         Color32::from_rgb(0x52, 0xc4, 0x1a)
     } else {
         Color32::from_rgb(0x16, 0x77, 0xff)
@@ -1127,49 +1148,33 @@ fn render_active_account_card(
     let inner = Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, border_col))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(14))
         .shadow(if hovered {
             hover_shadow(p)
         } else {
             Shadow::NONE
         })
         .inner_margin(Margin {
-            left: 14,
-            right: 14,
-            top: 12,
-            bottom: 8,
+            left: 16,
+            right: 16,
+            top: 14,
+            bottom: 10,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(min_h);
-            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().item_spacing.y = 7.0;
             ui.spacing_mut().interact_size.y = 18.0;
 
-            // 头部：左身份信息 + 右上角使用中/状态标签（先量测右侧标签实际总宽，杜绝截断重叠）
-            let tag_font = egui::FontId::proportional(12.0);
-            let mut tags_w = ui
-                .painter()
-                .layout_no_wrap(st_text.to_string(), tag_font.clone(), p.text_primary)
-                .size()
-                .x
-                + 14.0;
+            // 头部：左身份信息 + 右上角使用中/状态标签（使用 20px ant_tag_width 精确计算）
+            let mut tags_w = ant_tag_width(ui, st_text, false);
             if acc.is_active_cli == Some(true) {
-                tags_w += ui
-                    .painter()
-                    .layout_no_wrap("CLI 使用中".to_string(), tag_font.clone(), p.text_primary)
-                    .size()
-                    .x
-                    + 18.0;
+                tags_w += ant_tag_width(ui, "CLI 使用中", false) + 4.0;
             }
             if acc.is_active {
-                tags_w += ui
-                    .painter()
-                    .layout_no_wrap("IDE 使用中".to_string(), tag_font, p.text_primary)
-                    .size()
-                    .x
-                    + 18.0;
+                tags_w += ant_tag_width(ui, "IDE 使用中", false) + 4.0;
             }
-            let id_w = (ui.available_width() - tags_w - 8.0).max(52.0);
+            let id_w = (ui.available_width() - tags_w - 10.0).max(52.0);
 
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
@@ -1229,18 +1234,18 @@ fn render_active_account_card(
             Frame::new()
                 .fill(p.bg_block)
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 8))
+                .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let bar_w = (ui.available_width() - 62.0).max(60.0);
                         ui.allocate_ui(vec2(bar_w, 13.0), |ui| {
-                            render_segmented_bar(ui, p, ratio * 100.0, 28, 13.0, bar_col);
+                            ant_segmented_bar(ui, p, ratio, 13.0, bar_col);
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(strong(format!("{pct_str}%"), 16.0).color(bar_col));
+                            ant_percent_text(ui, &pct_str, 16.0, 11.5, bar_col);
                         });
                     });
                     ui.horizontal(|ui| {
@@ -1260,14 +1265,14 @@ fn render_active_account_card(
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(
                                 RichText::new(format_checked_at(acc.last_checked_at))
-                                    .size(12.5)
+                                    .size(11.5)
                                     .color(p.text_muted),
                             )
                             .on_hover_text(format!(
                                 "用量与积分更新于 {}",
                                 format_full_datetime(acc.last_checked_at)
                             ));
-                            draw_icon(ui, Icon::Clock, 12.0, p.text_muted);
+                            draw_icon(ui, Icon::Clock, 11.5, p.text_muted);
                         });
                     });
                 });
@@ -1437,27 +1442,30 @@ fn render_active_key_card(
     let inner = Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, border_col))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(14))
         .shadow(if hovered {
             hover_shadow(p)
         } else {
             Shadow::NONE
         })
         .inner_margin(Margin {
-            left: 14,
-            right: 14,
-            top: 12,
-            bottom: 8,
+            left: 16,
+            right: 16,
+            top: 14,
+            bottom: 10,
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(min_h);
-            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().item_spacing.y = 7.0;
             ui.spacing_mut().interact_size.y = 18.0;
 
+            let tags_w = ant_tag_width(ui, st_text, false)
+                + ant_tag_width(ui, "网关使用中", false)
+                + 14.0;
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_max_width((ui.available_width() - 130.0).max(80.0));
+                    ui.set_max_width((ui.available_width() - tags_w).max(80.0));
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let primary_col = if hovered { p.primary } else { p.text_primary };
                     ui.add(
@@ -1497,18 +1505,18 @@ fn render_active_key_card(
             Frame::new()
                 .fill(p.bg_block)
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 8))
+                .inner_margin(Margin::symmetric(12, 10))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let bar_w = (ui.available_width() - 62.0).max(60.0);
                         ui.allocate_ui(vec2(bar_w, 13.0), |ui| {
-                            render_segmented_bar(ui, p, ratio * 100.0, 28, 13.0, bar_col);
+                            ant_segmented_bar(ui, p, ratio, 13.0, bar_col);
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(strong(format!("{pct_str}%"), 16.0).color(bar_col));
+                            ant_percent_text(ui, &pct_str, 16.0, 11.5, bar_col);
                         });
                     });
                     ui.horizontal(|ui| {
@@ -1527,9 +1535,9 @@ fn render_active_key_card(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(
-                                RichText::new(&updated_text).size(12.5).color(p.text_muted),
+                                RichText::new(&updated_text).size(11.5).color(p.text_muted),
                             );
-                            draw_icon(ui, Icon::Clock, 12.0, p.text_muted);
+                            draw_icon(ui, Icon::Clock, 11.5, p.text_muted);
                         });
                     });
                 });
@@ -1579,9 +1587,9 @@ fn render_empty_active_card(
     Frame::new()
         .fill(p.bg_card)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(12))
+        .corner_radius(CornerRadius::same(14))
         .shadow(Shadow::NONE)
-        .inner_margin(Margin::same(14))
+        .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(min_h);

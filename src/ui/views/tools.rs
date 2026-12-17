@@ -22,7 +22,8 @@ use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::{UiAction, UiShared};
 use crate::ui::widgets::{
-    ant_button, ant_switch, ant_tag, modal_window, section_card, strong, BtnKind, BtnSize,
+    ant_button, ant_checkbox, ant_select_btn, ant_switch, ant_tag, modal_window, section_card,
+    strong, BtnKind, BtnSize,
 };
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense,
@@ -1463,10 +1464,19 @@ impl ToolsViewState {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(strong("IDE / AWS SDK", 13.0));
                 ui.add_enabled_ui(self.ver_editing, |ui| {
-                    egui::ComboBox::from_id_salt("tools_kiro_ide_ver")
-                        .selected_text(&self.ver_draft_ide)
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
+                    let ide_resp = ant_select_btn(
+                        ui,
+                        pal,
+                        &self.ver_draft_ide,
+                        Some(124.0),
+                        BtnSize::Middle,
+                        None,
+                        false,
+                    );
+                    egui::Popup::menu(&ide_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(124.0);
                             for p in pairs {
                                 if ui
                                     .selectable_label(self.ver_draft_ide == p.ide, &p.ide)
@@ -1478,6 +1488,7 @@ impl ToolsViewState {
                                         .first()
                                         .cloned()
                                         .unwrap_or_else(|| DEFAULT_AWS_SDK_VERSION.to_string());
+                                    ui.close();
                                 }
                             }
                         });
@@ -1488,10 +1499,19 @@ impl ToolsViewState {
                         .map(|p| p.sdks.clone())
                         .unwrap_or_else(|| vec![self.ver_draft_sdk.clone()]);
 
-                    egui::ComboBox::from_id_salt("tools_kiro_sdk_ver")
-                        .selected_text(&self.ver_draft_sdk)
-                        .width(145.0)
-                        .show_ui(ui, |ui| {
+                    let sdk_resp = ant_select_btn(
+                        ui,
+                        pal,
+                        &self.ver_draft_sdk,
+                        Some(152.0),
+                        BtnSize::Middle,
+                        None,
+                        false,
+                    );
+                    egui::Popup::menu(&sdk_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(152.0);
                             for (idx, sdk) in sdk_choices.iter().enumerate() {
                                 let label = if sdk_choices.len() > 1 && idx == 0 {
                                     format!("{sdk}（推荐）")
@@ -1503,6 +1523,7 @@ impl ToolsViewState {
                                     .clicked()
                                 {
                                     self.ver_draft_sdk = sdk.clone();
+                                    ui.close();
                                 }
                             }
                         });
@@ -1650,7 +1671,7 @@ impl ToolsViewState {
                     );
                 }
                 ui.add_space(10.0);
-                ui.checkbox(&mut self.ver_acknowledged, "我已了解上述风险，确认更换");
+                ant_checkbox(ui, pal, &mut self.ver_acknowledged, "我已了解上述风险，确认更换");
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2366,7 +2387,7 @@ fn tool_title_bar(
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 9.0;
         let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-        paint_icon(ui.painter(), ir, icon, pal.text_primary);
+        paint_icon(ui.painter(), ir, icon, pal.primary);
         ui.label(strong(title, 15.5).color(pal.text_primary));
         extra(ui);
     });

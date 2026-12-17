@@ -5,11 +5,13 @@ use crate::logging::{clear_logs, export_logs, get_log_dir, query_logs};
 use crate::runtime::spawn;
 use crate::types::{LogCounts, LogEntry, LogQuery, LogQueryResult};
 use crate::ui::helpers::{copy_to_clipboard, format_full_datetime, format_log_time};
-use crate::ui::icons::{draw_icon, paint_icon, Icon};
+use crate::ui::icons::{paint_icon, Icon};
 use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::UiShared;
-use crate::ui::widgets::{ant_button, ant_tag, modal_window, BtnKind, BtnSize};
+use crate::ui::widgets::{
+    ant_button, ant_input_box, ant_select_btn, ant_tag, modal_window, BtnKind, BtnSize,
+};
 use crate::utils::now_ms;
 use egui::{
     pos2, vec2, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText, Sense,
@@ -175,42 +177,18 @@ impl LogsViewState {
             ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
 
             // 搜索框（带搜索图标 + 清除按钮）
-            Frame::new()
-                .fill(pal.bg_card)
-                .stroke(Stroke::new(1.0, pal.border_control))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 5))
-                .show(ui, |ui| {
-                    ui.set_height(22.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        draw_icon(ui, Icon::Search, 14.0, pal.text_muted);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.keyword)
-                                .hint_text("按消息、分类搜索…")
-                                .frame(Frame::NONE)
-                                .clip_text(true)
-                                .desired_width(166.0),
-                        );
-                        if resp.changed() {
-                            filter_changed = true;
-                        }
-                        if !self.keyword.is_empty()
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("✕").size(12.0).color(pal.text_muted),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("清除搜索")
-                                .clicked()
-                        {
-                            self.keyword.clear();
-                            filter_changed = true;
-                        }
-                    });
-                });
+            if ant_input_box(
+                ui,
+                pal,
+                "logs_keyword",
+                &mut self.keyword,
+                "按消息、分类搜索…",
+                180.0,
+                Some(Icon::Search),
+                true,
+            ) {
+                filter_changed = true;
+            }
 
             // 时间范围下拉
             let range_label = TIME_RANGES
@@ -218,15 +196,24 @@ impl LogsViewState {
                 .find(|(v, _)| *v == self.range_ms)
                 .map(|(_, l)| *l)
                 .unwrap_or("全部时间");
-            egui::ComboBox::from_id_salt("logs_time_range")
-                .selected_text(range_label)
-                .width(84.0)
-                .height(32.0)
-                .show_ui(ui, |ui| {
+            let range_resp = ant_select_btn(
+                ui,
+                pal,
+                range_label,
+                Some(92.0),
+                BtnSize::Middle,
+                None,
+                false,
+            );
+            egui::Popup::menu(&range_resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(110.0);
                     for (val, label) in TIME_RANGES {
                         if ui.selectable_label(self.range_ms == val, label).clicked() {
                             self.range_ms = val;
                             filter_changed = true;
+                            ui.close();
                         }
                     }
                 });
@@ -237,23 +224,33 @@ impl LogsViewState {
             } else {
                 &self.category
             };
-            egui::ComboBox::from_id_salt("logs_category")
-                .selected_text(cat_label)
-                .width(90.0)
-                .height(32.0)
-                .show_ui(ui, |ui| {
+            let cat_resp = ant_select_btn(
+                ui,
+                pal,
+                cat_label,
+                Some(96.0),
+                BtnSize::Middle,
+                None,
+                false,
+            );
+            egui::Popup::menu(&cat_resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(114.0);
                     if ui
                         .selectable_label(self.category.is_empty(), "全部分类")
                         .clicked()
                     {
                         self.category.clear();
                         filter_changed = true;
+                        ui.close();
                     }
                     let cats = self.result.categories.clone();
                     for c in cats {
                         if ui.selectable_label(self.category == c, &c).clicked() {
                             self.category = c;
                             filter_changed = true;
+                            ui.close();
                         }
                     }
                 });
@@ -264,11 +261,19 @@ impl LogsViewState {
             } else {
                 format!("{} 行", self.limit)
             };
-            egui::ComboBox::from_id_salt("logs_limit")
-                .selected_text(limit_label)
-                .width(62.0)
-                .height(32.0)
-                .show_ui(ui, |ui| {
+            let limit_resp = ant_select_btn(
+                ui,
+                pal,
+                &limit_label,
+                Some(74.0),
+                BtnSize::Middle,
+                None,
+                false,
+            );
+            egui::Popup::menu(&limit_resp)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(88.0);
                     for n in LIMITS {
                         let lbl = if n >= 1000 {
                             format!("{}K 行", n / 1000)
@@ -278,6 +283,7 @@ impl LogsViewState {
                         if ui.selectable_label(self.limit == n, lbl).clicked() {
                             self.limit = n;
                             filter_changed = true;
+                            ui.close();
                         }
                     }
                 });
@@ -408,6 +414,18 @@ impl LogsViewState {
                                     "error" => Color32::from_rgb(0xff, 0x4d, 0x4f),
                                     _ => pal.text_primary,
                                 };
+                                let row_rect = Rect::from_min_size(
+                                    ui.cursor().min,
+                                    vec2(ui.available_width(), ROW_HEIGHT),
+                                );
+                                if ui.rect_contains_pointer(row_rect) {
+                                    ui.painter().rect_filled(
+                                        row_rect,
+                                        CornerRadius::same(4),
+                                        pal.fill_hover,
+                                    );
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
                                 let resp = ui
                                     .horizontal(|ui| {
                                         ui.set_height(ROW_HEIGHT);
@@ -793,7 +811,7 @@ fn level_chip(
         pal.text_primary
     };
     let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-    let w = (galley.size().x + 14.0).max(34.0);
+    let w = (galley.size().x + 12.0).max(34.0);
     let h = 32.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     if resp.hovered() {
@@ -811,9 +829,9 @@ fn level_chip(
                 active_color,
             )
         } else if resp.hovered() {
-            (Color32::TRANSPARENT, pal.primary)
+            (pal.bg_card, pal.primary)
         } else {
-            (Color32::TRANSPARENT, pal.border)
+            (pal.bg_card, pal.border_control)
         };
         ui.painter().rect(
             rect,
