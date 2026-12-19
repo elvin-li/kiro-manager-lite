@@ -2375,8 +2375,24 @@ impl ProxyViewState {
             .filter(|e| !e.options.is_empty());
 
         let left_w = trig_r.width().max(320.0);
-        let right_w = if hovered_effort.is_some() { 150.0 } else { 0.0 };
-        let popup_pos = pos2(trig_r.min.x, trig_r.max.y + 4.0);
+        let right_w = if hovered_effort.is_some() { 156.0 } else { 0.0 };
+        let total_popup_w = left_w + if right_w > 0.0 { right_w + 17.0 } else { 0.0 };
+        let content_rect = ctx.content_rect();
+        let mut popup_x = trig_r.min.x;
+        if popup_x + total_popup_w > content_rect.max.x - 12.0 {
+            popup_x = (content_rect.max.x - 12.0 - total_popup_w).max(12.0);
+        } else if popup_x < 12.0 {
+            popup_x = 12.0;
+        }
+        let est_popup_h = 300.0;
+        let popup_y = if trig_r.max.y + 4.0 + est_popup_h > content_rect.max.y - 12.0
+            && trig_r.min.y - 4.0 - est_popup_h >= content_rect.min.y + 12.0
+        {
+            trig_r.min.y - 4.0 - est_popup_h
+        } else {
+            (trig_r.max.y + 4.0).min((content_rect.max.y - est_popup_h - 12.0).max(12.0))
+        };
+        let popup_pos = pos2(popup_x, popup_y);
 
         let mut close_popup = false;
         let area_resp = egui::Area::new(egui::Id::NULL.with("proxy_model_cascader_popup"))
@@ -2392,117 +2408,141 @@ impl ProxyViewState {
                     .show(ui, |ui| {
                         ui.horizontal_top(|ui| {
                             // 左列：模型列表 + 搜索
-                            ui.allocate_ui(Vec2::new(left_w - 16.0, 0.0), |ui| {
-                                ant_text_input(
-                                    ui,
-                                    palette,
-                                    &mut self.model_search,
-                                    left_w - 16.0,
-                                    "搜索模型…",
-                                );
-                                ui.add_space(6.0);
-                                let q = self.model_search.trim().to_lowercase();
-                                egui::ScrollArea::vertical()
-                                    .id_salt(egui::Id::NULL.with("proxy_model_cascader_left"))
-                                    .max_height(240.0)
-                                    .show(ui, |ui| {
-                                        for m in models {
-                                            let label = Self::model_label(m);
-                                            if !q.is_empty()
-                                                && !label.to_lowercase().contains(&q)
-                                                && !m.model_id.to_lowercase().contains(&q)
-                                            {
-                                                continue;
-                                            }
-                                            let has_effort = m
-                                                .effort
-                                                .as_ref()
-                                                .is_some_and(|e| !e.options.is_empty());
-                                            let is_selected = m.model_id == self.config.default_model;
-                                            let is_focused = m.model_id == hovered_id;
-                                            let resp = cascader_model_row(
-                                                ui,
-                                                palette,
-                                                &label,
-                                                is_selected || is_focused,
-                                                has_effort,
-                                            );
-                                            if resp.hovered() {
-                                                self.cascader_hover_model =
-                                                    Some(m.model_id.clone());
-                                            }
-                                            if resp.clicked() {
-                                                let next_effort = m
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(left_w - 16.0, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(left_w - 16.0);
+                                    ant_text_input(
+                                        ui,
+                                        palette,
+                                        &mut self.model_search,
+                                        left_w - 16.0,
+                                        "搜索模型…",
+                                    );
+                                    ui.add_space(6.0);
+                                    let q = self.model_search.trim().to_lowercase();
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(egui::Id::NULL.with("proxy_model_cascader_left"))
+                                        .max_height(240.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            for m in models {
+                                                let label = Self::model_label(m);
+                                                if !q.is_empty()
+                                                    && !label.to_lowercase().contains(&q)
+                                                    && !m.model_id.to_lowercase().contains(&q)
+                                                {
+                                                    continue;
+                                                }
+                                                let has_effort = m
                                                     .effort
                                                     .as_ref()
-                                                    .and_then(|e| e.default.clone())
-                                                    .unwrap_or_default();
-                                                self.patch_config(
-                                                    json!({
-                                                        "defaultModel": m.model_id,
-                                                        "defaultEffort": next_effort,
-                                                    }),
-                                                    true,
+                                                    .is_some_and(|e| !e.options.is_empty());
+                                                let is_selected =
+                                                    m.model_id == self.config.default_model;
+                                                let is_focused = m.model_id == hovered_id;
+                                                let resp = cascader_model_row(
+                                                    ui,
+                                                    palette,
+                                                    &label,
+                                                    is_selected || is_focused,
+                                                    has_effort,
                                                 );
-                                                close_popup = true;
+                                                if resp.hovered() {
+                                                    self.cascader_hover_model =
+                                                        Some(m.model_id.clone());
+                                                }
+                                                if resp.clicked() {
+                                                    let next_effort = m
+                                                        .effort
+                                                        .as_ref()
+                                                        .and_then(|e| e.default.clone())
+                                                        .unwrap_or_default();
+                                                    self.patch_config(
+                                                        json!({
+                                                            "defaultModel": m.model_id,
+                                                            "defaultEffort": next_effort,
+                                                        }),
+                                                        true,
+                                                    );
+                                                    close_popup = true;
+                                                }
                                             }
-                                        }
-                                    });
-                            });
+                                        });
+                                },
+                            );
 
                             // 右列：推理档位
                             if let Some(eff) = hovered_effort {
                                 paint_vertical_divider(ui, palette.border_secondary);
-                                ui.allocate_ui(Vec2::new(right_w, 0.0), |ui| {
-                                    ui.label(
-                                        RichText::new("推理档位")
-                                            .size(11.5)
-                                            .color(palette.text_muted),
-                                    );
-                                    ui.add_space(4.0);
-                                    let is_cur_model = hovered_id == self.config.default_model;
-                                    let default_active =
-                                        is_cur_model && self.config.default_effort.is_empty();
-                                    if select_option_row(
-                                        ui,
-                                        palette,
-                                        "上游默认（不传）",
-                                        default_active,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.patch_config(
-                                            json!({
-                                                "defaultModel": hovered_id,
-                                                "defaultEffort": "",
-                                            }),
-                                            true,
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(right_w);
+                                        ui.label(
+                                            RichText::new("推理档位")
+                                                .size(11.5)
+                                                .color(palette.text_muted),
                                         );
-                                        close_popup = true;
-                                    }
-                                    for opt in &eff.options {
-                                        let lbl = if eff.default.as_deref() == Some(opt.as_str()) {
-                                            format!("{opt}（默认）")
-                                        } else {
-                                            opt.clone()
-                                        };
-                                        let active = is_cur_model
-                                            && self.config.default_effort == *opt;
-                                        if select_option_row(ui, palette, &lbl, active, true)
-                                            .clicked()
-                                        {
-                                            self.patch_config(
-                                                json!({
-                                                    "defaultModel": hovered_id,
-                                                    "defaultEffort": opt,
-                                                }),
-                                                true,
-                                            );
-                                            close_popup = true;
-                                        }
-                                    }
-                                });
+                                        ui.add_space(4.0);
+                                        let is_cur_model = hovered_id == self.config.default_model;
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(
+                                                egui::Id::NULL.with("proxy_model_cascader_right"),
+                                            )
+                                            .max_height(240.0)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                let default_active = is_cur_model
+                                                    && self.config.default_effort.is_empty();
+                                                if select_option_row(
+                                                    ui,
+                                                    palette,
+                                                    "上游默认（不传）",
+                                                    default_active,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.patch_config(
+                                                        json!({
+                                                            "defaultModel": hovered_id,
+                                                            "defaultEffort": "",
+                                                        }),
+                                                        true,
+                                                    );
+                                                    close_popup = true;
+                                                }
+                                                for opt in &eff.options {
+                                                    let lbl = if eff.default.as_deref()
+                                                        == Some(opt.as_str())
+                                                    {
+                                                        format!("{opt}（默认）")
+                                                    } else {
+                                                        opt.clone()
+                                                    };
+                                                    let active = is_cur_model
+                                                        && self.config.default_effort == *opt;
+                                                    if select_option_row(
+                                                        ui, palette, &lbl, active, true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.patch_config(
+                                                            json!({
+                                                                "defaultModel": hovered_id,
+                                                                "defaultEffort": opt,
+                                                            }),
+                                                            true,
+                                                        );
+                                                        close_popup = true;
+                                                    }
+                                                }
+                                            });
+                                    },
+                                );
                             }
                         });
                     });
@@ -5478,8 +5518,15 @@ fn select_option_row(
         } else {
             FontId::proportional(12.5)
         };
+        let text_clip = Rect::from_min_max(
+            pos2(rect.min.x + 8.0, rect.min.y),
+            pos2(
+                rect.max.x - if selected { 22.0 } else { 8.0 },
+                rect.max.y,
+            ),
+        );
         let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-        ui.painter().galley(
+        ui.painter().with_clip_rect(text_clip).galley(
             pos2(rect.min.x + 8.0, rect.center().y - g.size().y * 0.5),
             g,
             fg,
@@ -5529,8 +5576,15 @@ fn cascader_model_row(
         } else {
             FontId::proportional(12.5)
         };
+        let text_clip = Rect::from_min_max(
+            pos2(rect.min.x + 8.0, rect.min.y),
+            pos2(
+                rect.max.x - if has_children { 22.0 } else { 8.0 },
+                rect.max.y,
+            ),
+        );
         let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
-        ui.painter().galley(
+        ui.painter().with_clip_rect(text_clip).galley(
             pos2(rect.min.x + 8.0, rect.center().y - g.size().y * 0.5),
             g,
             fg,

@@ -1377,6 +1377,10 @@ fn form_row(
         ui.allocate_ui(Vec2::new(88.0, 26.0), |ui| {
             ui.label(strong(label, 12.5).color(palette.text_primary));
         });
-        ui.allocate_ui(Vec2::new(ui.available_width().max(160.0), 0.0), content);
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width().max(160.0), 0.0),
+            Layout::top_down(Align::Min),
+            content,
+        );
     });
 }

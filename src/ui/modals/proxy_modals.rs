@@ -497,8 +497,12 @@ impl ProxyModalsState {
                 ui.spacing_mut().item_spacing.x = 16.0;
 
                 // 左栏：端点列表
-                ui.allocate_ui(Vec2::new(left_w, 540.0), |ui| {
-                    egui::ScrollArea::vertical()
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 540.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(left_w);
+                        egui::ScrollArea::vertical()
                         .id_salt(egui::Id::NULL.with("proxy_endpoints_list_scroll"))
                         .max_height(540.0)
                         .show(ui, |ui| {
@@ -631,13 +635,17 @@ impl ProxyModalsState {
                 });
 
                 // 右栏：请求与响应面板
-                Frame::new()
-                    .fill(palette.bg_card)
-                    .stroke(Stroke::new(1.0, palette.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .shadow(Shadow::NONE)
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, 540.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        Frame::new()
+                            .fill(palette.bg_card)
+                            .stroke(Stroke::new(1.0, palette.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .shadow(Shadow::NONE)
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
                         ui.set_width((right_w - 26.0).max(240.0));
                         ui.set_min_height(516.0);
 
@@ -838,6 +846,7 @@ impl ProxyModalsState {
                                     .color(palette.text_muted),
                             );
                         }
+                            });
                     });
             });
         });
