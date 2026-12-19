@@ -8,7 +8,10 @@ use crate::utils::truncate_chars;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::OnceLock;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use tokio::sync::watch;
 
 struct PortalCsrfSession {
     csrf_token: String,
@@ -216,37 +219,120 @@ async fn try_manage_url(session: &PortalCsrfSession) -> Result<Option<String>, S
     }
 }
 
-pub async fn get_subscription_entry(account: &Account) -> Result<SubscriptionEntry, String> {
-    let session = open_csrf_session(account).await?;
-    if let Some(manage_url) = try_manage_url(&session).await? {
-        return Ok(SubscriptionEntry {
-            manage_url: Some(manage_url),
-            plans: Vec::new(),
-            disclaimer: Vec::new(),
-        });
-    }
-    let res: PlansResp = csrf_operation(
-        "GetAvailableSubscriptionPlans",
-        &serde_json::json!({}),
-        &session,
+type PendingSubMap<T> = HashMap<String, watch::Receiver<Option<Result<T, String>>>>;
+
+fn pending_entries() -> &'static Mutex<PendingSubMap<SubscriptionEntry>> {
+    static MAP: OnceLock<Mutex<PendingSubMap<SubscriptionEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pending_plans() -> &'static Mutex<PendingSubMap<Vec<SubscriptionPlan>>> {
+    static MAP: OnceLock<Mutex<PendingSubMap<Vec<SubscriptionPlan>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pending_checkouts() -> &'static Mutex<PendingSubMap<CheckoutResult>> {
+    static MAP: OnceLock<Mutex<PendingSubMap<CheckoutResult>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn subscription_query_id(account: &Account, scope: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(account.credentials.access_token.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    format!(
+        "{digest}|{}|{}|{}|{scope}",
+        account.credentials.region.as_deref().unwrap_or(""),
+        account.id,
+        account.idp
     )
-    .await?;
-    Ok(SubscriptionEntry {
-        manage_url: None,
-        plans: parse_plans(res.subscription_plans),
-        disclaimer: res.disclaimer.unwrap_or_default(),
+}
+
+struct SubPendingGuard<'a, T>(&'a Mutex<PendingSubMap<T>>, String);
+
+impl<T> Drop for SubPendingGuard<'_, T> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+async fn dedupe_query<T, F, Fut>(
+    map: &'static Mutex<PendingSubMap<T>>,
+    id: String,
+    f: F,
+) -> Result<T, String>
+where
+    T: Clone,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let role = {
+        let mut g = map.lock().unwrap();
+        if let Some(rx) = g.get(&id) {
+            Err(rx.clone())
+        } else {
+            let (tx, rx) = watch::channel(None);
+            g.insert(id.clone(), rx);
+            Ok(tx)
+        }
+    };
+    match role {
+        Ok(tx) => {
+            let _guard = SubPendingGuard(map, id);
+            let res = f().await;
+            let _ = tx.send(Some(res.clone()));
+            res
+        }
+        Err(mut rx) => loop {
+            if let Some(ref val) = *rx.borrow() {
+                return val.clone();
+            }
+            if rx.changed().await.is_err() {
+                return Err("订阅查询并发等待中断".to_string());
+            }
+        },
+    }
+}
+
+pub async fn get_subscription_entry(account: &Account) -> Result<SubscriptionEntry, String> {
+    let id = subscription_query_id(account, "entry");
+    dedupe_query(pending_entries(), id, || async {
+        let session = open_csrf_session(account).await?;
+        if let Some(manage_url) = try_manage_url(&session).await? {
+            return Ok(SubscriptionEntry {
+                manage_url: Some(manage_url),
+                plans: Vec::new(),
+                disclaimer: Vec::new(),
+            });
+        }
+        let res: PlansResp = csrf_operation(
+            "GetAvailableSubscriptionPlans",
+            &serde_json::json!({}),
+            &session,
+        )
+        .await?;
+        Ok(SubscriptionEntry {
+            manage_url: None,
+            plans: parse_plans(res.subscription_plans),
+            disclaimer: res.disclaimer.unwrap_or_default(),
+        })
     })
+    .await
 }
 
 pub async fn list_subscription_plans(account: &Account) -> Result<Vec<SubscriptionPlan>, String> {
-    let session = open_csrf_session(account).await?;
-    let res: PlansResp = csrf_operation(
-        "GetAvailableSubscriptionPlans",
-        &serde_json::json!({}),
-        &session,
-    )
-    .await?;
-    Ok(parse_plans(res.subscription_plans))
+    let id = subscription_query_id(account, "plans");
+    dedupe_query(pending_plans(), id, || async {
+        let session = open_csrf_session(account).await?;
+        let res: PlansResp = csrf_operation(
+            "GetAvailableSubscriptionPlans",
+            &serde_json::json!({}),
+            &session,
+        )
+        .await?;
+        Ok(parse_plans(res.subscription_plans))
+    })
+    .await
 }
 
 pub async fn create_subscription_checkout(
@@ -257,19 +343,36 @@ pub async fn create_subscription_checkout(
     if subscription_type.is_empty() {
         return Err("缺少订阅类型".to_string());
     }
-    let session = open_csrf_session(account).await?;
-    if reject_subscribed && try_manage_url(&session).await?.is_some() {
-        return Err("该账号已有订阅，不能再生成新的订阅链接".to_string());
-    }
-    let res: ManageUrlResp = csrf_operation(
-        "GenerateSubscriptionManagementUrl",
-        &serde_json::json!({ "subscriptionType": subscription_type }),
-        &session,
-    )
-    .await?;
-    let url = res
-        .encoded_verification_url
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "接口没有返回支付链接".to_string())?;
-    Ok(CheckoutResult { url })
+    let scope = format!("checkout|{subscription_type}|{reject_subscribed}");
+    let id = subscription_query_id(account, &scope);
+    dedupe_query(pending_checkouts(), id, || async {
+        let session = open_csrf_session(account).await?;
+        let res: ManageUrlResp = csrf_operation(
+            "GenerateSubscriptionManagementUrl",
+            &serde_json::json!({ "subscriptionType": subscription_type }),
+            &session,
+        )
+        .await?;
+        let url = res
+            .encoded_verification_url
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "接口没有返回支付链接".to_string())?;
+        if reject_subscribed {
+            let origin = url::Url::parse(&url).ok().and_then(|u| {
+                if u.scheme() == "https" {
+                    u.host_str().map(|h| format!("https://{h}"))
+                } else {
+                    None
+                }
+            });
+            if origin.as_deref() == Some("https://billing.stripe.com")
+                || (origin.as_deref() != Some("https://checkout.stripe.com")
+                    && try_manage_url(&session).await?.is_some())
+            {
+                return Err("该账号已有订阅，不能再生成新的订阅链接".to_string());
+            }
+        }
+        Ok(CheckoutResult { url })
+    })
+    .await
 }

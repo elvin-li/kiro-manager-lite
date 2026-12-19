@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub const LOG_CAPACITY: usize = 150;
+pub const LOG_CAPACITY: usize = 300;
 const FLUSH_DELAY_MS: u64 = 1_500;
 const LOG_STORE_NAME: &str = "kiro-proxy-logs";
 
@@ -23,6 +23,10 @@ pub struct ProxyStats {
     pub input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
 }
 
 pub fn empty_stats() -> ProxyStats {

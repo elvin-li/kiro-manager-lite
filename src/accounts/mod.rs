@@ -5,9 +5,9 @@ pub mod scheduler;
 pub mod usage_history;
 
 use crate::kiro::api::{
-    get_usage_and_limits, get_user_info, is_auth_scope_error, is_banned_error,
-    list_available_profiles, parse_usage_response, refresh_token_by_method, TokenRefreshResult,
-    UsageResponse,
+    get_portal_usage_if_enabled, get_user_info, is_auth_scope_error, is_banned_error,
+    list_available_profiles, parse_usage_response, refresh_token_by_method, rest_get_usage_limits,
+    TokenRefreshResult, UsageResponse,
 };
 use crate::kiro::auth::{
     profile_arn_candidates, read_kiro_auth_token, resolve_profile_arn, write_kiro_auth_token,
@@ -15,6 +15,10 @@ use crate::kiro::auth::{
 };
 use crate::kiro::cli_auth::{assert_kiro_cli_db, write_kiro_cli_auth, WriteKiroCliInput};
 use crate::kiro::profile::schedule_ide_usage_refresh;
+use crate::kiro::profile_arn::{
+    may_retry_profile, profile_arn_candidates as resolve_profile_candidates, AccountIdentity,
+    ProfileOperation,
+};
 use crate::logging::log;
 use crate::types::{
     is_credential_rejected, Account, AccountSnapshot, KiroCliLoginInput, KiroCliLoginResult,
@@ -146,35 +150,7 @@ fn assert_refresh_credentials(cred: &RefreshCredentials<'_>, oidc_error: &str) -
 struct UsageIdentity<'a> {
     profile_arn: Option<&'a str>,
     auth_method: Option<&'a str>,
-    provider: Option<&'a str>,
     region: Option<&'a str>,
-}
-
-async fn usage_arn_candidates(access_token: &str, input: &UsageIdentity<'_>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut push = |arn: Option<&str>| {
-        if let Some(a) = arn.filter(|s| !s.is_empty()) {
-            let s = a.to_string();
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    };
-
-    push(input.profile_arn);
-    if input.provider == Some("Enterprise") {
-        let profiles = list_available_profiles(access_token, input.region).await;
-        if let Some(real) = profiles.first() {
-            push(Some(real.as_str()));
-        }
-    }
-    let resolved = resolve_profile_arn(None, input.auth_method, input.provider, input.region);
-    push(Some(&resolved));
-    out
-}
-
-fn is_arn_rejection(msg: &str) -> bool {
-    is_auth_scope_error(msg) || msg.to_lowercase().contains("profilearn")
 }
 
 async fn with_retry<T, F, Fut>(label: &str, mut f: F) -> Result<T, (String, Option<bool>)>
@@ -214,12 +190,48 @@ async fn query_usage(
     idp: &str,
     input: &UsageIdentity<'_>,
 ) -> Result<(UsageResponse, Option<String>), String> {
-    let candidates = usage_arn_candidates(access_token, input).await;
+    if let Some(portal) = with_retry("查询用量", || async {
+        get_portal_usage_if_enabled(access_token, idp)
+            .await
+            .map_err(|e| (e, None))
+    })
+    .await
+    .map_err(|(e, _)| e)?
+    {
+        // 门户成功不代表验证过企业 ARN，沿用已有值，不生成兜底值
+        let profile_arn = if idp == "Enterprise" {
+            input.profile_arn.map(ToString::to_string)
+        } else {
+            Some(resolve_profile_arn(
+                input.profile_arn,
+                input.auth_method,
+                Some(idp),
+                input.region,
+            ))
+        };
+        return Ok((portal, profile_arn));
+    }
+
+    let identity = AccountIdentity {
+        profile_arn: input.profile_arn.map(ToString::to_string),
+        region: input.region.map(ToString::to_string),
+        idp: Some(idp.to_string()),
+        auth_method: input.auth_method.map(ToString::to_string),
+    };
+    let mut iter = resolve_profile_candidates(access_token, identity, ProfileOperation::Usage);
     let mut last_error = String::from("查询用量失败");
 
-    for candidate in candidates {
+    loop {
+        let candidate = match iter.next().await {
+            Ok(Some(arn)) => arn,
+            Ok(None) => break,
+            Err(err) => {
+                last_error = err;
+                break;
+            }
+        };
         match with_retry("查询用量", || async {
-            get_usage_and_limits(access_token, idp, Some(&candidate), input.region)
+            rest_get_usage_limits(access_token, Some(&candidate), input.region)
                 .await
                 .map_err(|e| (e, None))
         })
@@ -228,7 +240,7 @@ async fn query_usage(
             Ok(usage) => return Ok((usage, Some(candidate))),
             Err((msg, _)) => {
                 last_error = msg.clone();
-                if is_banned_error(&msg) || !is_arn_rejection(&msg) {
+                if is_banned_error(&msg) || !may_retry_profile(&msg) {
                     return Err(msg);
                 }
             }
@@ -269,6 +281,10 @@ async fn refresh_with_retry(
 }
 
 pub async fn verify_credentials(input: VerifyCredentialsInput) -> Result<AccountSnapshot, String> {
+    crate::net::direct_renewal::with_cloud_import(verify_credentials_inner(input)).await
+}
+
+async fn verify_credentials_inner(input: VerifyCredentialsInput) -> Result<AccountSnapshot, String> {
     let client_id = input.client_id.as_deref().unwrap_or("");
     let client_secret = input.client_secret.as_deref().unwrap_or("");
     let region = input
@@ -312,7 +328,6 @@ pub async fn verify_credentials(input: VerifyCredentialsInput) -> Result<Account
         &UsageIdentity {
             profile_arn: input.profile_arn.as_deref(),
             auth_method: Some(&auth_method),
-            provider: Some(provider),
             region: Some(region),
         },
     )
@@ -361,9 +376,6 @@ pub async fn check_account_status(account: &Account) -> Result<AccountSnapshot, 
             .clone()
             .or_else(|| account.credentials.profile_arn.clone());
         let auth_method_owned = auth_method.map(ToString::to_string);
-        let provider_owned = provider
-            .map(ToString::to_string)
-            .or_else(|| Some(account.idp.clone()));
         let region_owned = region.to_string();
         let fallback_email = account.email.clone();
 
@@ -374,7 +386,6 @@ pub async fn check_account_status(account: &Account) -> Result<AccountSnapshot, 
                 &UsageIdentity {
                     profile_arn: profile_arn.as_deref(),
                     auth_method: auth_method_owned.as_deref(),
-                    provider: provider_owned.as_deref(),
                     region: Some(&region_owned),
                 },
             )
@@ -802,9 +813,14 @@ pub async fn switch_account(input: SwitchAccountInput) -> Result<SwitchAccountRe
 
     for candidate in candidates {
         match with_retry("校验 profileArn", || async {
-            get_usage_and_limits(&access_token, &idp, candidate.as_deref(), Some(region))
-                .await
-                .map_err(|e| (e, None))
+            crate::kiro::api::get_usage_and_limits(
+                &access_token,
+                &idp,
+                candidate.as_deref(),
+                Some(region),
+            )
+            .await
+            .map_err(|e| (e, None))
         })
         .await
         {

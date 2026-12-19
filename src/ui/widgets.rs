@@ -1282,6 +1282,12 @@ pub fn modal_window<R>(
         return None;
     }
     paint_modal_backdrop(ctx, id_source);
+    let content_rect = ctx.content_rect();
+    let screen_w = content_rect.width().max(640.0);
+    let screen_h = content_rect.height().max(400.0);
+    let max_w = width.max(760.0).min((screen_w - 32.0).max(360.0));
+    let max_h = (screen_h - 48.0).max(280.0);
+    let body_max_h = (screen_h - 110.0).max(220.0);
     let mut out = None;
     let is_dark = ctx.theme() == egui::Theme::Dark;
     let frame = Frame::window(&ctx.style_of(if is_dark { egui::Theme::Dark } else { egui::Theme::Light }))
@@ -1293,11 +1299,19 @@ pub fn modal_window<R>(
         .open(open)
         .collapsible(false)
         .resizable(true)
-        .default_width(width)
-        .max_width(width.max(760.0))
+        .constrain(true)
+        .default_width(width.min(max_w))
+        .max_width(max_w)
+        .max_height(max_h)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            out = Some(add_contents(ui));
+            egui::ScrollArea::vertical()
+                .id_salt((id_source, "_modal_body"))
+                .max_height(body_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    out = Some(add_contents(ui));
+                });
         });
     out
 }

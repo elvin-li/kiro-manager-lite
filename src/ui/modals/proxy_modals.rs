@@ -1,5 +1,6 @@
 // 反代模态框集合：API 端点一览与在线调试（ProxyEndpointsModal）、多 API Key 管理与用量统计（ProxyKeysModal）
 use crate::events::{repaint, toast, AppEvent};
+use crate::i18n::{t, tr};
 use crate::proxy::{
     apply_proxy_config, create_proxy_key, delete_proxy_key, list_proxy_keys, proxy_key_usage,
     proxy_status, reset_proxy_key_usage, set_default_proxy_key, try_proxy_endpoint,
@@ -481,7 +482,13 @@ impl ProxyModalsState {
 
         let mut open = self.endpoints_open;
         let modal_w = (ctx.content_rect().width() - 48.0).clamp(760.0, 1140.0);
-        modal_window(ctx, "proxy_endpoints_modal", "API 端点", modal_w, &mut open, |ui| {
+        modal_window(
+            ctx,
+            "proxy_endpoints_modal",
+            &t("proxy.apiEndpoints"),
+            modal_w,
+            &mut open,
+            |ui| {
             let avail_w = ui.available_width();
             let left_w = 390.0_f32.min(avail_w * 0.42);
             let right_w = (avail_w - left_w - 16.0).max(280.0);
@@ -496,8 +503,11 @@ impl ProxyModalsState {
                         .max_height(540.0)
                         .show(ui, |ui| {
                             for (g_idx, (group, title)) in [
-                                (EndpointGroup::Api, "API 端点"),
-                                (EndpointGroup::Admin, "管理 API（需要 API Key）"),
+                                (EndpointGroup::Api, tr("proxy.apiEndpoints", "API 端点")),
+                                (
+                                    EndpointGroup::Admin,
+                                    tr("proxyUi.endpointAdminTitle", "管理 API（需要 API Key）"),
+                                ),
                             ]
                             .iter()
                             .enumerate()
@@ -505,7 +515,7 @@ impl ProxyModalsState {
                                 if g_idx > 0 {
                                     ui.add_space(10.0);
                                 }
-                                ui.label(strong(*title, 12.0).color(palette.text_muted));
+                                ui.label(strong(title, 12.0).color(palette.text_muted));
                                 ui.add_space(6.0);
 
                                 for &ep in ENDPOINTS.iter().filter(|e| e.group == *group) {
@@ -1546,7 +1556,9 @@ impl ProxyModalsState {
         if rows.is_empty() {
             ui.add_space(24.0);
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("还没有用量").color(palette.text_muted));
+                ui.label(
+                    RichText::new(tr("proxyUi.noUsage", "还没有用量")).color(palette.text_muted),
+                );
             });
             return;
         }
@@ -1595,21 +1607,23 @@ impl ProxyModalsState {
             palette,
             &cols,
             &[
-                ("时间", Align::LEFT),
-                ("模型", Align::LEFT),
-                ("协议", Align::LEFT),
-                ("状态", Align::LEFT),
-                ("输入", Align::RIGHT),
-                ("输出", Align::RIGHT),
-                ("积分", Align::RIGHT),
-                ("耗时", Align::RIGHT),
+                (&tr("proxy.colTime", "时间"), Align::LEFT),
+                (&tr("proxyUi.model", "模型"), Align::LEFT),
+                (&tr("proxyUi.protocol", "协议"), Align::LEFT),
+                (&tr("proxy.colStatus", "状态"), Align::LEFT),
+                (&tr("proxy.colInput", "输入"), Align::RIGHT),
+                (&tr("proxy.colOutput", "输出"), Align::RIGHT),
+                (&tr("proxyUi.credits", "积分"), Align::RIGHT),
+                (&tr("proxy.colDuration", "耗时"), Align::RIGHT),
             ],
         );
 
         if usage.recent.is_empty() {
             ui.add_space(24.0);
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("还没有用量").color(palette.text_muted));
+                ui.label(
+                    RichText::new(tr("proxyUi.noUsage", "还没有用量")).color(palette.text_muted),
+                );
             });
             return;
         }

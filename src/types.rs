@@ -1186,6 +1186,8 @@ pub struct ProxyConfig {
     pub heartbeat_enabled: bool,
     #[serde(default = "default_heartbeat")]
     pub heartbeat_interval_sec: u64,
+    #[serde(default = "default_true")]
+    pub session_sticky: bool,
     #[serde(default)]
     pub auto_start: bool,
     #[serde(flatten)]
@@ -1262,6 +1264,7 @@ impl Default for ProxyConfig {
             upstream_keep_alive_sec: 60,
             heartbeat_enabled: true,
             heartbeat_interval_sec: 15,
+            session_sticky: true,
             auto_start: false,
             extra: Map::new(),
         }
@@ -1347,6 +1350,16 @@ pub struct ProxyLogEntry {
     pub input_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_estimated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credits: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1571,6 +1584,8 @@ pub struct UpdateProgress {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default = "default_language_setting")]
+    pub language: String,
     #[serde(default = "default_primary_color")]
     pub primary_color: String,
     #[serde(default = "default_auto")]
@@ -1613,14 +1628,28 @@ pub struct AppSettings {
     pub refresh_throttle_every: u64,
     #[serde(default = "default_thirty")]
     pub refresh_throttle_wait_seconds: u64,
+    #[serde(default = "default_true")]
+    pub skip_exhausted_account_usage: bool,
+    #[serde(default)]
+    pub skip_exhausted_account_key: bool,
     #[serde(default = "default_rest")]
     pub usage_api_type: String,
     #[serde(default = "default_fifty")]
     pub import_concurrency: u64,
+    #[serde(default = "default_three")]
+    pub batch_concurrency: u64,
     #[serde(default)]
     pub proxy_enabled: bool,
     #[serde(default)]
     pub proxy_url: String,
+    #[serde(default = "default_true")]
+    pub cloud_enabled: bool,
+    #[serde(default = "default_cloud_url")]
+    pub cloud_url: String,
+    #[serde(default)]
+    pub cloud_custom_urls: Vec<String>,
+    #[serde(default)]
+    pub cloud_custom_modes: HashMap<String, String>,
     #[serde(default = "default_true")]
     pub confirm_before_delete: bool,
     #[serde(default = "default_true")]
@@ -1633,6 +1662,10 @@ pub struct AppSettings {
     pub api_key_throttle_every: u64,
     #[serde(default = "default_thirty")]
     pub api_key_throttle_wait_seconds: u64,
+    #[serde(default = "default_true")]
+    pub skip_exhausted_key_usage: bool,
+    #[serde(default = "default_management")]
+    pub key_usage_api_type: String,
     #[serde(default = "default_true")]
     pub confirm_before_delete_api_key: bool,
     #[serde(default = "default_true")]
@@ -1669,6 +1702,18 @@ pub struct AppSettings {
     pub extra: Map<String, Value>,
 }
 
+fn default_language_setting() -> String {
+    "zh-CN".to_string()
+}
+fn default_three() -> u64 {
+    3
+}
+fn default_cloud_url() -> String {
+    "https://kiro.life".to_string()
+}
+fn default_management() -> String {
+    "management".to_string()
+}
 fn default_primary_color() -> String {
     DEFAULT_PRIMARY_COLOR.to_string()
 }
@@ -1736,6 +1781,7 @@ fn default_key_privacy_fields() -> Vec<String> {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            language: "system".to_string(),
             primary_color: default_primary_color(),
             theme_mode: "auto".to_string(),
             layout_mode: "side".to_string(),
@@ -1757,16 +1803,25 @@ impl Default for AppSettings {
             concurrency: 5,
             refresh_throttle_every: 100,
             refresh_throttle_wait_seconds: 30,
+            skip_exhausted_account_usage: true,
+            skip_exhausted_account_key: false,
             usage_api_type: "rest".to_string(),
             import_concurrency: 50,
+            batch_concurrency: 3,
             proxy_enabled: false,
             proxy_url: String::new(),
+            cloud_enabled: true,
+            cloud_url: default_cloud_url(),
+            cloud_custom_urls: Vec::new(),
+            cloud_custom_modes: HashMap::new(),
             confirm_before_delete: true,
             auto_refresh_api_key_usage: true,
             api_key_usage_refresh_interval: 5,
             api_key_refresh_concurrency: 5,
             api_key_throttle_every: 100,
             api_key_throttle_wait_seconds: 30,
+            skip_exhausted_key_usage: true,
+            key_usage_api_type: "management".to_string(),
             confirm_before_delete_api_key: true,
             backup_enabled: true,
             backup_cycle: BackupCycle::default(),
@@ -2383,3 +2438,257 @@ pub fn is_key_trashed(k: &KeyEntry) -> bool {
 
 pub const KIRO_SDK_VERSIONS_JSON: &str =
     include_str!("../resources/kiro-sdk-versions.json");
+
+// ============ 云端转发 ============
+
+pub const DEFAULT_CLOUD_URL: &str = "https://kiro.life";
+pub const CLOUD_PRESETS: &[(&str, &str)] = &[
+    ("https://kiro.life", "relay"),
+    ("https://kiro.mom", "direct"),
+    ("https://kiro.bar", "direct"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConfirmation {
+    pub origin: String,
+    pub previous: String,
+    pub was_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudTestResult {
+    pub ok: bool,
+    pub origin: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudConsent {
+    pub protocol: String,
+    pub origin: String,
+    pub mode: String,
+}
+
+// ============ API 反代（第三方供应商） ============
+
+pub const DEFAULT_RELAY_SERVER_PORT: u16 = 8991;
+pub const RELAY_PROTOCOLS: &[&str] = &["anthropic", "openai", "responses"];
+pub const RELAY_EFFORT_LEVELS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayFetchedModel {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayModelMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub efforts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub consensus_of: Option<usize>,
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayModelMetaResult {
+    pub metadata: HashMap<String, RelayModelMeta>,
+    pub models_dev_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_dev_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayProvider {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub website_url: Option<String>,
+    pub api_key: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<RelayModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayProviderInput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub website_url: Option<String>,
+    pub api_key: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    #[serde(default)]
+    pub models: Vec<RelayModel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayState {
+    #[serde(default)]
+    pub providers: Vec<RelayProvider>,
+    pub current_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayModelFetchResult {
+    pub models: Vec<RelayFetchedModel>,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayLatencyResult {
+    pub url: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayServerConfig {
+    #[serde(default = "default_relay_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+fn default_relay_port() -> u16 {
+    DEFAULT_RELAY_SERVER_PORT
+}
+
+impl Default for RelayServerConfig {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_RELAY_SERVER_PORT,
+            disabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayServerStatus {
+    #[serde(default)]
+    pub disabled: bool,
+    pub running: bool,
+    pub port: u16,
+    pub base_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayCloseResult {
+    pub restored: Vec<String>,
+    pub failures: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayLogEntry {
+    pub id: u64,
+    pub at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub protocol: String,
+    pub path: String,
+    pub stream: bool,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_model: Option<String>,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ProxyClientConnection {
+    Local,
+    Relay {
+        #[serde(rename = "providerId")]
+        provider_id: String,
+    },
+}

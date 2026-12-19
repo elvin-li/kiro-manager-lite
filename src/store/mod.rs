@@ -4,10 +4,12 @@ use crate::events::{emit, AppEvent};
 use crate::logging::log;
 use crate::runtime::spawn;
 use crate::types::{
-    normalize_subscription_type, AccountStoreData, AppSettings, KeyGatewayData, MachineIdBackup,
-    ProxyAccountUsage, ProxyApiKey, ProxyConfig, ProxyKeyUsage, ProxyModelCache,
-    DEFAULT_AWS_SDK_VERSION, DEFAULT_KIRO_IDE_VERSION, DEFAULT_PRIMARY_COLOR,
-    DEFAULT_REGION, LEGACY_DEFAULT_AWS_SDK_VERSION, LEGACY_DEFAULT_KIRO_IDE_VERSION,
+    normalize_subscription_type, AccountStoreData, AppSettings, CloudConfirmation, CloudConsent,
+    KeyGatewayData, MachineIdBackup, ProxyAccountUsage, ProxyApiKey, ProxyClientConnection,
+    ProxyConfig, ProxyKeyUsage, ProxyModelCache, RelayProvider, RelayServerConfig, RelayState,
+    CLOUD_PRESETS, DEFAULT_AWS_SDK_VERSION, DEFAULT_CLOUD_URL, DEFAULT_KIRO_IDE_VERSION,
+    DEFAULT_PRIMARY_COLOR, DEFAULT_REGION, LEGACY_DEFAULT_AWS_SDK_VERSION,
+    LEGACY_DEFAULT_KIRO_IDE_VERSION,
 };
 use crate::utils::write_file_atomic_sync;
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
@@ -126,6 +128,8 @@ pub struct StoreSchema {
     #[serde(default)]
     pub proxy_client_paths: HashMap<String, String>,
     #[serde(default)]
+    pub proxy_client_connections: HashMap<String, ProxyClientConnection>,
+    #[serde(default)]
     pub proxy_api_keys: Vec<ProxyApiKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_key_usage: Option<HashMap<String, ProxyKeyUsage>>,
@@ -133,6 +137,14 @@ pub struct StoreSchema {
     pub proxy_payload_default153600: bool,
     #[serde(default)]
     pub proxy_require_key_default: bool,
+    #[serde(default)]
+    pub relay_providers: Vec<RelayProvider>,
+    #[serde(default)]
+    pub relay_current_id: Option<String>,
+    #[serde(default)]
+    pub relay_server_config: RelayServerConfig,
+    #[serde(default)]
+    pub relay_client_keys: HashMap<String, String>,
     #[serde(default)]
     pub kiro_cli_env_backup: Option<KiroCliEnvBackup>,
     #[serde(flatten)]
@@ -155,10 +167,15 @@ impl Default for StoreSchema {
             proxy_codex_template: None,
             proxy_client_backups: HashMap::new(),
             proxy_client_paths: HashMap::new(),
+            proxy_client_connections: HashMap::new(),
             proxy_api_keys: Vec::new(),
             proxy_key_usage: None,
             proxy_payload_default153600: false,
             proxy_require_key_default: false,
+            relay_providers: Vec::new(),
+            relay_current_id: None,
+            relay_server_config: RelayServerConfig::default(),
+            relay_client_keys: HashMap::new(),
             kiro_cli_env_backup: None,
             extra: Map::new(),
         }
@@ -408,6 +425,7 @@ pub fn parse_schema_resilient(text: &str) -> Result<StoreSchema, String> {
     schema.proxy_codex_template = parse_opt_section(&mut root, "proxyCodexTemplate");
     schema.proxy_client_backups = parse_section(&mut root, "proxyClientBackups");
     schema.proxy_client_paths = parse_section(&mut root, "proxyClientPaths");
+    schema.proxy_client_connections = parse_section(&mut root, "proxyClientConnections");
     schema.proxy_api_keys = parse_section(&mut root, "proxyApiKeys");
     schema.proxy_key_usage = parse_opt_section(&mut root, "proxyKeyUsage");
     schema.proxy_payload_default153600 = root
@@ -418,6 +436,10 @@ pub fn parse_schema_resilient(text: &str) -> Result<StoreSchema, String> {
         .remove("proxyRequireKeyDefault")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    schema.relay_providers = parse_section(&mut root, "relayProviders");
+    schema.relay_current_id = parse_opt_section(&mut root, "relayCurrentId");
+    schema.relay_server_config = parse_section(&mut root, "relayServerConfig");
+    schema.relay_client_keys = parse_section(&mut root, "relayClientKeys");
     schema.kiro_cli_env_backup = parse_opt_section(&mut root, "kiroCliEnvBackup");
     schema.extra = root;
     Ok(schema)
@@ -661,6 +683,9 @@ pub fn get_settings() -> AppSettings {
     let mut obj = raw_val.as_object().cloned().unwrap_or_default();
     let dark_mode = obj.remove("darkMode");
     let has_theme_mode = obj.contains_key("themeMode");
+    let has_language = obj.contains_key("language");
+    let has_any_existing_setting = !obj.is_empty();
+    let has_cloud_enabled = obj.contains_key("cloudEnabled");
 
     let mut base = serde_json::to_value(AppSettings::default())
         .ok()
@@ -687,7 +712,155 @@ pub fn get_settings() -> AppSettings {
         merged.kiro_ide_version = DEFAULT_KIRO_IDE_VERSION.to_string();
         merged.aws_sdk_version = DEFAULT_AWS_SDK_VERSION.to_string();
     }
+    if (has_any_existing_setting && !has_language)
+        || !crate::i18n::is_language_setting(&merged.language)
+    {
+        merged.language = "zh-CN".to_string();
+    }
+    if !matches!(merged.key_usage_api_type.as_str(), "management" | "rest" | "cbor") {
+        merged.key_usage_api_type = "management".to_string();
+    }
+    merged.batch_concurrency = merged.batch_concurrency.clamp(1, 20);
+    // Normalize cloud URL & custom history
+    let origin = normalize_cloud_origin(&merged.cloud_url);
+    if !has_cloud_enabled {
+        merged.cloud_enabled = true;
+        merged.cloud_url = origin.unwrap_or_else(|| DEFAULT_CLOUD_URL.to_string());
+    } else {
+        merged.cloud_url = origin.unwrap_or_else(|| DEFAULT_CLOUD_URL.to_string());
+    }
+    merged.cloud_custom_urls = normalize_cloud_history(&merged.cloud_custom_urls, &merged.cloud_url);
     merged
+        .cloud_custom_modes
+        .retain(|k, v| merged.cloud_custom_urls.contains(k) && matches!(v.as_str(), "relay" | "direct"));
+    merged
+}
+
+pub fn normalize_cloud_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return None;
+    }
+    if !trimmed.to_ascii_lowercase().starts_with("https://") {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() || parsed.port() == Some(0) {
+        return None;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+fn is_cloud_preset(origin: &str) -> bool {
+    CLOUD_PRESETS.iter().any(|(u, _)| *u == origin)
+}
+
+pub fn normalize_cloud_history(list: &[String], active: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in std::iter::once(active).chain(list.iter().map(String::as_str)) {
+        if let Some(norm) = normalize_cloud_origin(item) {
+            if !is_cloud_preset(&norm) && !out.contains(&norm) {
+                out.push(norm);
+                if out.len() >= 20 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn confirm_cloud(choice: &CloudConfirmation, mode: &str) -> Result<AppSettings, String> {
+    let current = get_settings();
+    let origin = normalize_cloud_origin(&choice.origin)
+        .ok_or_else(|| "无效的云端转发地址".to_string())?;
+    if !is_cloud_preset(&origin) && !current.cloud_custom_urls.contains(&origin) {
+        return Err("未知的云端转发地址".to_string());
+    }
+    let consent = CloudConsent {
+        protocol: "kiro-tls-v1".to_string(),
+        origin: origin.clone(),
+        mode: mode.to_string(),
+    };
+    let patch = serde_json::json!({
+        "cloudEnabled": true,
+        "cloudUrl": origin,
+        "cloudConsent": consent,
+    });
+    Ok(set_settings(patch))
+}
+
+pub fn upsert_custom_cloud_url(
+    raw_url: &str,
+    mode: &str,
+    replace_existing: Option<&str>,
+) -> Result<AppSettings, String> {
+    let norm = normalize_cloud_origin(raw_url)
+        .ok_or_else(|| "请输入有效的 HTTPS 源地址（如 https://relay.example.com）".to_string())?;
+    if is_cloud_preset(&norm) {
+        return Err("不能添加官方预设地址".to_string());
+    }
+    let current = get_settings();
+    let mut urls = current.cloud_custom_urls.clone();
+    let mut modes = current.cloud_custom_modes.clone();
+    if let Some(old) = replace_existing {
+        let old_norm = normalize_cloud_origin(old).unwrap_or_else(|| old.to_string());
+        if old_norm != norm && urls.contains(&norm) {
+            return Err("该自定义地址已存在".to_string());
+        }
+        if let Some(pos) = urls.iter().position(|u| u == &old_norm) {
+            urls[pos] = norm.clone();
+        } else if !urls.contains(&norm) {
+            urls.insert(0, norm.clone());
+        }
+        modes.remove(&old_norm);
+        modes.insert(norm.clone(), if mode == "direct" { "direct" } else { "relay" }.to_string());
+        let mut patch = serde_json::json!({
+            "cloudCustomUrls": urls,
+            "cloudCustomModes": modes,
+        });
+        if current.cloud_url == old_norm {
+            patch.as_object_mut().unwrap().insert("cloudUrl".to_string(), Value::String(norm));
+        }
+        return Ok(set_settings(patch));
+    }
+    if urls.contains(&norm) {
+        return Err("该自定义地址已存在".to_string());
+    }
+    urls.insert(0, norm.clone());
+    modes.insert(norm, if mode == "direct" { "direct" } else { "relay" }.to_string());
+    Ok(set_settings(serde_json::json!({
+        "cloudCustomUrls": urls,
+        "cloudCustomModes": modes,
+    })))
+}
+
+pub fn delete_custom_cloud_url(raw_url: &str) -> AppSettings {
+    let current = get_settings();
+    let target = normalize_cloud_origin(raw_url).unwrap_or_else(|| raw_url.to_string());
+    let mut urls = current.cloud_custom_urls.clone();
+    urls.retain(|u| u != &target);
+    let mut modes = current.cloud_custom_modes.clone();
+    modes.remove(&target);
+    let mut patch = serde_json::json!({
+        "cloudCustomUrls": urls,
+        "cloudCustomModes": modes,
+    });
+    if current.cloud_url == target {
+        let obj = patch.as_object_mut().unwrap();
+        obj.insert("cloudUrl".to_string(), Value::String(DEFAULT_CLOUD_URL.to_string()));
+        obj.insert("cloudEnabled".to_string(), Value::Bool(false));
+    }
+    set_settings(patch)
 }
 
 pub fn set_settings(patch: Value) -> AppSettings {
@@ -1110,4 +1283,175 @@ pub fn set_shell_approve_backup(backup: Option<ShellApproveBackup>) {
         }
     }
     mark_dirty_and_schedule();
+}
+
+// ============ Proxy Client Connection Ownership ============
+
+pub fn get_proxy_client_connection(target: &str) -> Option<ProxyClientConnection> {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    g.snapshot
+        .as_ref()
+        .unwrap()
+        .proxy_client_connections
+        .get(target)
+        .cloned()
+}
+
+pub fn set_proxy_client_connection(target: &str, connection: Option<ProxyClientConnection>) {
+    {
+        let mut g = runtime().write().unwrap();
+        ensure_loaded_locked(&mut g);
+        if g.load_failed_lock {
+            return;
+        }
+        let map = &mut g.snapshot.as_mut().unwrap().proxy_client_connections;
+        if let Some(conn) = connection {
+            map.insert(target.to_string(), conn);
+        } else {
+            map.remove(target);
+        }
+    }
+    mark_dirty_and_schedule();
+}
+
+// ============ API Relay Providers, Keys & Server Config ============
+
+pub fn has_relay_providers() -> bool {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    !g.snapshot.as_ref().unwrap().relay_providers.is_empty()
+}
+
+pub fn get_relay_providers() -> Vec<RelayProvider> {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    g.snapshot.as_ref().unwrap().relay_providers.clone()
+}
+
+pub fn get_relay_provider(id: &str) -> Option<RelayProvider> {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    g.snapshot
+        .as_ref()
+        .unwrap()
+        .relay_providers
+        .iter()
+        .find(|p| p.id == id)
+        .cloned()
+}
+
+pub fn current_relay_provider() -> Option<RelayProvider> {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    let snap = g.snapshot.as_ref().unwrap();
+    let cur = snap.relay_current_id.as_deref()?;
+    snap.relay_providers.iter().find(|p| p.id == cur).cloned()
+}
+
+pub fn set_relay_providers(providers: Vec<RelayProvider>) {
+    {
+        let mut g = runtime().write().unwrap();
+        ensure_loaded_locked(&mut g);
+        if !g.load_failed_lock {
+            g.snapshot.as_mut().unwrap().relay_providers = providers;
+        }
+    }
+    mark_dirty_and_schedule();
+}
+
+pub fn get_relay_state() -> RelayState {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    let snap = g.snapshot.as_ref().unwrap();
+    let current_id = snap
+        .relay_current_id
+        .clone()
+        .filter(|id| snap.relay_providers.iter().any(|p| &p.id == id));
+    RelayState {
+        providers: snap.relay_providers.clone(),
+        current_id,
+    }
+}
+
+pub fn set_relay_current_id(id: Option<String>) {
+    {
+        let mut g = runtime().write().unwrap();
+        ensure_loaded_locked(&mut g);
+        if !g.load_failed_lock {
+            g.snapshot.as_mut().unwrap().relay_current_id = id;
+        }
+    }
+    mark_dirty_and_schedule();
+}
+
+pub fn get_relay_server_config() -> RelayServerConfig {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    let mut cfg = g.snapshot.as_ref().unwrap().relay_server_config.clone();
+    if cfg.port == 0 {
+        cfg.port = crate::types::DEFAULT_RELAY_SERVER_PORT;
+    }
+    cfg
+}
+
+pub fn save_relay_server_config(config: RelayServerConfig) {
+    {
+        let mut g = runtime().write().unwrap();
+        ensure_loaded_locked(&mut g);
+        if !g.load_failed_lock {
+            g.snapshot.as_mut().unwrap().relay_server_config = config;
+        }
+    }
+    mark_dirty_and_schedule();
+}
+
+pub fn relay_client_key(target: &str) -> String {
+    let mut created = None;
+    let key = {
+        let mut g = runtime().write().unwrap();
+        ensure_loaded_locked(&mut g);
+        let keys = &mut g.snapshot.as_mut().unwrap().relay_client_keys;
+        if let Some(existing) = keys.get(target).filter(|s| !s.is_empty()) {
+            existing.clone()
+        } else {
+            let mut raw = [0u8; 24];
+            rand::thread_rng().fill_bytes(&mut raw);
+            let k = format!("sk-kml-relay-{}", hex::encode(raw));
+            keys.insert(target.to_string(), k.clone());
+            created = Some(k.clone());
+            k
+        }
+    };
+    if created.is_some() {
+        mark_dirty_and_schedule();
+    }
+    key
+}
+
+pub fn peek_relay_client_key(target: &str) -> String {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    g.snapshot
+        .as_ref()
+        .unwrap()
+        .relay_client_keys
+        .get(target)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn relay_target_of_key(key: &str) -> Option<String> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    g.snapshot
+        .as_ref()
+        .unwrap()
+        .relay_client_keys
+        .iter()
+        .find(|(_, v)| v.as_str() == key)
+        .map(|(k, _)| k.clone())
 }

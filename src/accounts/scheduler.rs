@@ -9,8 +9,8 @@ use crate::runtime::spawn;
 use crate::store::aux::{read_aux_field, set_aux_field};
 use crate::store::{get_account_data, get_account_data_arc, get_settings, set_account_data};
 use crate::types::{
-    is_account_trashed, is_credential_rejected, RefreshStepCount, RefreshStepResult,
-    RefreshTaskItem, RefreshTaskLog,
+    is_account_trashed, is_credential_rejected, is_key_trashed, Account, KeyEntry,
+    RefreshStepCount, RefreshStepResult, RefreshTaskItem, RefreshTaskLog,
 };
 use crate::utils::now_ms;
 use serde::{Deserialize, Serialize};
@@ -192,14 +192,129 @@ pub fn cancel_all_tasks() {
     }
 }
 
-/// 判断是否应跳过用量刷新（与 frontend `shouldSkipAccountUsageRefresh` 保持一致）
-pub fn should_skip_usage_refresh(acc: &crate::types::Account) -> bool {
-    if is_account_trashed(acc) || acc.status == "banned" {
+/// 全量 / 自动刷新用量时跳过的原因：invalid 封禁或凭证失效，exhausted 额度已用完
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageSkipReason {
+    Invalid,
+    Exhausted,
+}
+
+/// 账号刷新计划：分别决定密钥步骤和积分步骤是否执行
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountRefreshPlan {
+    pub key: bool,
+    pub usage: bool,
+    pub reason: Option<UsageSkipReason>,
+}
+
+/// 批量刷新跳过凭据拒绝、权限不足和账号封禁，限流与服务端故障仍可重试
+pub fn is_permanent_failure(message: &str) -> bool {
+    let m = message.to_lowercase();
+    if m.is_empty() {
+        return false;
+    }
+    // 限流与服务端故障优先判定为临时故障
+    if m.contains("429") || m.contains("too many requests") {
+        return false;
+    }
+    let has_5xx = m.as_bytes().windows(3).enumerate().any(|(i, w)| {
+        w[0] == b'5'
+            && w[1].is_ascii_digit()
+            && w[2].is_ascii_digit()
+            && (i == 0 || !m.as_bytes()[i - 1].is_ascii_alphanumeric())
+            && (i + 3 == m.len() || !m.as_bytes()[i + 3].is_ascii_alphanumeric())
+    });
+    if has_5xx || m.contains("timeout") || m.contains("fetch failed") {
+        return false;
+    }
+    if is_credential_rejected(&m) {
+        return true;
+    }
+    if m.contains("accountsuspended")
+        || m.contains("suspended")
+        || m.contains("banned")
+        || message.contains("封禁")
+    {
+        return true;
+    }
+    m.contains("403") || m.contains("forbidden")
+}
+
+/// 还没到额度重置时间（没有重置时间也算没到）
+pub fn before_reset(reset_at: Option<i64>, now: i64) -> bool {
+    !reset_at.is_some_and(|r| r > 0 && now >= r)
+}
+
+fn parse_reset_date_ms(raw: Option<&str>) -> Option<i64> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.timestamp_millis());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(dt.and_utc().timestamp_millis());
+    }
+    if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt.and_utc().timestamp_millis());
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0).map(|dt| dt.and_utc().timestamp_millis());
+    }
+    None
+}
+
+/// 账号额度已用完且还没到重置时间；开启了超额付费（overageEnabled）的账号不算用完
+pub fn is_account_usage_exhausted(account: &Account, now: i64) -> bool {
+    let usage = &account.usage;
+    if !(usage.limit > 0.0) || usage.current < usage.limit {
+        return false;
+    }
+    if usage
+        .resource_detail
+        .as_ref()
+        .and_then(|d| d.overage_enabled)
+        == Some(true)
+    {
+        return false;
+    }
+    let reset_at = parse_reset_date_ms(usage.next_reset_date.as_deref())
+        .or(account.subscription.expires_at);
+    before_reset(reset_at, now)
+}
+
+/// API Key 额度已用完且还没到重置时间
+pub fn is_key_usage_exhausted(entry: &KeyEntry, now: i64) -> bool {
+    let total = entry.total_credits.unwrap_or(0.0);
+    if !(total > 0.0) || entry.used_credits.unwrap_or(0.0) < total {
+        return false;
+    }
+    before_reset(entry.next_reset_at, now)
+}
+
+/// IDE 当前账号必须保持密钥刷新，避免影响正在使用的会话
+pub fn skips_exhausted_key(account: &Account, skip_key: bool, now: i64) -> bool {
+    skip_key && !account.is_active && is_account_usage_exhausted(account, now)
+}
+
+/// API Key 的异常原因：管理面同步错误与对话测活错误取并集
+pub fn key_issue_of(entry: &KeyEntry) -> Option<&str> {
+    entry
+        .last_error
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| entry.last_chat_error.as_deref().filter(|s| !s.is_empty()))
+}
+
+/// 判断是否应跳过账号用量刷新（与 frontend `shouldSkipAccountUsageRefresh` 保持一致）
+pub fn should_skip_usage_refresh(acc: &Account) -> bool {
+    if is_account_trashed(acc) || acc.status == "banned" || acc.status == "expired" {
         return true;
     }
     if acc.status == "error" {
         if let Some(ref err) = acc.last_error {
-            if is_credential_rejected(err) {
+            if is_permanent_failure(err) {
                 return true;
             }
         }
@@ -207,9 +322,57 @@ pub fn should_skip_usage_refresh(acc: &crate::types::Account) -> bool {
     false
 }
 
+/// 全量与自动刷新按可用性和额度策略筛选密钥、积分步骤。凭证失效或封禁时跳过整个账号
+pub fn account_refresh_plan(
+    account: &Account,
+    want_key: bool,
+    want_usage: bool,
+    skip_key: bool,
+    skip_usage: bool,
+    now: i64,
+) -> AccountRefreshPlan {
+    if should_skip_usage_refresh(account) {
+        return AccountRefreshPlan {
+            key: false,
+            usage: false,
+            reason: Some(UsageSkipReason::Invalid),
+        };
+    }
+    let key = want_key && !skips_exhausted_key(account, skip_key, now);
+    let usage = want_usage && !(skip_usage && is_account_usage_exhausted(account, now));
+    let dropped = (want_key && !key) || (want_usage && !usage);
+    AccountRefreshPlan {
+        key,
+        usage,
+        reason: if dropped {
+            Some(UsageSkipReason::Exhausted)
+        } else {
+            None
+        },
+    }
+}
+
+/// 判断 API Key 用量刷新是否应跳过及原因
+pub fn key_usage_skip_reason(
+    entry: &KeyEntry,
+    skip_exhausted: bool,
+    now: i64,
+) -> Option<UsageSkipReason> {
+    if is_key_trashed(entry) {
+        return Some(UsageSkipReason::Invalid);
+    }
+    if key_issue_of(entry).is_some_and(is_permanent_failure) {
+        return Some(UsageSkipReason::Invalid);
+    }
+    if skip_exhausted && is_key_usage_exhausted(entry, now) {
+        return Some(UsageSkipReason::Exhausted);
+    }
+    None
+}
+
 /// 按最久未检查优先排序，返回账号 ID 列表
-pub fn oldest_checked_first(accounts: &[crate::types::Account]) -> Vec<String> {
-    let mut list: Vec<&crate::types::Account> = accounts.iter().collect();
+pub fn oldest_checked_first(accounts: &[Account]) -> Vec<String> {
+    let mut list: Vec<&Account> = accounts.iter().collect();
     list.sort_by_key(|a| a.last_checked_at.unwrap_or(0));
     list.into_iter().map(|a| a.id.clone()).collect()
 }
@@ -922,53 +1085,115 @@ pub async fn trigger_auto_round(lane: AccountLane, trigger: &str) {
             let renewal_on = settings.proactive_renewal_enabled;
             let now = now_ms();
             let data = get_account_data_arc();
-            let soon: Vec<crate::types::Account> = data
+            let mut skipped_exhausted = 0usize;
+            let soon: Vec<Account> = data
                 .accounts
                 .iter()
                 .filter(|a| {
-                    !is_account_trashed(a)
-                        && a.status != "banned"
-                        && !(renewal_on && a.is_active)
-                        && (a.credentials.expires_at - now) < AUTO_REFRESH_WINDOW_MS
+                    if is_account_trashed(a)
+                        || a.status == "banned"
+                        || (renewal_on && a.is_active)
+                        || (a.credentials.expires_at - now) >= AUTO_REFRESH_WINDOW_MS
+                    {
+                        return false;
+                    }
+                    let plan = account_refresh_plan(
+                        a,
+                        true,
+                        false,
+                        settings.skip_exhausted_account_key,
+                        settings.skip_exhausted_account_usage,
+                        now,
+                    );
+                    if !plan.key {
+                        if plan.reason == Some(UsageSkipReason::Exhausted) {
+                            skipped_exhausted += 1;
+                        }
+                        return false;
+                    }
+                    true
                 })
                 .cloned()
                 .collect();
             let ids = oldest_checked_first(&soon);
             if ids.is_empty() {
-                log("info", "[AutoRefresh] 本轮没有即将过期的账号，跳过密钥刷新");
+                if skipped_exhausted > 0 {
+                    log(
+                        "info",
+                        &format!(
+                            "[AutoRefresh] 本轮跳过 {skipped_exhausted} 个额度耗尽账号，没有需要刷新密钥的账号"
+                        ),
+                    );
+                } else {
+                    log("info", "[AutoRefresh] 本轮没有即将过期的账号，跳过密钥刷新");
+                }
                 return;
+            }
+            if skipped_exhausted > 0 {
+                log(
+                    "info",
+                    &format!(
+                        "[AutoRefresh] 开始刷新密钥：{} 个账号（跳过 {skipped_exhausted} 个额度耗尽账号）",
+                        ids.len()
+                    ),
+                );
             }
             run_batch_operation(ids, BatchKind::Refresh, trigger).await;
         }
         AccountLane::Usage => {
+            let settings = get_settings();
+            let now = now_ms();
             let data = get_account_data_arc();
-            let live_count = data
+            let mut skipped_invalid = 0usize;
+            let mut skipped_exhausted = 0usize;
+            let runnable: Vec<Account> = data
                 .accounts
                 .iter()
-                .filter(|a| !is_account_trashed(a))
-                .count();
-            let runnable: Vec<crate::types::Account> = data
-                .accounts
-                .iter()
-                .filter(|a| !should_skip_usage_refresh(a))
+                .filter(|a| {
+                    if is_account_trashed(a) {
+                        return false;
+                    }
+                    let plan = account_refresh_plan(
+                        a,
+                        false,
+                        true,
+                        settings.skip_exhausted_account_key,
+                        settings.skip_exhausted_account_usage,
+                        now,
+                    );
+                    match plan.reason {
+                        Some(UsageSkipReason::Invalid) => {
+                            skipped_invalid += 1;
+                            false
+                        }
+                        Some(UsageSkipReason::Exhausted) => {
+                            skipped_exhausted += 1;
+                            false
+                        }
+                        None => plan.usage,
+                    }
+                })
                 .cloned()
                 .collect();
             let ids = oldest_checked_first(&runnable);
-            let skipped = live_count.saturating_sub(ids.len());
             if ids.is_empty() {
                 return;
             }
+            let mut notes = Vec::new();
+            if skipped_invalid > 0 {
+                notes.push(format!("{skipped_invalid} 个封禁或凭证失效"));
+            }
+            if skipped_exhausted > 0 {
+                notes.push(format!("{skipped_exhausted} 个额度已用完"));
+            }
+            let suffix = if notes.is_empty() {
+                String::new()
+            } else {
+                format!("（跳过 {}）", notes.join("、"))
+            };
             log(
                 "info",
-                &format!(
-                    "[AutoRefresh] 开始刷新用量：{} 个账号{}",
-                    ids.len(),
-                    if skipped > 0 {
-                        format!("（跳过 {skipped} 个封禁或凭证失效账号）")
-                    } else {
-                        String::new()
-                    }
-                ),
+                &format!("[AutoRefresh] 开始刷新用量：{} 个账号{suffix}", ids.len()),
             );
             run_batch_operation(ids, BatchKind::Check, trigger).await;
         }

@@ -319,7 +319,7 @@ pub struct NormToolResult {
     pub status: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NormMessage {
     pub role: String, // "user" | "assistant"
     pub text: String,
@@ -328,7 +328,7 @@ pub struct NormMessage {
     pub tool_results: Vec<NormToolResult>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct NormTool {
     pub name: String,
     pub description: String,
@@ -396,13 +396,17 @@ pub struct NormalizedRequest {
     pub server_search_query: Option<String>,
     pub server_search: bool,
     pub tool_origins: Option<HashMap<String, ToolOrigin>>,
+    pub session_hint: Option<String>,
 }
 
 const EMPTY_TEXT: &str = ".";
+const EMPTY_ASSISTANT_TEXT: &str = "";
 const IMAGE_ONLY_TEXT: &str = "Please analyze the attached image.";
 const TOOL_IMAGE_PLACEHOLDER: &str = "[Tool returned an image, see attachment]";
+const CANCELLED_TOOL_RESULT: &str = "Tool call was cancelled before it returned a result.";
 const PRIMING_REPLY: &str = "I will follow these instructions.";
 const TOOL_NAME_LIMIT: usize = 64;
+const TOOL_USE_ID_LIMIT: usize = 64;
 const TOOL_DESC_LIMIT: usize = 10_000;
 const DEFAULT_PAYLOAD_BYTES: usize = 153_600 * 1024;
 const HISTORY_TRUNCATE_CHARS: usize = 4_000;
@@ -709,6 +713,7 @@ pub fn normalize_anthropic_request(body: &Map<String, Value>) -> NormalizedReque
         server_search_query,
         server_search,
         tool_origins: None,
+        session_hint: crate::proxy::session::anthropic_session_hint(body.get("metadata")),
     }
 }
 
@@ -888,6 +893,7 @@ pub fn normalize_open_ai_request(body: &Map<String, Value>) -> NormalizedRequest
         server_search_query: None,
         server_search: false,
         tool_origins: None,
+        session_hint: crate::proxy::session::open_ai_session_hint(body),
     }
 }
 
@@ -1200,17 +1206,6 @@ fn normalize_history(history: &mut Vec<Value>, model_id: Option<&str>) -> Histor
     tail
 }
 
-fn unique_by_tool_use_id_use(items: &[NormToolUse]) -> Vec<NormToolUse> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        if item.tool_use_id.is_empty() || seen.insert(item.tool_use_id.clone()) {
-            out.push(item.clone());
-        }
-    }
-    out
-}
-
 fn unique_by_tool_use_id_res(items: &[NormToolResult]) -> Vec<NormToolResult> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -1228,108 +1223,276 @@ pub struct BuiltPayload {
     pub estimated_input_tokens: u64,
 }
 
-pub fn build_kiro_payload(
-    request: &NormalizedRequest,
-    model_id: &str,
-    profile_arn: Option<&str>,
-    additional_model_request_fields: Option<&Value>,
-    max_payload_bytes: Option<usize>,
-) -> BuiltPayload {
-    let max_bytes = max_payload_bytes.unwrap_or(DEFAULT_PAYLOAD_BYTES);
-    let mut tool_name_map: ToolNameMap = HashMap::new();
-    let merged = merge_messages(&request.messages);
-
-    let last_user_index = merged.iter().rposition(|m| m.role == "user");
-    let list: &[NormMessage] = if !merged.is_empty()
-        && merged.last().unwrap().role != "user"
-        && last_user_index.is_some()
-    {
-        &merged[..=last_user_index.unwrap()]
-    } else {
-        &merged
-    };
-
-    let last = list.last().cloned().unwrap_or_else(|| empty_message("user"));
-    let mut current = last.clone();
-    current.tool_results = unique_by_tool_use_id_res(&last.tool_results);
-    let past = if list.len() > 1 {
-        &list[..list.len() - 1]
-    } else {
-        &[]
-    };
-
-    let send_model_id = if !model_id.is_empty() && model_id != "auto" {
-        Some(model_id)
-    } else {
-        None
-    };
-
-    let mut history: Vec<Value> = Vec::new();
-    let system_text = request.system.trim().to_string();
-    if !system_text.is_empty() {
-        let mut sys_msg = Map::new();
-        sys_msg.insert("content".to_string(), json!(system_text));
-        if let Some(m) = send_model_id {
-            sys_msg.insert("modelId".to_string(), json!(m));
-        }
-        sys_msg.insert("origin".to_string(), json!("AI_EDITOR"));
-        history.push(json!({ "userInputMessage": Value::Object(sys_msg) }));
-        history.push(json!({ "assistantResponseMessage": { "content": PRIMING_REPLY } }));
+fn kiro_tool_use_id(id: &str) -> String {
+    static VALID_ID_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{1,64}$").unwrap());
+    if VALID_ID_RE.is_match(id) {
+        return id.to_string();
     }
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(id.as_bytes()));
+    let prefix_len = TOOL_USE_ID_LIMIT - "toolu_".len();
+    format!("toolu_{}", &digest[..prefix_len])
+}
 
-    let last_assistant_idx = past
-        .len()
-        .checked_sub(1)
-        .filter(|&i| past[i].role == "assistant");
-    let last_assistant = last_assistant_idx.map(|i| &past[i]);
-
-    let pending_uses: Vec<NormToolUse> = if request.tools_disabled {
-        Vec::new()
-    } else {
-        let filtered: Vec<NormToolUse> = last_assistant
-            .map(|a| {
-                a.tool_uses
-                    .iter()
-                    .filter(|t| !t.tool_use_id.is_empty())
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        unique_by_tool_use_id_use(&filtered)
-    };
-    let pending_ids: HashSet<String> = pending_uses
+fn tool_result_text_joined(result: &NormToolResult) -> String {
+    result
+        .content
         .iter()
-        .map(|t| t.tool_use_id.clone())
-        .collect();
-    let answered = unique_by_tool_use_id_res(
-        &current
-            .tool_results
-            .iter()
-            .filter(|r| pending_ids.contains(&r.tool_use_id))
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-    let keep_structured = !answered.is_empty();
-    let structured_results: Vec<NormToolResult> = if keep_structured {
-        pending_uses
+        .map(|c| c.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 结构化模式的消息预处理：保持每条历史轮次稳定，仅按规则清洗并合并相邻同角色。
+fn prepare_structured_messages(messages: &[NormMessage]) -> Vec<NormMessage> {
+    let mut cleaned: Vec<NormMessage> = Vec::new();
+    for message in messages {
+        if message.role == "assistant" {
+            let text = strip_polluted_tool_text(&message.text);
+            if text.trim().is_empty() && message.tool_uses.is_empty() {
+                continue;
+            }
+            cleaned.push(NormMessage {
+                role: "assistant".to_string(),
+                text,
+                images: Vec::new(),
+                tool_uses: message
+                    .tool_uses
+                    .iter()
+                    .map(|tool| NormToolUse {
+                        tool_use_id: kiro_tool_use_id(&tool.tool_use_id),
+                        name: tool.name.clone(),
+                        input: tool.input.clone(),
+                    })
+                    .collect(),
+                tool_results: Vec::new(),
+            });
+            continue;
+        }
+        cleaned.push(NormMessage {
+            role: "user".to_string(),
+            text: message.text.clone(),
+            images: message.images.clone(),
+            tool_uses: Vec::new(),
+            tool_results: message
+                .tool_results
+                .iter()
+                .map(|result| NormToolResult {
+                    tool_use_id: kiro_tool_use_id(&result.tool_use_id),
+                    content: result.content.clone(),
+                    status: result.status.clone(),
+                })
+                .collect(),
+        });
+    }
+    merge_messages(&cleaned)
+}
+
+/// 工具结果按相邻助手调用的 ID 去重排序，缺失时补错误结果；孤立结果去重后转为文本。
+fn pair_tool_turns(messages: Vec<NormMessage>) -> Vec<NormMessage> {
+    let mut out: Vec<NormMessage> = Vec::new();
+    let mut seen_uses: HashSet<String> = HashSet::new();
+    let mut answered: HashMap<String, String> = HashMap::new();
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut pending: Vec<NormToolUse> = Vec::new();
+
+    for message in messages {
+        if message.role == "assistant" {
+            let mut tool_uses = Vec::new();
+            for tool in message.tool_uses {
+                if !seen_uses.insert(tool.tool_use_id.clone()) {
+                    continue;
+                }
+                if !tool.name.is_empty() {
+                    names.insert(tool.tool_use_id.clone(), tool.name.clone());
+                }
+                tool_uses.push(tool);
+            }
+            pending = tool_uses.clone();
+            out.push(NormMessage {
+                tool_uses,
+                ..message
+            });
+            continue;
+        }
+
+        let results = unique_by_tool_use_id_res(&message.tool_results);
+        let mut by_id: HashMap<String, NormToolResult> = HashMap::new();
+        for r in &results {
+            by_id.insert(r.tool_use_id.clone(), r.clone());
+        }
+        let tool_results: Vec<NormToolResult> = pending
             .iter()
             .map(|tool| {
-                answered
-                    .iter()
-                    .find(|r| r.tool_use_id == tool.tool_use_id)
-                    .cloned()
-                    .unwrap_or_else(|| NormToolResult {
+                by_id.get(&tool.tool_use_id).cloned().unwrap_or_else(|| {
+                    NormToolResult {
                         tool_use_id: tool.tool_use_id.clone(),
                         content: vec![NormToolResultContent {
-                            text: "Tool call was cancelled before it returned a result.".to_string(),
+                            text: CANCELLED_TOOL_RESULT.to_string(),
                         }],
                         status: "error".to_string(),
-                    })
+                    }
+                })
             })
-            .collect()
+            .collect();
+        let pending_ids: HashSet<String> =
+            pending.iter().map(|t| t.tool_use_id.clone()).collect();
+        let stray: Vec<NormToolResult> = results
+            .iter()
+            .filter(|result| {
+                !pending_ids.contains(&result.tool_use_id)
+                    && answered.get(&result.tool_use_id).map(String::as_str)
+                        != Some(tool_result_text_joined(result).as_str())
+            })
+            .cloned()
+            .collect();
+        for result in &results {
+            answered.insert(result.tool_use_id.clone(), tool_result_text_joined(result));
+        }
+
+        let mut parts = Vec::new();
+        if !message.text.trim().is_empty() {
+            parts.push(message.text);
+        }
+        let narrated = narrate_tool_results(&stray, &names);
+        if !narrated.is_empty() {
+            parts.push(narrated);
+        }
+        out.push(NormMessage {
+            role: message.role,
+            text: parts.join("\n\n"),
+            images: message.images,
+            tool_uses: message.tool_uses,
+            tool_results,
+        });
+        pending.clear();
+    }
+    out
+}
+
+fn structured_user_content(message: &NormMessage) -> String {
+    if !message.text.is_empty() {
+        return message.text.clone();
+    }
+    if !message.images.is_empty() && message.tool_results.is_empty() {
+        IMAGE_ONLY_TEXT.to_string()
     } else {
-        Vec::new()
+        EMPTY_TEXT.to_string()
+    }
+}
+
+struct Turns {
+    content: String,
+    images: Vec<KiroImage>,
+    tool_results: Vec<NormToolResult>,
+    tools: Vec<Value>,
+}
+
+/// 以结构化历史保留全部轮次的工具调用与结果，保持前缀稳定以利提示缓存命中。
+fn build_structured_turns(
+    history: &mut Vec<Value>,
+    past: &[NormMessage],
+    last: &NormMessage,
+    declared_tools: &[NormTool],
+    send_model_id: Option<&str>,
+    tool_name_map: &mut ToolNameMap,
+) -> Turns {
+    let mut seq: Vec<NormMessage> = Vec::with_capacity(past.len() + 2);
+    if past.first().map(|m| m.role.as_str()) == Some("assistant") {
+        seq.push(empty_message("user"));
+    }
+    seq.extend(past.iter().cloned());
+    let current = if last.role == "user" {
+        last.clone()
+    } else {
+        let mut u = empty_message("user");
+        u.text = last.text.clone();
+        u
     };
+    seq.push(current);
+
+    let mut paired = pair_tool_turns(seq);
+    let now = paired.pop().unwrap_or_else(|| empty_message("user"));
+
+    let mut referenced: Vec<String> = Vec::new();
+    let mut ref_seen: HashSet<String> = HashSet::new();
+    for message in &paired {
+        for tool in &message.tool_uses {
+            if !tool.name.is_empty() && ref_seen.insert(tool.name.clone()) {
+                referenced.push(tool.name.clone());
+            }
+        }
+    }
+    let tools = build_tools(declared_tools, &referenced, tool_name_map);
+
+    for message in paired {
+        if message.role == "user" {
+            let mut umsg = Map::new();
+            umsg.insert("content".to_string(), json!(structured_user_content(&message)));
+            if let Some(m) = send_model_id {
+                umsg.insert("modelId".to_string(), json!(m));
+            }
+            umsg.insert("origin".to_string(), json!("AI_EDITOR"));
+            if !message.images.is_empty() {
+                umsg.insert(
+                    "images".to_string(),
+                    serde_json::to_value(&message.images).unwrap_or(Value::Array(Vec::new())),
+                );
+            }
+            if !message.tool_results.is_empty() {
+                umsg.insert(
+                    "userInputMessageContext".to_string(),
+                    json!({
+                        "toolResults": serde_json::to_value(&message.tool_results)
+                            .unwrap_or(Value::Array(Vec::new()))
+                    }),
+                );
+            }
+            history.push(json!({ "userInputMessage": Value::Object(umsg) }));
+            continue;
+        }
+        let mut amsg = Map::new();
+        let content = if message.text.trim().is_empty() {
+            EMPTY_ASSISTANT_TEXT
+        } else {
+            &message.text
+        };
+        amsg.insert("content".to_string(), json!(content));
+        if !message.tool_uses.is_empty() {
+            let tu: Vec<Value> = message
+                .tool_uses
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "toolUseId": tool.tool_use_id,
+                        "name": shorten_tool_name(&tool.name, tool_name_map),
+                        "input": Value::Object(tool.input.clone())
+                    })
+                })
+                .collect();
+            amsg.insert("toolUses".to_string(), Value::Array(tu));
+        }
+        history.push(json!({ "assistantResponseMessage": Value::Object(amsg) }));
+    }
+
+    Turns {
+        content: structured_user_content(&now),
+        images: now.images,
+        tool_results: now.tool_results,
+        tools,
+    }
+}
+
+/// 禁用工具调用时将工具轮次压成文本，避免历史引用未声明的工具。
+fn build_flattened_turns(
+    history: &mut Vec<Value>,
+    past: &[NormMessage],
+    last: &NormMessage,
+    send_model_id: Option<&str>,
+) -> Turns {
+    let mut current = last.clone();
+    current.tool_results = unique_by_tool_use_id_res(&last.tool_results);
 
     let mut tool_names: HashMap<String, String> = HashMap::new();
     for message in past {
@@ -1339,8 +1502,7 @@ pub fn build_kiro_payload(
             }
         }
     }
-
-    for (idx, message) in past.iter().enumerate() {
+    for message in past {
         if message.role == "user" {
             let mut umsg = Map::new();
             umsg.insert("content".to_string(), json!(user_content(message, &tool_names)));
@@ -1357,97 +1519,170 @@ pub fn build_kiro_payload(
             history.push(json!({ "userInputMessage": Value::Object(umsg) }));
             continue;
         }
-
-        let use_structured = last_assistant_idx == Some(idx) && keep_structured;
         let cleaned = strip_polluted_tool_text(&message.text);
         let content = if cleaned.is_empty() {
             EMPTY_TEXT.to_string()
         } else {
             cleaned
         };
-        let mut amsg = Map::new();
-        amsg.insert("content".to_string(), json!(content));
-        if use_structured && !pending_uses.is_empty() {
-            let tu: Vec<Value> = pending_uses
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "toolUseId": tool.tool_use_id,
-                        "name": shorten_tool_name(&tool.name, &mut tool_name_map),
-                        "input": Value::Object(tool.input.clone())
-                    })
-                })
-                .collect();
-            amsg.insert("toolUses".to_string(), Value::Array(tu));
-        }
-        history.push(json!({ "assistantResponseMessage": Value::Object(amsg) }));
+        history.push(json!({ "assistantResponseMessage": { "content": content } }));
     }
 
-    let current_extra = normalize_history(&mut history, send_model_id);
-
-    let referenced_names: Vec<String> = if keep_structured {
-        pending_uses
-            .iter()
-            .filter(|t| !t.name.is_empty())
-            .map(|t| t.name.clone())
-            .collect()
-    } else {
-        Vec::new()
+    let tail = normalize_history(history, send_model_id);
+    let cur_user_text = user_content(&current, &tool_names);
+    let combined_content = match (tail.text.is_empty(), cur_user_text.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => cur_user_text,
+        (false, true) => tail.text,
+        (false, false) => format!("{}\n\n{cur_user_text}", tail.text),
     };
-    let tools = if request.tools_disabled {
-        Vec::new()
+    let mut images: Vec<KiroImage> = tail
+        .images
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect();
+    images.extend(current.images);
+    Turns {
+        content: combined_content,
+        images,
+        tool_results: Vec::new(),
+        tools: Vec::new(),
+    }
+}
+
+fn message_tokens(message: &NormMessage) -> u64 {
+    let mut sum = estimate_tokens(&message.text) + if message.images.is_empty() { 0 } else { 800 };
+    for result in &message.tool_results {
+        sum += estimate_tokens(&tool_result_text_joined(result));
+    }
+    for tool in &message.tool_uses {
+        if let Ok(s) = serde_json::to_string(&Value::Object(tool.input.clone())) {
+            sum += estimate_tokens(&s);
+        }
+    }
+    sum
+}
+
+pub fn build_kiro_payload(
+    request: &NormalizedRequest,
+    model_id: &str,
+    profile_arn: Option<&str>,
+    additional_model_request_fields: Option<&Value>,
+    max_payload_bytes: Option<usize>,
+) -> BuiltPayload {
+    build_kiro_payload_with_session(
+        request,
+        model_id,
+        profile_arn,
+        additional_model_request_fields,
+        max_payload_bytes,
+        None,
+    )
+}
+
+pub fn build_kiro_payload_with_session(
+    request: &NormalizedRequest,
+    model_id: &str,
+    profile_arn: Option<&str>,
+    additional_model_request_fields: Option<&Value>,
+    max_payload_bytes: Option<usize>,
+    session_ids: Option<(&str, &str)>,
+) -> BuiltPayload {
+    let max_bytes = max_payload_bytes.unwrap_or(DEFAULT_PAYLOAD_BYTES);
+    let mut tool_name_map: ToolNameMap = HashMap::new();
+    let structured = !request.tools_disabled;
+    let merged = if structured {
+        prepare_structured_messages(&request.messages)
     } else {
-        build_tools(&request.tools, &referenced_names, &mut tool_name_map)
+        merge_messages(&request.messages)
+    };
+
+    let last_user_index = merged.iter().rposition(|m| m.role == "user");
+    let list: &[NormMessage] = if !merged.is_empty()
+        && merged.last().unwrap().role != "user"
+        && last_user_index.is_some()
+    {
+        &merged[..=last_user_index.unwrap()]
+    } else {
+        &merged
+    };
+
+    let last = list.last().cloned().unwrap_or_else(|| empty_message("user"));
+    let past = if list.len() > 1 {
+        &list[..list.len() - 1]
+    } else {
+        &[]
+    };
+
+    let send_model_id = if !model_id.is_empty() && model_id != "auto" {
+        Some(model_id)
+    } else {
+        None
+    };
+
+    let mut history: Vec<Value> = Vec::new();
+    let system_text = crate::proxy::session::drop_billing_header(&request.system)
+        .trim()
+        .to_string();
+    if !system_text.is_empty() {
+        let mut sys_msg = Map::new();
+        sys_msg.insert("content".to_string(), json!(system_text));
+        if let Some(m) = send_model_id {
+            sys_msg.insert("modelId".to_string(), json!(m));
+        }
+        sys_msg.insert("origin".to_string(), json!("AI_EDITOR"));
+        history.push(json!({ "userInputMessage": Value::Object(sys_msg) }));
+        history.push(json!({ "assistantResponseMessage": { "content": PRIMING_REPLY } }));
+    }
+
+    let turns = if structured {
+        build_structured_turns(
+            &mut history,
+            past,
+            &last,
+            &request.tools,
+            send_model_id,
+            &mut tool_name_map,
+        )
+    } else {
+        build_flattened_turns(&mut history, past, &last, send_model_id)
     };
 
     let mut context = Map::new();
-    if !tools.is_empty() {
-        context.insert("tools".to_string(), Value::Array(tools));
+    if !turns.tools.is_empty() {
+        context.insert("tools".to_string(), Value::Array(turns.tools));
     }
-    if keep_structured {
+    if !turns.tool_results.is_empty() {
         context.insert(
             "toolResults".to_string(),
-            serde_json::to_value(&structured_results).unwrap_or(Value::Array(Vec::new())),
+            serde_json::to_value(&turns.tool_results).unwrap_or(Value::Array(Vec::new())),
         );
     }
 
-    let cur_user_text = user_content(&current, &tool_names);
-    let combined_content = match (current_extra.text.is_empty(), cur_user_text.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => cur_user_text,
-        (false, true) => current_extra.text,
-        (false, false) => format!("{}\n\n{cur_user_text}", current_extra.text),
-    };
-
     let mut user_input_message = Map::new();
-    user_input_message.insert("content".to_string(), json!(combined_content));
+    user_input_message.insert("content".to_string(), json!(turns.content));
     if let Some(m) = send_model_id {
         user_input_message.insert("modelId".to_string(), json!(m));
     }
     user_input_message.insert("origin".to_string(), json!("AI_EDITOR"));
     user_input_message.insert("userInputMessageContext".to_string(), Value::Object(context));
+    if !turns.images.is_empty() {
+        user_input_message.insert(
+            "images".to_string(),
+            serde_json::to_value(&turns.images).unwrap_or(Value::Array(Vec::new())),
+        );
+    }
 
-    let mut current_images = current_extra.images;
-    if !current.images.is_empty() {
-        if let Ok(Value::Array(arr)) = serde_json::to_value(&current.images) {
-            current_images.extend(arr);
-        }
-    }
-    if !current_images.is_empty() {
-        user_input_message.insert("images".to_string(), Value::Array(current_images));
-    }
+    let (conv_id, cont_id) = match session_ids {
+        Some((cid, aid)) => (cid.to_string(), aid.to_string()),
+        None => (Uuid::new_v4().to_string(), Uuid::new_v4().to_string()),
+    };
 
     let mut conv_state = Map::new();
-    conv_state.insert(
-        "agentContinuationId".to_string(),
-        json!(Uuid::new_v4().to_string()),
-    );
+    conv_state.insert("agentContinuationId".to_string(), json!(cont_id));
     conv_state.insert("agentTaskType".to_string(), json!("vibe"));
     conv_state.insert("chatTriggerType".to_string(), json!("MANUAL"));
-    conv_state.insert(
-        "conversationId".to_string(),
-        json!(Uuid::new_v4().to_string()),
-    );
+    conv_state.insert("conversationId".to_string(), json!(conv_id));
     conv_state.insert(
         "currentMessage".to_string(),
         json!({ "userInputMessage": Value::Object(user_input_message) }),
@@ -1468,10 +1703,7 @@ pub fn build_kiro_payload(
     truncate_history(&mut payload, max_bytes);
 
     let estimated_input_tokens = estimate_tokens(&system_text)
-        + list
-            .iter()
-            .map(|m| estimate_tokens(&m.text) + if m.images.is_empty() { 0 } else { 800 })
-            .sum::<u64>()
+        + list.iter().map(message_tokens).sum::<u64>()
         + request
             .tools
             .iter()
@@ -2421,6 +2653,7 @@ pub fn normalize_responses_request(body: &Map<String, Value>) -> NormalizedReque
         server_search_query: None,
         server_search: false,
         tool_origins: Some(tool_origins),
+        session_hint: crate::proxy::session::open_ai_session_hint(body),
     }
 }
 
@@ -3036,6 +3269,7 @@ pub fn normalize_gemini_request(
         server_search_query: None,
         server_search: false,
         tool_origins: None,
+        session_hint: None,
     }
 }
 

@@ -25,13 +25,28 @@ use crate::types::{
 };
 use crate::utils::{now_ms, truncate_chars};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use uuid::Uuid;
 
 const FORWARD_EVIDENCE_WINDOW_MS: i64 = 30 * 60_000;
 
 static STOP_ENDPOINT_WATCH: OnceLock<Mutex<Option<Box<dyn FnOnce() + Send>>>> = OnceLock::new();
+static KEY_SYNC_REVISIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+
+fn key_sync_revisions() -> &'static Mutex<HashMap<String, u64>> {
+    KEY_SYNC_REVISIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn current_key_revision(id: &str) -> u64 {
+    key_sync_revisions().lock().unwrap().get(id).copied().unwrap_or(0)
+}
+
+fn bump_key_revision(id: &str) {
+    let mut map = key_sync_revisions().lock().unwrap();
+    let rev = map.entry(id.to_string()).or_insert(0);
+    *rev = rev.wrapping_add(1);
+}
 
 fn watch_lock() -> &'static Mutex<Option<Box<dyn FnOnce() + Send>>> {
     STOP_ENDPOINT_WATCH.get_or_init(|| Mutex::new(None))
@@ -491,6 +506,7 @@ pub async fn update_key_region(id: &str, new_region: &str) -> Result<KeyDataStat
     data.region = next.clone();
     let is_active = data.enabled && data.active_key_id.as_deref() == Some(id);
     set_key_data(data);
+    bump_key_revision(id);
 
     clear_usage_history(&history_subject_id(id));
     clear_gateway_history(Some(id));
@@ -527,6 +543,7 @@ pub fn delete_key(id: &str) -> Result<KeyGatewayData, String> {
         data.active_key_id = None;
     }
     set_key_data(data.clone());
+    bump_key_revision(id);
     clear_usage_history(&history_subject_id(id));
     discard_gateway_stats(id);
     Ok(data)
@@ -581,6 +598,7 @@ pub fn record_chat_test_result(id: &str, error: Option<&str>) -> KeyGatewayData 
 }
 
 pub async fn sync_key(id: &str) -> Result<KeyGatewayData, String> {
+    let start_rev = current_key_revision(id);
     let snapshot = get_key_data();
     let Some(source) = snapshot.keys.iter().find(|item| item.id == id).cloned() else {
         return Err("未找到该 API Key".to_string());
@@ -590,11 +608,13 @@ pub async fn sync_key(id: &str) -> Result<KeyGatewayData, String> {
         Ok(i) => i,
         Err(err) => {
             let mut latest = get_key_data();
-            if let Some(current) = latest.keys.iter_mut().find(|item| item.id == id) {
-                if current.key == source.key {
-                    current.last_error = Some(err.clone());
-                    current.last_checked_at = Some(now_ms());
-                    set_key_data(latest);
+            if current_key_revision(id) == start_rev {
+                if let Some(current) = latest.keys.iter_mut().find(|item| item.id == id) {
+                    if current.key == source.key && current.region == source.region {
+                        current.last_error = Some(err.clone());
+                        current.last_checked_at = Some(now_ms());
+                        set_key_data(latest);
+                    }
                 }
             }
             return Err(err);
@@ -602,13 +622,17 @@ pub async fn sync_key(id: &str) -> Result<KeyGatewayData, String> {
     };
 
     let mut latest = get_key_data();
+    if current_key_revision(id) != start_rev {
+        return Err("API Key 区域或状态已变更，已忽略陈旧的用量同步结果".to_string());
+    }
     let Some(current) = latest.keys.iter_mut().find(|item| item.id == id) else {
         return Err("API Key 已被删除或替换".to_string());
     };
-    if current.key != source.key {
+    if current.key != source.key || current.region != source.region {
         return Err("API Key 已被删除或替换".to_string());
     }
 
+    // 仅更新同步字段，保留用户并发编辑过的 region、note、groupId、groupIds、trashedAt
     current.subscription = Some(info.subscription_title);
     current.tier = Some(info.tier);
     current.used_credits = info.used;
@@ -664,6 +688,13 @@ pub async fn sync_key_entry(id: &str) -> SyncKeyEntryResult {
 }
 
 pub async fn inspect_gateway_conflict() -> Option<KeyGatewayConflict> {
+    if let Err(message) = crate::kiro::ide::assert_ide_free() {
+        return Some(KeyGatewayConflict {
+            message,
+            endpoints: Vec::new(),
+            ports: Vec::new(),
+        });
+    }
     let data = get_key_data();
     if !is_kiro_installed() {
         return None;
@@ -727,6 +758,7 @@ pub async fn enable_gateway(key_id: Option<&str>, force: bool) -> Result<KeyGate
         return Err("未找到 Kiro IDE 用户数据目录，请先安装并启动一次 Kiro IDE".to_string());
     }
     assert_key_gateway_supported().await?;
+    crate::kiro::ide::assert_ide_free()?;
 
     let conflict = endpoint_conflict(data.ports.krs, data.ports.cps, &selected.region).await;
     if let Some(ref c) = conflict {

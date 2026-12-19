@@ -1,11 +1,10 @@
 use crate::accounts::refresh_account_token;
-use crate::kiro::api::{is_auth_scope_error, list_available_profiles};
-use crate::kiro::auth::{
-    is_social_login, KIRO_BUILDER_ID_PLACEHOLDER_ARN, KIRO_SOCIAL_PROFILE_ARN,
-};
 use crate::kiro::endpoints::{
     aws_invocation_id, kiro_amz_user_agent, kiro_user_agent, service_region,
     AWS_SINGLE_ATTEMPT_HEADERS,
+};
+use crate::kiro::profile_arn::{
+    may_retry_profile, profile_arn_candidates, AccountIdentity, ProfileOperation,
 };
 use crate::logging::log;
 use crate::net::http_request;
@@ -64,47 +63,16 @@ async fn call_control_plane(
     res.json::<Value>()
 }
 
-async fn arn_candidates(account: &Account, access_token: &str) -> Vec<Option<String>> {
-    let auth_method = account.credentials.auth_method.as_deref();
-    let provider = account.credentials.provider.as_deref();
-    let region = account.credentials.region.as_deref();
-
-    let mut out: Vec<Option<String>> = Vec::new();
-    let mut push = |arn: Option<&str>| {
-        if let Some(a) = arn.filter(|s| !s.is_empty()) {
-            let opt = Some(a.to_string());
-            if !out.contains(&opt) {
-                out.push(opt);
-            }
-        }
-    };
-
-    push(account.profile_arn.as_deref());
-    push(account.credentials.profile_arn.as_deref());
-
-    if is_social_login(auth_method, provider) {
-        push(Some(KIRO_SOCIAL_PROFILE_ARN));
-    } else if provider == Some("Enterprise") {
-        let profiles = list_available_profiles(access_token, region).await;
-        for arn in &profiles {
-            push(Some(arn.as_str()));
-        }
-        push(Some(KIRO_BUILDER_ID_PLACEHOLDER_ARN));
-    } else {
-        push(Some(KIRO_BUILDER_ID_PLACEHOLDER_ARN));
-    }
-
-    if out.is_empty() {
-        out.push(None);
-    }
-    out
-}
-
 struct InvokeOutcome {
     payload: Value,
     region: String,
     profile_arn: Option<String>,
     refreshed: Option<RefreshTokenResult>,
+}
+
+fn is_expired_token_error(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    msg.starts_with("HTTP 401") || (msg.starts_with("HTTP 400") && lower.contains("invalid token"))
 }
 
 async fn invoke_with_account(
@@ -132,64 +100,74 @@ async fn invoke_with_account(
         refreshed = Some(r);
     }
 
-    let candidates = arn_candidates(account, &access_token).await;
-    let mut last_error: Option<String> = None;
-    let mut retried_with_new_token = false;
+    let identity = AccountIdentity {
+        profile_arn: account
+            .profile_arn
+            .clone()
+            .or_else(|| account.credentials.profile_arn.clone()),
+        region: Some(region.clone()),
+        idp: account
+            .credentials
+            .provider
+            .clone()
+            .or_else(|| Some(account.idp.clone())),
+        auth_method: account.credentials.auth_method.clone(),
+    };
 
-    for candidate in candidates {
-        let mut body_map = extra_body.clone();
-        if let Some(ref arn) = candidate {
-            body_map.insert("profileArn".to_string(), Value::String(arn.clone()));
-        }
-        let body = Value::Object(body_map);
+    // 只有上游明确拒绝身份或 ARN 才允许重试，超时、断网和 5xx 均不重放
+    loop {
+        let mut iter =
+            profile_arn_candidates(&access_token, identity.clone(), ProfileOperation::Control);
+        let mut rejected: Option<String> = None;
+        let mut expired_err: Option<String> = None;
 
-        match call_control_plane(target, &access_token, &body, Some(&region)).await {
-            Ok(payload) => {
-                return Ok(InvokeOutcome {
-                    payload,
-                    region,
-                    profile_arn: candidate,
-                    refreshed,
-                });
-            }
-            Err(msg) => {
-                if msg.contains("401")
-                    && !retried_with_new_token
-                    && !account.credentials.refresh_token.is_empty()
-                {
-                    retried_with_new_token = true;
-                    let r = refresh_account_token(account).await?;
-                    access_token = r.access_token.clone();
-                    refreshed = Some(r);
+        loop {
+            let candidate = match iter.next().await {
+                Ok(Some(arn)) => arn,
+                Ok(None) => break,
+                Err(err) => {
+                    rejected = Some(err);
+                    break;
+                }
+            };
+            let mut body_map = extra_body.clone();
+            body_map.insert("profileArn".to_string(), Value::String(candidate.clone()));
+            let body = Value::Object(body_map);
 
-                    match call_control_plane(target, &access_token, &body, Some(&region)).await {
-                        Ok(payload) => {
-                            return Ok(InvokeOutcome {
-                                payload,
-                                region,
-                                profile_arn: candidate,
-                                refreshed,
-                            });
-                        }
-                        Err(retry_msg) => {
-                            if !is_auth_scope_error(&retry_msg) {
-                                return Err(retry_msg);
-                            }
-                            last_error = Some(retry_msg);
-                            continue;
-                        }
+            match call_control_plane(target, &access_token, &body, Some(&region)).await {
+                Ok(payload) => {
+                    return Ok(InvokeOutcome {
+                        payload,
+                        region,
+                        profile_arn: Some(candidate),
+                        refreshed,
+                    });
+                }
+                Err(msg) => {
+                    if is_expired_token_error(&msg) {
+                        expired_err = Some(msg);
+                        break;
                     }
+                    if !may_retry_profile(&msg) {
+                        return Err(msg);
+                    }
+                    rejected = Some(msg);
                 }
-
-                if !is_auth_scope_error(&msg) {
-                    return Err(msg);
-                }
-                last_error = Some(msg);
             }
         }
-    }
 
-    Err(last_error.unwrap_or_else(|| "调用 Kiro 控制面失败".to_string()))
+        if let Some(msg) = expired_err {
+            if refreshed.is_none() && !account.credentials.refresh_token.is_empty() {
+                let r = refresh_account_token(account).await?;
+                access_token = r.access_token.clone();
+                refreshed = Some(r);
+                continue;
+            }
+            return Err(msg);
+        }
+
+        return Err(rejected.unwrap_or_else(|| "调用 Kiro 控制面失败".to_string()));
+    }
 }
 
 fn pick_raw_key(payload: &Value) -> String {

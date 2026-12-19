@@ -1,6 +1,7 @@
 // 系统日志视图：单行筛选工具栏、级别统计芯片、等宽日志流、悬浮「回到最新」按钮与详情弹窗
 use crate::events::{repaint, toast, AppEvent};
 use crate::export::export_to_file;
+use crate::i18n::{t, t_fmt, tr};
 use crate::logging::{clear_logs, export_logs, get_log_dir, query_logs};
 use crate::runtime::spawn;
 use crate::types::{LogCounts, LogEntry, LogQuery, LogQueryResult};
@@ -21,11 +22,11 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const TIME_RANGES: [(i64, &str); 5] = [
-    (0, "全部时间"),
-    (5 * 60_000, "最近 5 分钟"),
-    (60 * 60_000, "最近 1 小时"),
-    (6 * 60 * 60_000, "最近 6 小时"),
-    (24 * 60 * 60_000, "最近 24 小时"),
+    (0, "logs.rangeAll"),
+    (5 * 60_000, "logs.rangeLast5Minutes"),
+    (60 * 60_000, "logs.rangeLastHour"),
+    (6 * 60 * 60_000, "logs.rangeLast6Hours"),
+    (24 * 60 * 60_000, "logs.rangeLast24Hours"),
 ];
 
 const LIMITS: [usize; 4] = [500, 1000, 5000, 20000];
@@ -147,12 +148,12 @@ impl LogsViewState {
                     self.clearing = false;
                     self.clear_confirm_open = false;
                     self.refresh();
-                    toast("success", "日志已清空");
+                    toast("success", t("logs.cleared"));
                 }
                 LogsMsg::Exported(res) => match res {
-                    Ok(true) => toast("success", "日志已导出"),
+                    Ok(true) => toast("success", t("logs.exported")),
                     Ok(false) => {}
-                    Err(e) => toast("error", format!("导出失败：{e}")),
+                    Err(e) => toast("error", format!("{}: {e}", t("logs.exportFailed"))),
                 },
             }
         }
@@ -177,12 +178,13 @@ impl LogsViewState {
             ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
 
             // 搜索框（带搜索图标 + 清除按钮）
+            let search_ph = t("logs.searchPlaceholder");
             if ant_input_box(
                 ui,
                 pal,
                 "logs_keyword",
                 &mut self.keyword,
-                "按消息、分类搜索…",
+                &search_ph,
                 180.0,
                 Some(Icon::Search),
                 true,
@@ -191,16 +193,17 @@ impl LogsViewState {
             }
 
             // 时间范围下拉
-            let range_label = TIME_RANGES
+            let range_key = TIME_RANGES
                 .iter()
                 .find(|(v, _)| *v == self.range_ms)
-                .map(|(_, l)| *l)
-                .unwrap_or("全部时间");
+                .map(|(_, k)| *k)
+                .unwrap_or("logs.rangeAll");
+            let range_label = t(range_key);
             let range_resp = ant_select_btn(
                 ui,
                 pal,
-                range_label,
-                Some(92.0),
+                &range_label,
+                Some(96.0),
                 BtnSize::Middle,
                 None,
                 false,
@@ -208,8 +211,9 @@ impl LogsViewState {
             egui::Popup::menu(&range_resp)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
-                    ui.set_min_width(110.0);
-                    for (val, label) in TIME_RANGES {
+                    ui.set_min_width(116.0);
+                    for (val, key) in TIME_RANGES {
+                        let label = t(key);
                         if ui.selectable_label(self.range_ms == val, label).clicked() {
                             self.range_ms = val;
                             filter_changed = true;
@@ -219,10 +223,11 @@ impl LogsViewState {
                 });
 
             // 分类下拉
+            let all_cats_lbl = t("logs.allCategories");
             let cat_label = if self.category.is_empty() {
-                "全部分类"
+                all_cats_lbl.as_str()
             } else {
-                &self.category
+                self.category.as_str()
             };
             let cat_resp = ant_select_btn(
                 ui,
@@ -238,7 +243,7 @@ impl LogsViewState {
                 .show(|ui| {
                     ui.set_min_width(114.0);
                     if ui
-                        .selectable_label(self.category.is_empty(), "全部分类")
+                        .selectable_label(self.category.is_empty(), &all_cats_lbl)
                         .clicked()
                     {
                         self.category.clear();
@@ -257,15 +262,15 @@ impl LogsViewState {
 
             // 行数上限下拉
             let limit_label = if self.limit >= 1000 {
-                format!("{}K 行", self.limit / 1000)
+                t_fmt("logs.limitRowsK", &[("n", &(self.limit / 1000).to_string())])
             } else {
-                format!("{} 行", self.limit)
+                t_fmt("logs.limitRows", &[("n", &self.limit.to_string())])
             };
             let limit_resp = ant_select_btn(
                 ui,
                 pal,
                 &limit_label,
-                Some(74.0),
+                Some(78.0),
                 BtnSize::Middle,
                 None,
                 false,
@@ -273,12 +278,12 @@ impl LogsViewState {
             egui::Popup::menu(&limit_resp)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
-                    ui.set_min_width(88.0);
+                    ui.set_min_width(92.0);
                     for n in LIMITS {
                         let lbl = if n >= 1000 {
-                            format!("{}K 行", n / 1000)
+                            t_fmt("logs.limitRowsK", &[("n", &(n / 1000).to_string())])
                         } else {
-                            format!("{n} 行")
+                            t_fmt("logs.limitRows", &[("n", &n.to_string())])
                         };
                         if ui.selectable_label(self.limit == n, lbl).clicked() {
                             self.limit = n;
@@ -294,7 +299,7 @@ impl LogsViewState {
                 if level_chip(
                     ui,
                     pal,
-                    &format!("全部 {}", self.result.total),
+                    &t_fmt("logs.allLevels", &[("count", &self.result.total.to_string())]),
                     self.levels.is_empty(),
                     pal.primary,
                 )
@@ -350,19 +355,22 @@ impl LogsViewState {
         ui.add_space(10.0);
 
         // 2. 命中统计元信息
+        let meta = t_fmt(
+            "logs.meta",
+            &[
+                ("matched", &self.result.matched.to_string()),
+                ("shown", &self.result.entries.len().to_string()),
+            ],
+        );
         let extra = if self.result.matched > self.result.entries.len() {
-            "（可调整右上角行数上限）"
+            t("logs.metaLimitHint")
         } else {
-            ""
+            String::new()
         };
         ui.label(
-            RichText::new(format!(
-                "命中 {} 条，显示最新 {} 条{extra}",
-                self.result.matched,
-                self.result.entries.len()
-            ))
-            .size(12.0)
-            .color(pal.text_muted),
+            RichText::new(format!("{meta}{extra}"))
+                .size(12.0)
+                .color(pal.text_muted),
         );
 
         ui.add_space(10.0);
@@ -383,9 +391,9 @@ impl LogsViewState {
                     self.away_from_bottom = false;
                     ui.centered_and_justified(|ui| {
                         let empty_msg = if self.result.total > 0 {
-                            "当前筛选没有匹配的日志"
+                            t("logs.noMatch")
                         } else {
-                            "暂时还没有日志"
+                            t("logs.empty")
                         };
                         ui.label(RichText::new(empty_msg).size(13.0).color(pal.text_muted));
                     });
@@ -529,7 +537,7 @@ impl LogsViewState {
                     );
                     paint_vertical_align_bottom(p, icon_rect, Color32::WHITE);
                     let galley = p.layout_no_wrap(
-                        "回到最新".to_string(),
+                        t("logs.backToLatest"),
                         FontId::proportional(11.0),
                         Color32::WHITE,
                     );
@@ -556,11 +564,11 @@ impl LogsViewState {
 
             // 1) 自动跟随开关（VerticalAlignBottom 图标）
             let follow_tip = if !self.auto_follow {
-                "已关闭自动跟随，点击开启"
+                t("logs.followOff")
             } else if self.away_from_bottom {
-                "自动跟随已开启，向上翻看时暂停"
+                t("logs.followPaused")
             } else {
-                "自动跟随最新日志"
+                t("logs.followOn")
             };
             if follow_icon_button(ui, pal, self.auto_follow)
                 .on_hover_text(follow_tip)
@@ -581,7 +589,7 @@ impl LogsViewState {
                 BtnSize::Middle,
                 Some(Icon::Refresh),
             )
-            .on_hover_text("刷新")
+            .on_hover_text(t("common.refresh"))
             .clicked()
             {
                 self.refresh();
@@ -596,12 +604,12 @@ impl LogsViewState {
                 BtnSize::Middle,
                 Some(Icon::Download),
             )
-            .on_hover_text("下载当前筛选结果")
+            .on_hover_text(t("logs.downloadFiltered"))
             .clicked()
             {
                 let content = export_logs(Some(self.build_query(Some(20_000))));
                 if content.is_empty() {
-                    toast("info", "当前筛选没有日志可导出");
+                    toast("info", t("logs.exportEmpty"));
                 } else {
                     let filename = format!("kiro-logs-{}.log", export_stamp());
                     let tx = self.tx.clone();
@@ -624,13 +632,13 @@ impl LogsViewState {
                 BtnSize::Middle,
                 Some(Icon::Folder),
             )
-            .on_hover_text("打开日志目录")
+            .on_hover_text(t("logs.openLogDir"))
             .clicked()
             {
                 let dir = get_log_dir();
                 let _ = std::fs::create_dir_all(&dir);
                 if let Err(e) = open::that_detached(&dir) {
-                    toast("error", format!("打开日志目录失败：{e}"));
+                    toast("error", format!("{}: {e}", t("tools.openDirFailed")));
                 }
             }
 
@@ -643,7 +651,7 @@ impl LogsViewState {
                 BtnSize::Middle,
                 Some(Icon::Trash),
             )
-            .on_hover_text("清空日志")
+            .on_hover_text(t("logs.clearLogs"))
             .clicked()
             {
                 self.clear_confirm_open = true;
@@ -660,12 +668,12 @@ impl LogsViewState {
         modal_window(
             ctx,
             "logs_clear_confirm",
-            "清空系统日志",
+            &t("logs.clearTitle"),
             420.0,
             &mut open_clear,
             |ui| {
                 ui.label(
-                    RichText::new("会同时删除磁盘上已归档的日志分片，操作不可撤销。")
+                    RichText::new(t("logs.clearContent"))
                         .size(14.0)
                         .color(pal.text_primary),
                 );
@@ -673,16 +681,20 @@ impl LogsViewState {
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let lbl = if self.clearing { "清空中…" } else { "清空" };
+                        let lbl = if self.clearing {
+                            tr("logs.clearing", "清空中…")
+                        } else {
+                            t("common.clear")
+                        };
                         let btn_resp =
-                            ant_button(ui, pal, lbl, BtnKind::Danger, BtnSize::Middle, None);
+                            ant_button(ui, pal, &lbl, BtnKind::Danger, BtnSize::Middle, None);
                         if !self.clearing && btn_resp.clicked() {
                             clear_go = true;
                         }
                         let cancel_resp = ant_button(
                             ui,
                             pal,
-                            "取消",
+                            &t("common.cancel"),
                             BtnKind::Default,
                             BtnSize::Middle,
                             None,
@@ -713,7 +725,7 @@ impl LogsViewState {
             modal_window(
                 ctx,
                 "logs_entry_detail",
-                "日志详情",
+                &t("common.details"),
                 640.0,
                 &mut open_detail,
                 |ui| {
@@ -762,7 +774,7 @@ impl LogsViewState {
                             if ant_button(
                                 ui,
                                 pal,
-                                "复制内容",
+                                &t("common.copy"),
                                 BtnKind::Primary,
                                 BtnSize::Middle,
                                 Some(Icon::Copy),
@@ -770,14 +782,14 @@ impl LogsViewState {
                             .clicked()
                             {
                                 match copy_to_clipboard(&entry.message) {
-                                    Ok(()) => toast("success", "已复制日志内容"),
+                                    Ok(()) => toast("success", t("common.copied")),
                                     Err(e) => toast("error", e),
                                 }
                             }
                             if ant_button(
                                 ui,
                                 pal,
-                                "关闭",
+                                &t("common.close"),
                                 BtnKind::Default,
                                 BtnSize::Middle,
                                 None,

@@ -1,5 +1,6 @@
 // 主页视图：问候横幅、5 项凭据统计卡、双栏额度统计、当前使用（IDE / CLI / 网关 API Key）
 use crate::events::{toast, AppEvent};
+use crate::i18n::{t, t_fmt, tr};
 use crate::kiro::auth::read_kiro_auth_token;
 use crate::kiro::cli_auth::read_kiro_cli_active;
 use crate::runtime::spawn;
@@ -36,8 +37,6 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 static APP_LOGO_PNG: &[u8] = include_bytes!("../../../resources/icons/kiro-logo.png");
-
-const APP_TAGLINE: &str = "Kiro 多账号 / APIKey管理 · 快捷登录 Kiro IDE / CLI / Crew · 本地反代与客户端接入 · 本地网关与调用统计 · 自动刷新密钥/积分 · 常用工具 · 内置隐私浏览器 · 托盘常驻";
 
 struct DetectOutcome {
     manual: bool,
@@ -177,12 +176,14 @@ impl HomeViewState {
             if out.manual {
                 let ide_ok = out.ide_refresh.is_some();
                 let cli_ok = self.cli_external.is_some();
+                let signed_in = tr("app.detectSignedIn", "已登录");
+                let signed_out = tr("app.detectSignedOut", "未登录");
                 toast(
                     "success",
                     format!(
-                        "检测完成：IDE {}，CLI {}",
-                        if ide_ok { "已登录" } else { "未登录" },
-                        if cli_ok { "已登录" } else { "未登录" }
+                        "IDE {}, CLI {}",
+                        if ide_ok { &signed_in } else { &signed_out },
+                        if cli_ok { &signed_in } else { &signed_out }
                     ),
                 );
             }
@@ -252,7 +253,7 @@ impl HomeViewState {
                     "home_stat_total",
                     Icon::Shield,
                     purple,
-                    "凭据总数",
+                    &t("app.homeStatTotal"),
                     total_creds,
                     false,
                 );
@@ -263,7 +264,7 @@ impl HomeViewState {
                     "home_stat_accounts",
                     Icon::Users,
                     p.info,
-                    "账号数",
+                    &t("app.homeStatAccounts"),
                     active_accounts.len(),
                     true,
                 ) {
@@ -277,7 +278,7 @@ impl HomeViewState {
                     "home_stat_keys",
                     Icon::Key,
                     cyan,
-                    "API Key 数",
+                    &t("app.homeStatKeys"),
                     active_keys.len(),
                     true,
                 ) {
@@ -290,7 +291,7 @@ impl HomeViewState {
                     "home_stat_normal",
                     Icon::CheckCircleFilled,
                     p.success,
-                    "正常",
+                    &t("app.statusNormal"),
                     total_normal,
                     false,
                 );
@@ -301,7 +302,7 @@ impl HomeViewState {
                     "home_stat_abnormal",
                     Icon::AlertTriangle,
                     p.danger,
-                    "异常",
+                    &t("app.statusError"),
                     total_abnormal,
                     false,
                 );
@@ -325,10 +326,10 @@ impl HomeViewState {
                     render_quota_stats_card(
                         &mut cols[0],
                         p,
-                        "账户额度统计",
+                        &t("app.homeAccountQuota"),
                         Icon::Users,
                         p.info,
-                        "账号",
+                        &t("app.quotaNounAccount"),
                         &acc_quota,
                         settings.usage_precision,
                         quota_min_h,
@@ -336,10 +337,10 @@ impl HomeViewState {
                     render_quota_stats_card(
                         &mut cols[1],
                         p,
-                        "API Key 额度统计",
+                        &t("app.homeKeyQuota"),
                         Icon::Key,
                         cyan,
-                        "API Key",
+                        &t("app.quotaNounKey"),
                         &key_quota,
                         settings.usage_precision,
                         quota_min_h,
@@ -373,13 +374,17 @@ impl HomeViewState {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 pastel_icon_box(ui, p, Icon::Zap, p.primary, 24.0, 14.0, 6);
-                ui.label(strong("当前使用", 15.0).color(p.text_primary));
+                ui.label(strong(t("app.homeInUse"), 15.0).color(p.text_primary));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let lbl = if self.detecting { "检测中…" } else { "重新检测" };
+                    let lbl = if self.detecting {
+                        tr("app.detecting", "检测中…")
+                    } else {
+                        t("app.redetect")
+                    };
                     let resp = ant_button(
                         ui,
                         p,
-                        lbl,
+                        &lbl,
                         BtnKind::Default,
                         BtnSize::Small,
                         Some(Icon::Refresh),
@@ -414,8 +419,8 @@ impl HomeViewState {
                     &mut cols[0],
                     p,
                     "Kiro IDE",
-                    "Kiro IDE 当前登录的不是已管理的账号",
-                    "去账户管理",
+                    &t("app.homeIdeEmpty"),
+                    &t("app.goAccounts"),
                     card_min_h,
                 ) {
                     request_filter_reset();
@@ -445,8 +450,8 @@ impl HomeViewState {
                     &mut cols[1],
                     p,
                     "Kiro CLI · Crew",
-                    "Kiro CLI / Crew 未登录已管理的账号",
-                    "去账户管理",
+                    &t("app.homeCliEmpty"),
+                    &t("app.goAccounts"),
                     card_min_h,
                 ) {
                     request_filter_reset();
@@ -469,9 +474,9 @@ impl HomeViewState {
                 } else if render_empty_active_card(
                     &mut cols[2],
                     p,
-                    "Kiro API Key（网关）",
-                    "本地网关未开启，或还没有选中 API Key",
-                    "去 API Key 管理",
+                    &t("app.homeCardKeyTitle"),
+                    &t("app.homeKeyEmpty"),
+                    &t("app.goKeys"),
                     card_min_h,
                 ) {
                     shared.push(UiAction::Navigate(AppRoute::Keys));
@@ -486,17 +491,17 @@ impl HomeViewState {
     fn render_greeting_banner(&self, ui: &mut egui::Ui, p: &ThemePalette) {
         let hour = chrono::Local::now().hour();
         let greeting = if hour < 5 {
-            "夜深了"
+            t("app.greetNight")
         } else if hour < 9 {
-            "早上好"
+            t("app.greetMorning")
         } else if hour < 12 {
-            "上午好"
+            t("app.greetForenoon")
         } else if hour < 14 {
-            "中午好"
+            t("app.greetNoon")
         } else if hour < 18 {
-            "下午好"
+            t("app.greetAfternoon")
         } else {
-            "晚上好"
+            t("app.greetEvening")
         };
 
         let hero_id = ui.scope_id().with("hero_outer_rect");
@@ -556,11 +561,14 @@ impl HomeViewState {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
                         ui.label(
-                            strong(format!("{greeting}，欢迎使用 Kiro Manager Lite"), 20.0)
-                                .color(p.primary),
+                            strong(
+                                t_fmt("app.homeWelcome", &[("greeting", &greeting)]),
+                                20.0,
+                            )
+                            .color(p.primary),
                         );
                         ui.label(
-                            RichText::new(APP_TAGLINE)
+                            RichText::new(t("app.appTagline"))
                                 .size(13.0)
                                 .color(p.text_muted),
                         );
@@ -795,9 +803,12 @@ fn render_quota_stats_card(
             pastel_icon_box(ui, p, icon, icon_color, 26.0, 14.0, 8);
             ui.label(strong(title, 14.5).color(p.text_primary));
             ui.label(
-                RichText::new(format!("基于 {} 个有效{noun}", agg.valid_count))
-                    .size(12.0)
-                    .color(p.text_muted),
+                RichText::new(t_fmt(
+                    "app.quotaBasedOn",
+                    &[("count", &agg.valid_count.to_string()), ("noun", noun)],
+                ))
+                .size(12.0)
+                .color(p.text_muted),
             );
         });
         draw_card_head_divider(ui, p);
@@ -807,7 +818,7 @@ fn render_quota_stats_card(
             ui.add_space(48.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new(format!("暂无有额度的{noun}"))
+                    RichText::new(t_fmt("app.quotaEmpty", &[("noun", noun)]))
                         .size(13.0)
                         .color(p.text_muted),
                 );
@@ -827,32 +838,36 @@ fn render_quota_stats_card(
             Color32::from_rgb(0x52, 0xc4, 0x1a)
         };
 
+        let lbl_total = t("app.quotaTotal");
+        let lbl_used = t("app.quotaUsed");
+        let lbl_avail = t("app.quotaAvailable");
+        let lbl_rate = t("app.quotaUsageRate");
         let tiles = [
             (
                 Icon::TrendUp,
                 Color32::from_rgb(0x16, 0x77, 0xff),
-                "总额度",
+                lbl_total.as_str(),
                 format_credits_grouped(Some(agg.total_limit), false),
                 p.text_primary,
             ),
             (
                 Icon::Activity,
                 Color32::from_rgb(0xfa, 0x8c, 0x16),
-                "已使用",
+                lbl_used.as_str(),
                 format_credits_grouped(Some(agg.total_used), precision),
                 p.text_primary,
             ),
             (
                 Icon::Zap,
                 Color32::from_rgb(0x52, 0xc4, 0x1a),
-                "可用额度",
+                lbl_avail.as_str(),
                 format_credits_grouped(Some(agg.available), precision),
                 avail_col,
             ),
             (
                 Icon::BarChart,
                 Color32::from_rgb(0x72, 0x2e, 0xd1),
-                "使用率",
+                lbl_rate.as_str(),
                 format!("{pct_text}%"),
                 p.text_primary,
             ),
@@ -932,7 +947,7 @@ fn render_quota_stats_card(
         };
         ui.horizontal(|ui| {
             ui.spacing_mut().interact_size.y = 20.0;
-            ui.label(RichText::new("总体使用进度").size(12.0).color(p.text_muted));
+            ui.label(RichText::new(t("app.quotaProgress")).size(12.0).color(p.text_muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 // 使用率胶囊 pill
@@ -979,10 +994,13 @@ fn render_quota_stats_card(
                         );
                         ui.add(
                             egui::Label::new(
-                                RichText::new(format!(
-                                    "{} 个{noun}的已用积分超过当前额度（合计 {}），多为订阅降档所致，其可用额度按 0 计算",
-                                    agg.over_quota_count,
-                                    format_credits_grouped(Some(agg.excess), precision)
+                                RichText::new(t_fmt(
+                                    "app.quotaOverWarning",
+                                    &[
+                                        ("count", &agg.over_quota_count.to_string()),
+                                        ("noun", noun),
+                                        ("excess", &format_credits_grouped(Some(agg.excess), precision)),
+                                    ],
                                 ))
                                 .size(12.0)
                                 .color(p.text_primary),
@@ -1074,20 +1092,23 @@ fn item_group_names(
 
 fn token_foot_text(expires_at: i64) -> (String, bool) {
     if expires_at <= 0 {
-        return ("Token 未知".to_string(), true);
+        return (t("app.tokenUnknown"), true);
     }
     let rem = expires_at - now_ms();
     if rem <= 0 {
-        return ("Token 已过期".to_string(), true);
+        return (t("app.tokenExpired"), true);
     }
     let mins = (rem as f64 / 60_000.0).round() as i64;
     if mins <= 0 {
-        return ("Token 已过期".to_string(), true);
+        return (t("app.tokenExpired"), true);
     }
     if mins < 60 {
-        return (format!("Token {mins} 分钟"), mins < 10);
+        return (t_fmt("app.tokenMinutes", &[("count", &mins.to_string())]), mins < 10);
     }
-    (format!("Token {} 小时", mins / 60), false)
+    (
+        t_fmt("app.tokenHours", &[("count", &(mins / 60).to_string())]),
+        false,
+    )
 }
 
 fn format_percent_home(ratio_0_to_1: f64) -> String {
@@ -1123,11 +1144,10 @@ fn render_active_account_card(
     let primary_text = account_display_email(acc, settings);
     let secondary_text = display_name(acc, privacy_enabled_for(settings, "nickname"));
     let note_raw = account_display_note(acc, settings);
-    let note_text = if note_raw.is_empty() {
-        "备注：-".to_string()
-    } else {
-        format!("备注：{note_raw}")
-    };
+    let note_text = t_fmt(
+        "app.homeCardNote",
+        &[("note", if note_raw.is_empty() { "-" } else { &note_raw })],
+    );
 
     let (st_text, st_col) = status_badge(&acc.status);
     let (sub_text, sub_col) =
@@ -1143,7 +1163,9 @@ fn render_active_account_card(
     let foot_extra = acc
         .subscription
         .days_remaining
-        .map(|d| format!("订阅剩 {d} 天"));
+        .map(|d| t_fmt("app.subscriptionDaysLeft", &[("days", &d.to_string())]));
+    let cli_tag_lbl = t("app.cliInUse");
+    let ide_tag_lbl = t("app.ideInUse");
 
     let inner = Frame::new()
         .fill(p.bg_card)
@@ -1169,10 +1191,10 @@ fn render_active_account_card(
             // 头部：左身份信息 + 右上角使用中/状态标签（使用 20px ant_tag_width 精确计算）
             let mut tags_w = ant_tag_width(ui, st_text, false);
             if acc.is_active_cli == Some(true) {
-                tags_w += ant_tag_width(ui, "CLI 使用中", false) + 4.0;
+                tags_w += ant_tag_width(ui, &cli_tag_lbl, false) + 4.0;
             }
             if acc.is_active {
-                tags_w += ant_tag_width(ui, "IDE 使用中", false) + 4.0;
+                tags_w += ant_tag_width(ui, &ide_tag_lbl, false) + 4.0;
             }
             let id_w = (ui.available_width() - tags_w - 10.0).max(52.0);
 
@@ -1211,10 +1233,10 @@ fn render_active_account_card(
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let _ = ant_tag(ui, p, st_text, color_to_tag(st_col));
                     if acc.is_active_cli == Some(true) {
-                        let _ = ant_tag(ui, p, "CLI 使用中", TagColor::Processing);
+                        let _ = ant_tag(ui, p, &cli_tag_lbl, TagColor::Processing);
                     }
                     if acc.is_active {
-                        let _ = ant_tag(ui, p, "IDE 使用中", TagColor::Success);
+                        let _ = ant_tag(ui, p, &ide_tag_lbl, TagColor::Success);
                     }
                 });
             });
@@ -1268,9 +1290,9 @@ fn render_active_account_card(
                                     .size(11.5)
                                     .color(p.text_muted),
                             )
-                            .on_hover_text(format!(
-                                "用量与积分更新于 {}",
-                                format_full_datetime(acc.last_checked_at)
+                            .on_hover_text(t_fmt(
+                                "app.usageUpdatedAt",
+                                &[("time", &format_full_datetime(acc.last_checked_at))],
                             ));
                             draw_icon(ui, Icon::Clock, 11.5, p.text_muted);
                         });
@@ -1309,7 +1331,7 @@ fn render_active_account_card(
 
     let resp = ui
         .interact(inner.response.rect, id, Sense::click())
-        .on_hover_text(format!("查看{card_title}详情"));
+        .on_hover_text(t_fmt("app.homeCardViewDetail", &[("name", card_title)]));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -1393,20 +1415,20 @@ fn render_active_key_card(
         .filter(|s| !s.is_empty())
         .map(|e| display_email(e, mask_email));
     let note_raw = display_note(key.note.as_deref(), mask_note);
-    let note_text = if note_raw.is_empty() {
-        "备注：-".to_string()
-    } else {
-        format!("备注：{note_raw}")
-    };
+    let note_text = t_fmt(
+        "app.homeCardNote",
+        &[("note", if note_raw.is_empty() { "-" } else { &note_raw })],
+    );
 
     let (st_text, st_col) = key_status_badge(key);
     let tier_raw = key.tier.as_deref().or(key.subscription.as_deref()).unwrap_or("Free");
     let (_, tier_col) = subscription_badge(tier_raw, None);
+    let tier_unknown = t("app.tierUnknown");
     let tier_label = key
         .subscription
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or("等级未知");
+        .unwrap_or(&tier_unknown);
     let reg_label = region_label(&key.region);
     let group_names = item_group_names(key.group_id.as_deref(), key.group_ids.as_deref(), groups);
 
@@ -1423,15 +1445,16 @@ fn render_active_key_card(
     let updated_text = if key.last_checked_at.is_some() {
         format_checked_at(key.last_checked_at)
     } else {
-        "尚未同步".to_string()
+        t("app.notSynced")
     };
 
     let foot_text = if let Some(reset_at) = key.next_reset_at {
         let days = ((reset_at - now_ms()) as f64 / 86_400_000.0).ceil().max(0.0) as i64;
-        format!("额度 {days} 天后重置")
+        t_fmt("app.quotaResetInDays", &[("days", &days.to_string())])
     } else {
-        "重置时间未知".to_string()
+        t("app.quotaResetUnknown")
     };
+    let gw_tag_lbl = t("app.gatewayInUse");
 
     let err_opt = key
         .last_error
@@ -1461,7 +1484,7 @@ fn render_active_key_card(
             ui.spacing_mut().interact_size.y = 18.0;
 
             let tags_w = ant_tag_width(ui, st_text, false)
-                + ant_tag_width(ui, "网关使用中", false)
+                + ant_tag_width(ui, &gw_tag_lbl, false)
                 + 14.0;
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -1488,7 +1511,7 @@ fn render_active_key_card(
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let _ = ant_tag(ui, p, st_text, color_to_tag(st_col));
-                    let _ = ant_tag(ui, p, "网关使用中", TagColor::Purple);
+                    let _ = ant_tag(ui, p, &gw_tag_lbl, TagColor::Purple);
                 });
             });
 
@@ -1568,7 +1591,10 @@ fn render_active_key_card(
 
     let resp = ui
         .interact(inner.response.rect, id, Sense::click())
-        .on_hover_text("查看 Kiro API Key（网关）详情");
+        .on_hover_text(t_fmt(
+            "app.homeCardViewDetail",
+            &[("name", &t("app.homeCardKeyTitle"))],
+        ));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }

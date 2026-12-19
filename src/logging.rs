@@ -13,11 +13,32 @@ const FLUSH_INTERVAL_MS: u64 = 800;
 const NOTIFY_DEBOUNCE_MS: u64 = 250;
 const MAX_MESSAGE_LENGTH: usize = 4_000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueryCacheKey {
+    needle: Option<String>,
+    levels: Option<Vec<String>>,
+    category: Option<String>,
+    limit: usize,
+}
+
+struct QueryCache {
+    key: QueryCacheKey,
+    since: Option<i64>,
+    first_id: u64,
+    cursor: u64,
+    matched: usize,
+    hits: Vec<LogEntry>, // oldest -> newest, len <= key.limit
+}
+
 struct LoggerInner {
     buffer: VecDeque<LogEntry>,
     next_id: u64,
+    ordered_from_id: u64,
     counts: [usize; 4], // debug, info, warn, error
     category_counts: HashMap<String, usize>,
+    categories_cache: Vec<String>,
+    categories_dirty: bool,
+    query_cache: Option<QueryCache>,
     pending: Vec<LogEntry>,
     current_file: Option<PathBuf>,
     current_lines: usize,
@@ -59,8 +80,12 @@ fn state() -> &'static Arc<Mutex<LoggerInner>> {
         Arc::new(Mutex::new(LoggerInner {
             buffer: VecDeque::with_capacity(128),
             next_id: 1,
+            ordered_from_id: 0,
             counts: [0; 4],
             category_counts: HashMap::new(),
+            categories_cache: Vec::new(),
+            categories_dirty: false,
+            query_cache: None,
             pending: Vec::new(),
             current_file: None,
             current_lines: 0,
@@ -116,9 +141,16 @@ pub fn log(level: &str, raw: &str) {
         let id = g.next_id;
         g.next_id += 1;
 
+        let entry_at = now_ms();
+        if let Some(last) = g.buffer.back() {
+            if entry_at < last.at {
+                g.ordered_from_id = id;
+                g.query_cache = None;
+            }
+        }
         let entry = LogEntry {
             id,
-            at: now_ms(),
+            at: entry_at,
             level: level.to_string(),
             category: category.clone(),
             message,
@@ -131,8 +163,21 @@ pub fn log(level: &str, raw: &str) {
                 if let Some(c) = g.category_counts.get_mut(&replaced.category) {
                     if *c <= 1 {
                         g.category_counts.remove(&replaced.category);
+                        g.categories_dirty = true;
                     } else {
                         *c -= 1;
+                    }
+                }
+                if let Some(ref mut qc) = g.query_cache {
+                    if replaced.id >= qc.first_id {
+                        let matched_removed = entry_matches_query(&replaced, &qc.key, qc.since);
+                        if matched_removed {
+                            qc.matched = qc.matched.saturating_sub(1);
+                            if qc.hits.first().is_some_and(|e| e.id == replaced.id) {
+                                qc.hits.remove(0);
+                            }
+                        }
+                        qc.first_id = replaced.id + 1;
                     }
                 }
             }
@@ -140,7 +185,11 @@ pub fn log(level: &str, raw: &str) {
 
         g.buffer.push_back(entry.clone());
         g.counts[level_index(level)] += 1;
+        let is_new_cat = !g.category_counts.contains_key(&category);
         *g.category_counts.entry(category).or_insert(0) += 1;
+        if is_new_cat {
+            g.categories_dirty = true;
+        }
         g.pending.push(entry);
 
         if !g.notify_scheduled && g.initialized {
@@ -253,6 +302,57 @@ pub fn shutdown_logger_sync() {
     write_batch_sync(batch);
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.is_empty() {
+            return true;
+        }
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn entry_matches_query(entry: &LogEntry, key: &QueryCacheKey, since: Option<i64>) -> bool {
+    if let Some(ref levels) = key.levels {
+        if !levels.contains(&entry.level) {
+            return false;
+        }
+    }
+    if let Some(ref cat) = key.category {
+        if &entry.category != cat {
+            return false;
+        }
+    }
+    if let Some(s) = since {
+        if entry.at < s {
+            return false;
+        }
+    }
+    if let Some(ref n) = key.needle {
+        if !contains_ascii_case_insensitive(&entry.category, n)
+            && !contains_ascii_case_insensitive(&entry.message, n)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn get_sorted_categories(g: &mut LoggerInner) -> Vec<String> {
+    if g.categories_dirty {
+        let mut cats: Vec<String> = g.category_counts.keys().cloned().collect();
+        cats.sort();
+        g.categories_cache = cats;
+        g.categories_dirty = false;
+    }
+    g.categories_cache.clone()
+}
+
 pub fn query_logs(query: Option<LogQuery>) -> LogQueryResult {
     let q = query.unwrap_or_default();
     let needle = q
@@ -261,56 +361,159 @@ pub fn query_logs(query: Option<LogQuery>) -> LogQueryResult {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
-    let level_set = q.levels.filter(|v| !v.is_empty());
+    let levels = q.levels.filter(|v| !v.is_empty());
     let category = q.category.filter(|s| !s.is_empty());
     let limit = q.limit.unwrap_or(1000);
+    let since = q.since;
+    let key = QueryCacheKey {
+        needle,
+        levels,
+        category,
+        limit,
+    };
 
-    let g = state().lock().unwrap();
-    let mut hits = Vec::new();
-    let mut matched = 0usize;
+    let mut g = state().lock().unwrap();
+    let total = g.buffer.len();
+    let first_id = g.buffer.front().map(|e| e.id).unwrap_or(0);
+    let cursor = g.buffer.back().map(|e| e.id).unwrap_or(0);
+    let ordered = since.is_none() || first_id >= g.ordered_from_id;
 
-    for entry in g.buffer.iter().rev() {
-        if let Some(ref levels) = level_set {
-            if !levels.contains(&entry.level) {
-                continue;
-            }
-        }
-        if let Some(ref cat) = category {
-            if &entry.category != cat {
-                continue;
-            }
-        }
-        if let Some(since) = q.since {
-            if entry.at < since {
-                continue;
-            }
-        }
-        if let Some(ref n) = needle {
-            let hay = format!("{} {}", entry.category, entry.message).to_lowercase();
-            if !hay.contains(n) {
-                continue;
-            }
-        }
-        matched += 1;
-        if hits.len() < limit {
-            hits.push(entry.clone());
+    // 1. 命完全一致的缓存：无新日志写入且时间窗未变，O(1) 返回
+    if let Some(ref qc) = g.query_cache {
+        if qc.key == key && qc.since == since && qc.cursor == cursor && qc.first_id == first_id {
+            let entries = qc.hits.clone();
+            let matched = qc.matched;
+            let counts = LogCounts {
+                debug: g.counts[0],
+                info: g.counts[1],
+                warn: g.counts[2],
+                error: g.counts[3],
+            };
+            let categories = get_sorted_categories(&mut g);
+            return LogQueryResult {
+                entries,
+                matched,
+                total,
+                counts,
+                categories,
+            };
         }
     }
-    hits.reverse();
 
-    let mut categories: Vec<String> = g.category_counts.keys().cloned().collect();
-    categories.sort();
+    // 2. 增量轮询：筛选条件与时间窗相同、缓冲区未发生清空回退时，只扫描新增条目
+    let can_incremental = ordered
+        && total > 0
+        && g.query_cache.as_ref().is_some_and(|qc| {
+            qc.key == key
+                && qc.since == since
+                && cursor > qc.cursor
+                && qc.cursor >= first_id
+        });
 
-    LogQueryResult {
-        entries: hits,
-        matched,
-        total: g.buffer.len(),
-        counts: LogCounts {
+    if can_incremental {
+        let prev_cursor = g.query_cache.as_ref().unwrap().cursor;
+        let mut matched = g.query_cache.as_ref().unwrap().matched;
+        let mut hits = g.query_cache.as_ref().unwrap().hits.clone();
+
+        let start_idx = g.buffer.partition_point(|e| e.id <= prev_cursor);
+        for entry in g.buffer.iter().skip(start_idx) {
+            if entry_matches_query(entry, &key, since) {
+                matched += 1;
+                if limit > 0 {
+                    hits.push(entry.clone());
+                    if hits.len() > limit {
+                        hits.remove(0);
+                    }
+                }
+            }
+        }
+
+        let out_entries = hits.clone();
+        g.query_cache = Some(QueryCache {
+            key,
+            since,
+            first_id,
+            cursor,
+            matched,
+            hits,
+        });
+        let counts = LogCounts {
             debug: g.counts[0],
             info: g.counts[1],
             warn: g.counts[2],
             error: g.counts[3],
-        },
+        };
+        let categories = get_sorted_categories(&mut g);
+        return LogQueryResult {
+            entries: out_entries,
+            matched,
+            total,
+            counts,
+            categories,
+        };
+    }
+
+    // 3. 全量回退扫描（时间有序时利用 partition_point 跳过早于 since 的条目）
+    let filtered = key.levels.is_some() || key.category.is_some() || key.needle.is_some();
+    let start_idx = if ordered {
+        match since {
+            Some(s) => g.buffer.partition_point(|e| e.at < s),
+            None => 0,
+        }
+    } else {
+        0
+    };
+    let in_window = total.saturating_sub(start_idx);
+    let mut hits = Vec::new();
+    let mut matched = 0usize;
+
+    if !filtered && ordered {
+        let take = in_window.min(limit);
+        for entry in g.buffer.iter().rev().take(take) {
+            hits.push(entry.clone());
+        }
+        hits.reverse();
+        matched = in_window;
+    } else {
+        for entry in g.buffer.iter().skip(start_idx).rev() {
+            if !entry_matches_query(entry, &key, if ordered { None } else { since }) {
+                continue;
+            }
+            matched += 1;
+            if hits.len() < limit {
+                hits.push(entry.clone());
+            }
+        }
+        hits.reverse();
+    }
+
+    let out_entries = hits.clone();
+    if ordered && total > 0 {
+        g.query_cache = Some(QueryCache {
+            key,
+            since,
+            first_id,
+            cursor,
+            matched,
+            hits,
+        });
+    } else {
+        g.query_cache = None;
+    }
+
+    let counts = LogCounts {
+        debug: g.counts[0],
+        info: g.counts[1],
+        warn: g.counts[2],
+        error: g.counts[3],
+    };
+    let categories = get_sorted_categories(&mut g);
+
+    LogQueryResult {
+        entries: out_entries,
+        matched,
+        total,
+        counts,
         categories,
     }
 }
@@ -320,9 +523,13 @@ pub async fn clear_logs() {
         let mut g = state().lock().unwrap();
         g.buffer.clear();
         g.buffer.shrink_to(128);
+        g.ordered_from_id = 0;
         g.pending.clear();
         g.counts = [0; 4];
         g.category_counts.clear();
+        g.categories_cache.clear();
+        g.categories_dirty = false;
+        g.query_cache = None;
         g.current_file = None;
         g.current_lines = 0;
         g.log_dir.clone()

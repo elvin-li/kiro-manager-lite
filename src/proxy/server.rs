@@ -3,12 +3,13 @@ use crate::kiro::endpoints::q_endpoint;
 use crate::kiro::web_search::{format_search_results, kiro_web_search, WebSearchCredentials};
 use crate::logging::log;
 use crate::net::{http_request, set_keep_alive};
+use crate::proxy::cache_meter::{meter_prompt_cache, prompt_prefixes, PromptPrefixes};
 use crate::proxy::convert::{
-    build_anthropic_response, build_gemini_response, build_kiro_payload, build_open_ai_response,
-    build_responses_response, estimate_tokens, map_proxy_model, normalize_anthropic_request,
-    normalize_gemini_request, normalize_open_ai_request, normalize_responses_request,
-    normalize_stop_reason, resolve_effort, web_search_tool_spec, AnthropicSseState,
-    CollectedResult, EffortInput, GeminiSseState, NormMessage, NormToolResult,
+    build_anthropic_response, build_gemini_response, build_kiro_payload_with_session,
+    build_open_ai_response, build_responses_response, estimate_tokens, map_proxy_model,
+    normalize_anthropic_request, normalize_gemini_request, normalize_open_ai_request,
+    normalize_responses_request, normalize_stop_reason, resolve_effort, web_search_tool_spec,
+    AnthropicSseState, CollectedResult, EffortInput, GeminiSseState, NormMessage, NormToolResult,
     NormToolResultContent, NormToolUse, NormalizedRequest, OpenAiSseState, ResponsesSseState,
     ServerSearchBlock, SseWriter, StreamToolCall, StreamUsage, WebSearchResultBlockItem,
     MAX_WEB_SEARCH_ROUNDS, WEB_SEARCH_TOOL,
@@ -19,6 +20,7 @@ use crate::proxy::log_store::{
     schedule_proxy_log_flush, ProxyStats, LOG_CAPACITY,
 };
 use crate::proxy::search_memory::{remember_search, restore_search_results, search_marker};
+use crate::proxy::session::{resolve_session, SessionSeed};
 use crate::proxy::upstream::{
     call_upstream, cached_model_ids, ensure_token as ensure_proxy_token, fetch_proxy_models,
     pool_members, pool_options_from, CallOptions, PoolIdentity, PoolMember, UpstreamCallbacks,
@@ -1147,10 +1149,104 @@ struct HandleContext {
     protocol: String,
     path: String,
     request: NormalizedRequest,
+    headers: HeaderMap,
     cancel: CancellationToken,
     key_id: Option<String>,
     key_name: Option<String>,
     key_value: Option<String>,
+    client: Option<String>,
+}
+
+fn detect_client(headers: &HeaderMap, key_value: Option<&str>, path: &str) -> Option<String> {
+    if path.starts_with("/kiro-ide") {
+        return Some("kiroIde".to_string());
+    }
+    if let Some(kv) = key_value {
+        if let Some(target) = crate::store::relay_target_of_key(kv) {
+            return Some(target);
+        }
+        // Check local proxy client key suffix convention (`<key>--<target>`).
+        for suffix in [
+            "claudeCode",
+            "claudeApp",
+            "codexApp",
+            "codex",
+            "cursor",
+            "kiroIde",
+            "vscode",
+            "workbuddy",
+            "qoder",
+            "zcode",
+            "kimi",
+            "deepseekApp",
+            "deepseek",
+        ] {
+            if kv.ends_with(&format!("--{suffix}")) || kv.ends_with(&format!("-{suffix}")) {
+                return Some(suffix.to_string());
+            }
+        }
+    }
+    if let Some(orig) = headers.get("originator").and_then(|v| v.to_str().ok()) {
+        let low = orig.to_ascii_lowercase();
+        if low.contains("codex") {
+            return Some("Codex".to_string());
+        }
+    }
+    if let Some(title) = headers.get("x-title").and_then(|v| v.to_str().ok()) {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.chars().take(48).collect());
+        }
+    }
+    let ua = headers
+        .get("user-agent")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ua.contains("claude-cli") || ua.contains("claude-code") || ua.contains("claude code") {
+        return Some("Claude Code".to_string());
+    }
+    if ua.contains("codex") {
+        return Some("Codex".to_string());
+    }
+    if ua.contains("cursor") {
+        return Some("Cursor".to_string());
+    }
+    if ua.contains("kiro") {
+        return Some("Kiro IDE".to_string());
+    }
+    if ua.contains("workbuddy") {
+        return Some("WorkBuddy".to_string());
+    }
+    if ua.contains("qoder") {
+        return Some("Qoder".to_string());
+    }
+    if ua.contains("zcode") {
+        return Some("ZCode".to_string());
+    }
+    if ua.contains("kimi") {
+        return Some("Kimi Code".to_string());
+    }
+    if ua.contains("deepseek") || ua.contains("dsh") {
+        return Some("DeepSeek Harness".to_string());
+    }
+    if ua.contains("vscode") || ua.contains("vs code") || ua.contains("copilot") {
+        return Some("VS Code".to_string());
+    }
+    if headers.contains_key("anthropic-beta") || headers.contains_key("anthropic-version") {
+        return Some("Anthropic Client".to_string());
+    }
+    None
+}
+
+fn first_user_seed(messages: &[NormMessage]) -> (String, Vec<String>) {
+    for msg in messages {
+        if msg.role == "user" {
+            let images = msg.images.iter().map(|i| i.source.bytes.clone()).collect();
+            return (msg.text.clone(), images);
+        }
+    }
+    (String::new(), Vec::new())
 }
 
 fn to_server_search_block(
@@ -1198,6 +1294,8 @@ async fn handle_server_search(ctx: HandleContext, query: String, cfg: ProxyConfi
         kiro_model: "web_search".to_string(),
         key_name: ctx.key_name.clone(),
         key_value: ctx.key_value.clone(),
+        client: ctx.client.clone(),
+        session_action: Some("off".to_string()),
         input_types: vec!["text".to_string()],
         state: "pending".to_string(),
         ..Default::default()
@@ -1411,13 +1509,35 @@ async fn handle_chat(mut ctx: HandleContext) -> Response {
         );
     }
 
+    let (first_user_text, first_user_images) = first_user_seed(&ctx.request.messages);
+    let session = resolve_session(
+        ctx.request.session_hint.as_deref(),
+        &ctx.headers,
+        SessionSeed {
+            system: &ctx.request.system,
+            first_user_text: &first_user_text,
+            first_user_images: &first_user_images,
+        },
+    );
+    let session_key = if cfg.session_sticky {
+        Some(session.key.clone())
+    } else {
+        None
+    };
+    let session_ids = (
+        session.conversation_id.clone(),
+        session.agent_continuation_id.clone(),
+    );
+    let prompt_cache = prompt_prefixes(&ctx.request.system, &ctx.request.tools, &ctx.request.messages);
+
     let payload_limit = payload_limit_bytes(&cfg);
-    let built = build_kiro_payload(
+    let built = build_kiro_payload_with_session(
         &ctx.request,
         &mapped.model_id,
         None,
         request_fields.as_ref(),
         Some(payload_limit),
+        Some((&session_ids.0, &session_ids.1)),
     );
     let estimated_input_tokens = built.estimated_input_tokens;
 
@@ -1436,6 +1556,12 @@ async fn handle_chat(mut ctx: HandleContext) -> Response {
         effort: effort.clone(),
         key_name: ctx.key_name.clone(),
         key_value: ctx.key_value.clone(),
+        client: ctx.client.clone(),
+        session_action: if session_key.is_none() {
+            Some("off".to_string())
+        } else {
+            None
+        },
         input_types: input_types_of(&ctx.request.messages),
         state: "pending".to_string(),
         ..Default::default()
@@ -1469,6 +1595,9 @@ async fn handle_chat(mut ctx: HandleContext) -> Response {
                 built.tool_name_map,
                 estimated_input_tokens,
                 reply_model,
+                session_key,
+                session_ids,
+                prompt_cache,
                 entry,
                 tracked,
                 Some(tx_resp),
@@ -1495,6 +1624,9 @@ async fn handle_chat(mut ctx: HandleContext) -> Response {
             built.tool_name_map,
             estimated_input_tokens,
             reply_model,
+            session_key,
+            session_ids,
+            prompt_cache,
             entry,
             tracked,
             None,
@@ -1516,6 +1648,9 @@ async fn run_chat_task(
     first_tool_map: HashMap<String, String>,
     estimated_input_tokens: u64,
     reply_model: String,
+    session_key: Option<String>,
+    session_ids: (String, String),
+    prompt_cache: PromptPrefixes,
     entry: Arc<Mutex<ProxyLogEntry>>,
     tracked: bool,
     tx_resp: Option<oneshot::Sender<Response>>,
@@ -1765,6 +1900,7 @@ async fn run_chat_task(
                 tool_name_map: first_tool_map,
                 endpoint: cfg.endpoint.clone(),
                 pool: pool_options_from(&cfg),
+                session_key: session_key.as_deref(),
                 retry_enabled: cfg.retry_enabled,
                 max_retries: cfg.max_retries,
                 retry_delay_ms: cfg.retry_delay_ms,
@@ -1915,12 +2051,13 @@ async fn run_chat_task(
                 tool_results,
             });
 
-            let next_built = build_kiro_payload(
+            let next_built = build_kiro_payload_with_session(
                 &ctx.request,
                 &kiro_model_id,
                 None,
                 request_fields.as_ref(),
                 Some(payload_limit),
+                Some((&session_ids.0, &session_ids.1)),
             );
 
             let round_res = {
@@ -2056,6 +2193,7 @@ async fn run_chat_task(
                     tool_name_map: next_built.tool_name_map,
                     endpoint: cfg.endpoint.clone(),
                     pool: pool_options_from(&cfg),
+                    session_key: session_key.as_deref(),
                     retry_enabled: cfg.retry_enabled,
                     max_retries: cfg.max_retries,
                     retry_delay_ms: cfg.retry_delay_ms,
@@ -2160,6 +2298,28 @@ async fn run_chat_task(
                     })
                     .sum::<u64>();
 
+            let (cache_read, cache_write, cache_estimated) = if let Some(tu) = result.token_usage {
+                let total_in = tu.uncached_input_tokens
+                    + tu.cache_read_input_tokens
+                    + tu.cache_write_input_tokens;
+                if total_in > 0 {
+                    final_collected.usage.input_tokens = total_in;
+                }
+                if tu.output_tokens > 0 {
+                    final_collected.usage.output_tokens = tu.output_tokens;
+                }
+                (tu.cache_read_input_tokens, tu.cache_write_input_tokens, false)
+            } else {
+                let actual_model = result
+                    .reported_model
+                    .as_deref()
+                    .filter(|&m| m != "auto")
+                    .unwrap_or(&kiro_model_id);
+                let scope = format!("{}\0{actual_model}", result.account.id);
+                let est = meter_prompt_cache(&scope, &prompt_cache, final_collected.usage.input_tokens);
+                (est.read_tokens, est.write_tokens, true)
+            };
+
             let out_resp = if writer_arc.is_some() {
                 ensure_stream_started(
                     &writer_arc,
@@ -2201,6 +2361,8 @@ async fn run_chat_task(
                 g.stats.credits += result.credits;
                 g.stats.input_tokens += final_collected.usage.input_tokens;
                 g.stats.output_tokens += final_collected.usage.output_tokens;
+                g.stats.cache_read_tokens += cache_read;
+                g.stats.cache_creation_tokens += cache_write;
             }
             record_usage(
                 &result.account.id,
@@ -2236,6 +2398,11 @@ async fn run_chat_task(
                 e.credits = Some(result.credits);
                 e.input_tokens = Some(final_collected.usage.input_tokens);
                 e.output_tokens = Some(final_collected.usage.output_tokens);
+                e.cache_read_tokens = Some(cache_read);
+                e.cache_write_tokens = Some(cache_write);
+                e.cache_estimated = Some(cache_estimated);
+                e.session_action = Some(result.sticky.to_string());
+                e.client = ctx.client.clone();
                 e.tool_calls = Some(result.tool_calls);
                 e.upstream_model = result.reported_model;
                 e.duration_ms = Some(duration_ms);
@@ -2592,14 +2759,18 @@ async fn handle_http_request(
         );
     }
 
+    let client = detect_client(&headers, key_value.as_deref(), path);
+
     handle_chat(HandleContext {
         protocol: protocol.to_string(),
         path: path.to_string(),
         request,
+        headers,
         cancel: req_cancel,
         key_id,
         key_name,
         key_value,
+        client,
     })
     .await
 }
@@ -2729,6 +2900,10 @@ pub async fn try_proxy_endpoint(input: ProxyTryInput) -> Result<ProxyTryResult, 
 
 // ============ 生命周期 ============
 
+async fn handle_kiro_ide_route(req: axum::extract::Request) -> Response {
+    crate::kiro::ide::handle_ide_http("local", req).await
+}
+
 pub async fn start_proxy() -> Result<ProxyStatus, String> {
     ensure_persisted_loaded();
     let lock = START_STOP_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
@@ -2766,6 +2941,8 @@ pub async fn start_proxy() -> Result<ProxyStatus, String> {
     let shutdown_clone = shutdown.clone();
 
     let app = Router::new()
+        .route("/kiro-ide/{*rest}", axum::routing::any(handle_kiro_ide_route))
+        .route("/kiro-ide", axum::routing::any(handle_kiro_ide_route))
         .fallback(handle_http_request)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
 
@@ -2794,6 +2971,7 @@ pub async fn start_proxy() -> Result<ProxyStatus, String> {
         g.started_at = now_ms();
         g.shutdown = Some(shutdown);
     }
+    crate::kiro::ide::ide_listening("local", cfg.port);
     log("info", &format!("[Proxy] 已启动：http://{bind_addr}"));
 
     if get_proxy_models().is_none() {
@@ -2809,6 +2987,7 @@ pub async fn start_proxy() -> Result<ProxyStatus, String> {
 }
 
 pub fn stop_proxy() -> ProxyStatus {
+    crate::kiro::ide::pause_ide("local");
     flush_usage();
     flush_proxy_logs();
     let (shutdown, was_running) = {

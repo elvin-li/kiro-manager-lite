@@ -2,6 +2,7 @@
 use crate::desktop::menu::ensure_menu_event_handler;
 use crate::desktop::window_mac::show_and_focus_main_window;
 use crate::events::{emit, AppEvent};
+use crate::i18n::{current_language, t, t_fmt, tr};
 use crate::logging::log;
 use crate::store::{get_account_data_arc, get_settings};
 use crate::types::{is_account_trashed, TraySnapshot};
@@ -122,30 +123,33 @@ fn idp_text(idp: &str) -> &'static str {
     }
 }
 
-fn status_text(status: &str) -> &'static str {
+fn status_text(status: &str) -> String {
     match status {
-        "active" => "正常",
-        "expired" => "已过期",
-        "banned" => "已封禁",
-        "exhausted" => "额度耗尽",
-        "error" => "异常",
-        _ => "未检查",
+        "active" => t("app.statusNormal"),
+        "expired" => t("app.statusExpired"),
+        "banned" => t("app.statusBanned"),
+        "exhausted" => tr("app.statusExhausted", "额度耗尽"),
+        "error" => t("app.statusError"),
+        _ => t("app.statusUnchecked"),
     }
 }
 
 fn token_life_text(expires_at: i64) -> String {
     if expires_at <= 0 {
-        return "未知".to_string();
+        return t("app.trayUnknown");
     }
     let diff = expires_at - now_ms();
     if diff <= 0 {
-        return "已过期".to_string();
+        return t("app.tokenExpired");
     }
     let minutes = (diff + 59_999) / 60_000;
     if minutes < 60 {
-        format!("剩 {minutes} 分钟")
+        t_fmt("app.tokenMinutesLeft", &[("count", &minutes.to_string())])
     } else {
-        format!("剩 {} 小时", minutes / 60)
+        t_fmt(
+            "app.tokenHoursLeft",
+            &[("count", &(minutes / 60).to_string())],
+        )
     }
 }
 
@@ -207,7 +211,7 @@ pub fn compute_tray_snapshot() -> TraySnapshot {
         email: Some(email),
         idp: Some(idp_text(&active.idp).to_string()),
         subscription: Some(sub),
-        status: Some(status_text(&active.status).to_string()),
+        status: Some(status_text(&active.status)),
         healthy: Some(active.status == "active"),
         usage_current: Some(usage_current),
         usage_limit: Some(active.usage.limit),
@@ -236,6 +240,14 @@ fn append_action(menu: &Menu, id: &str, label: &str, icon_name: &str, enabled: b
     }
 }
 
+fn snapshot_cache_key(snap: &TraySnapshot) -> String {
+    format!(
+        "{}|{}",
+        current_language(),
+        serde_json::to_string(snap).unwrap_or_default()
+    )
+}
+
 fn build_menu(snap: &TraySnapshot) -> Menu {
     let menu = Menu::new();
     let version = env!("CARGO_PKG_VERSION");
@@ -252,20 +264,31 @@ fn build_menu(snap: &TraySnapshot) -> Menu {
         append_disabled(
             &menu,
             "tray-login-status",
-            &format!("已登录：{addr}"),
+            &t_fmt("app.traySignedIn", &[("email", addr)]),
             Some("online"),
         );
     } else {
-        append_disabled(&menu, "tray-login-status", "当前未登录 Kiro IDE", Some("offline"));
+        append_disabled(
+            &menu,
+            "tray-login-status",
+            &t("app.traySignedOut"),
+            Some("offline"),
+        );
     }
     let _ = menu.append(&PredefinedMenuItem::separator());
 
     if let Some(addr) = email {
-        append_disabled(&menu, "tray-account-hdr", "当前账户", Some("account"));
+        let unknown = t("app.trayUnknown");
+        append_disabled(
+            &menu,
+            "tray-account-hdr",
+            &t("app.trayCurrentAccount"),
+            Some("account"),
+        );
         append_disabled(&menu, "tray-account-email", &format!("   {addr}"), None);
-        let idp = snap.idp.as_deref().unwrap_or("未知");
-        let sub = snap.subscription.as_deref().unwrap_or("未知");
-        let status = snap.status.as_deref().unwrap_or("未知");
+        let idp = snap.idp.as_deref().unwrap_or(&unknown);
+        let sub = snap.subscription.as_deref().unwrap_or(&unknown);
+        let status = snap.status.as_deref().unwrap_or(&unknown);
         let health_icon = if snap.healthy.unwrap_or(false) {
             "ok"
         } else {
@@ -274,7 +297,13 @@ fn build_menu(snap: &TraySnapshot) -> Menu {
         append_disabled(
             &menu,
             "tray-account-info",
-            &format!("   身份: {idp} | {sub} | {status}"),
+            &format!(
+                "   {}",
+                t_fmt(
+                    "app.trayIdentity",
+                    &[("idp", idp), ("subscription", sub), ("status", status)]
+                )
+            ),
             Some(health_icon),
         );
         if let Some(limit) = snap.usage_limit.filter(|&v| v > 0.0) {
@@ -282,7 +311,16 @@ fn build_menu(snap: &TraySnapshot) -> Menu {
             append_disabled(
                 &menu,
                 "tray-account-usage",
-                &format!("   用量: {} / {} Credits", format_credit(cur), format_credit(limit)),
+                &format!(
+                    "   {}",
+                    t_fmt(
+                        "app.trayUsage",
+                        &[
+                            ("current", &format_credit(cur)),
+                            ("limit", &format_credit(limit)),
+                        ]
+                    )
+                ),
                 Some("usage"),
             );
         }
@@ -290,7 +328,10 @@ fn build_menu(snap: &TraySnapshot) -> Menu {
             append_disabled(
                 &menu,
                 "tray-account-sub",
-                &format!("   订阅: 剩 {days} 天"),
+                &format!(
+                    "   {}",
+                    t_fmt("app.trayDaysLeft", &[("days", &days.to_string())])
+                ),
                 Some("usage"),
             );
         }
@@ -306,7 +347,7 @@ fn build_menu(snap: &TraySnapshot) -> Menu {
         append_disabled(
             &menu,
             "tray-account-empty",
-            &format!("共 {} 个账号，去主窗口切换一个使用", snap.total),
+            &t_fmt("app.trayNoActiveAccount", &[("total", &snap.total.to_string())]),
             Some("account"),
         );
     }
@@ -315,21 +356,27 @@ fn build_menu(snap: &TraySnapshot) -> Menu {
     append_action(
         &menu,
         "tray-refresh",
-        "刷新账户信息",
+        &t("app.trayRefresh"),
         "refresh",
         email.is_some(),
     );
     append_action(
         &menu,
         "tray-switch",
-        &format!("切换到下一个账户 ({} 个可用)", snap.switchable),
+        &t_fmt("app.traySwitchNext", &[("count", &snap.switchable.to_string())]),
         "switch",
         snap.switchable > 0,
     );
-    append_action(&menu, "tray-copy", "复制当前邮箱", "copy", email.is_some());
+    append_action(
+        &menu,
+        "tray-copy",
+        &t("app.trayCopyEmail"),
+        "copy",
+        email.is_some(),
+    );
     let _ = menu.append(&PredefinedMenuItem::separator());
-    append_action(&menu, "tray-show", "显示主窗口", "window", true);
-    append_action(&menu, "tray-quit", "退出程序", "quit", true);
+    append_action(&menu, "tray-show", &t("app.trayShowWindow"), "window", true);
+    append_action(&menu, "tray-quit", &t("app.trayQuit"), "quit", true);
 
     menu
 }
@@ -337,7 +384,7 @@ fn build_menu(snap: &TraySnapshot) -> Menu {
 fn tooltip_for(snap: &TraySnapshot) -> String {
     match snap.email.as_deref().filter(|s| !s.is_empty()) {
         Some(email) => format!("Kiro Manager Lite · {email}"),
-        None => "Kiro Manager Lite · 未登录".to_string(),
+        None => t("app.trayTooltipSignedOut"),
     }
 }
 
@@ -408,7 +455,7 @@ fn create_tray_main_thread() {
 
     let snap = compute_tray_snapshot();
     *snapshot_state().lock().unwrap() = snap.clone();
-    *last_snapshot_key().lock().unwrap() = serde_json::to_string(&snap).unwrap_or_default();
+    *last_snapshot_key().lock().unwrap() = snapshot_cache_key(&snap);
 
     let menu = build_menu(&snap);
     let mut builder = TrayIconBuilder::new()
@@ -448,14 +495,14 @@ pub fn set_tray_enabled_main_thread(enabled: bool) {
     }
 }
 
-/// 在主线程刷新托盘菜单（仅当摘要变化时才重建菜单）
+/// 在主线程刷新托盘菜单（仅当摘要或语言变化时才重建菜单）
 pub fn refresh_tray_main_thread() {
     let has_tray = TRAY_HANDLE.with(|cell| cell.borrow().is_some());
     if !has_tray {
         return;
     }
     let snap = compute_tray_snapshot();
-    let key = serde_json::to_string(&snap).unwrap_or_default();
+    let key = snapshot_cache_key(&snap);
     {
         let mut prev = last_snapshot_key().lock().unwrap();
         if *prev == key {
@@ -475,6 +522,26 @@ pub fn refresh_tray_main_thread() {
     });
 }
 
+/// 强制按当前语言与最新快照重建托盘菜单（用于语言切换后）
+pub fn rebuild_tray_main_thread() {
+    let has_tray = TRAY_HANDLE.with(|cell| cell.borrow().is_some());
+    if !has_tray {
+        return;
+    }
+    let snap = compute_tray_snapshot();
+    *last_snapshot_key().lock().unwrap() = snapshot_cache_key(&snap);
+    *snapshot_state().lock().unwrap() = snap.clone();
+
+    let menu = build_menu(&snap);
+    let tip = tooltip_for(&snap);
+    TRAY_HANDLE.with(|cell| {
+        if let Some(tray) = cell.borrow().as_ref() {
+            tray.set_menu(Some(Box::new(menu)));
+            let _ = tray.set_tooltip(Some(&tip));
+        }
+    });
+}
+
 /// 显式推送快照并在主线程刷新托盘菜单
 pub fn set_tray_snapshot_main_thread(snapshot: TraySnapshot) {
     let has_tray = TRAY_HANDLE.with(|cell| cell.borrow().is_some());
@@ -482,7 +549,7 @@ pub fn set_tray_snapshot_main_thread(snapshot: TraySnapshot) {
         return;
     }
     *snapshot_state().lock().unwrap() = snapshot.clone();
-    *last_snapshot_key().lock().unwrap() = serde_json::to_string(&snapshot).unwrap_or_default();
+    *last_snapshot_key().lock().unwrap() = snapshot_cache_key(&snapshot);
     let menu = build_menu(&snapshot);
     let tip = tooltip_for(&snapshot);
     TRAY_HANDLE.with(|cell| {
@@ -558,7 +625,7 @@ pub fn wait_in_tray_until_show_or_quit(requeue_events: bool) -> TrayWakePayload 
         let mut wake = TrayWakePayload::default();
         for ev in events {
             match &ev {
-                AppEvent::AccountsChanged => {
+                AppEvent::AccountsChanged | AppEvent::LanguageChanged(_) => {
                     tray_dirty = true;
                 }
                 AppEvent::ShowMainWindow => {

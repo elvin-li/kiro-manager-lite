@@ -1,5 +1,8 @@
 // API Key 用量批量刷新与定时调度器：从前端 stores/keys.ts 迁移到 Rust 后台任务
 use crate::accounts::refresh_log::upsert_refresh_task_log;
+pub use crate::accounts::scheduler::{
+    before_reset, is_key_usage_exhausted, key_issue_of, key_usage_skip_reason, UsageSkipReason,
+};
 use crate::events::{emit, AppEvent};
 use crate::gateway::service::{load_keys, sync_key_entry};
 use crate::logging::log;
@@ -7,8 +10,7 @@ use crate::runtime::spawn;
 use crate::store::aux::{read_aux_field, set_aux_field};
 use crate::store::get_settings;
 use crate::types::{
-    is_credential_rejected, is_key_trashed, KeyEntry, RefreshStepCount, RefreshStepResult,
-    RefreshTaskItem, RefreshTaskLog,
+    is_key_trashed, KeyEntry, RefreshStepCount, RefreshStepResult, RefreshTaskItem, RefreshTaskLog,
 };
 use crate::utils::now_ms;
 use serde::{Deserialize, Serialize};
@@ -114,15 +116,8 @@ pub fn cancel_sync() {
 }
 
 pub fn should_skip_key_usage_refresh(entry: &KeyEntry) -> bool {
-    if is_key_trashed(entry) {
-        return true;
-    }
-    if let Some(ref err) = entry.last_error {
-        if err.contains("banned") || err.contains("封禁") || is_credential_rejected(err) {
-            return true;
-        }
-    }
-    false
+    let settings = get_settings();
+    key_usage_skip_reason(entry, settings.skip_exhausted_key_usage, now_ms()).is_some()
 }
 
 pub fn oldest_checked_first(keys: &[KeyEntry]) -> Vec<String> {
@@ -477,20 +472,34 @@ pub async fn sync_keys_batch(ids: Vec<String>, trigger: &str) -> KeyBatchResult 
     }
 }
 
-/// 刷新所有未失效、未进回收站的 API Key 用量
+/// 刷新所有未失效、未进回收站且按策略未跳过的 API Key 用量
 pub async fn sync_all_keys(trigger: &str) -> KeyBatchResult {
+    let settings = get_settings();
+    let now = now_ms();
     let data = load_keys();
     let live: Vec<&KeyEntry> = data
         .keys
         .iter()
         .filter(|k| !is_key_trashed(k))
         .collect();
+    let mut skipped_invalid = 0usize;
+    let mut skipped_exhausted = 0usize;
     let candidates: Vec<KeyEntry> = live
         .iter()
-        .filter(|k| !should_skip_key_usage_refresh(k))
+        .filter(|k| match key_usage_skip_reason(k, settings.skip_exhausted_key_usage, now) {
+            Some(UsageSkipReason::Invalid) => {
+                skipped_invalid += 1;
+                false
+            }
+            Some(UsageSkipReason::Exhausted) => {
+                skipped_exhausted += 1;
+                false
+            }
+            None => true,
+        })
         .map(|k| (*k).clone())
         .collect();
-    let skipped = live.len().saturating_sub(candidates.len());
+    let skipped = skipped_invalid + skipped_exhausted;
     let ids = oldest_checked_first(&candidates);
     let mut res = sync_keys_batch(ids, trigger).await;
     res.skipped = skipped;

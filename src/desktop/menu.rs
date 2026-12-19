@@ -1,5 +1,6 @@
 // macOS 顶部系统菜单栏：纯 Rust muda 实现，非 macOS 保持系统默认
 use crate::events::{emit, toast, AppEvent};
+use crate::i18n::{t, t_fmt, tr};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const APP_NAME: &str = "Kiro Manager Lite";
@@ -52,23 +53,23 @@ async fn handle_ide_action(open: bool) {
         let (ok, _) = run_cmd_mac("open", &["-a", "Kiro"]).await;
         if ok {
             let msg = if was_running {
-                "Kiro IDE 已切换到前台"
+                tr("kiro.ideFocused", "Kiro IDE 已切换到前台")
             } else {
-                "Kiro IDE 已启动"
+                tr("kiro.ideStarted", "Kiro IDE 已启动")
             };
             toast("success", msg);
         } else {
-            toast("warning", "没找到 Kiro IDE 可执行文件，请手动打开");
+            toast("warning", tr("kiro.ideNotFound", "没找到 Kiro IDE 可执行文件，请手动打开"));
         }
     } else {
         if !is_kiro_running_mac().await {
-            toast("info", "Kiro IDE 当前没有在运行");
+            toast("info", t("kiro.ideNotRunning"));
             return;
         }
         let _ = run_cmd_mac("osascript", &["-e", "quit app \"Kiro\""]).await;
         for _ in 0..20 {
             if !is_kiro_running_mac().await {
-                toast("success", "Kiro IDE 已关闭");
+                toast("success", tr("kiro.ideClosed", "Kiro IDE 已关闭"));
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -76,12 +77,12 @@ async fn handle_ide_action(open: bool) {
         let _ = run_cmd_mac("pkill", &["-f", "Kiro.app/Contents/MacOS/"]).await;
         for _ in 0..10 {
             if !is_kiro_running_mac().await {
-                toast("success", "Kiro IDE 已关闭");
+                toast("success", tr("kiro.ideClosed", "Kiro IDE 已关闭"));
                 return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
-        toast("warning", "未能关闭 Kiro IDE，请手动退出");
+        toast("warning", t("kiro.ideCloseFailed"));
     }
 }
 
@@ -135,6 +136,120 @@ pub fn ensure_menu_event_handler() {
     }
 }
 
+/// 按当前语言重建顶部系统菜单（仅在已初始化后生效；非 macOS 为空操作）
+pub fn rebuild_app_menu_main_thread() {
+    #[cfg(target_os = "macos")]
+    {
+        if !APP_MENU_INITIALIZED.load(Ordering::SeqCst) {
+            return;
+        }
+        use muda::accelerator::{Accelerator, Code, Modifiers};
+        use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+        let menu = Menu::new();
+
+        let app_sub = Submenu::new(APP_NAME, true);
+        let about_item = MenuItem::with_id(
+            "menu-about",
+            t_fmt("app.menuAbout", &[("name", APP_NAME)]),
+            true,
+            None,
+        );
+        let settings_item = MenuItem::with_id(
+            "menu-nav-settings",
+            t("app.menuSettingsEllipsis"),
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Comma)),
+        );
+        let services_lbl = t("app.menuServices");
+        let hide_lbl = t_fmt("app.menuHide", &[("name", APP_NAME)]);
+        let hide_others_lbl = t("app.menuHideOthers");
+        let show_all_lbl = t("app.menuShowAll");
+        let quit_lbl = t_fmt("app.menuQuit", &[("name", APP_NAME)]);
+        let _ = app_sub.append_items(&[
+            &about_item,
+            &PredefinedMenuItem::separator(),
+            &settings_item,
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::services(Some(&services_lbl)),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::hide(Some(&hide_lbl)),
+            &PredefinedMenuItem::hide_others(Some(&hide_others_lbl)),
+            &PredefinedMenuItem::show_all(Some(&show_all_lbl)),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::quit(Some(&quit_lbl)),
+        ]);
+
+        let ops_sub = Submenu::new(t("app.menuActions"), true);
+        let ide_open = MenuItem::with_id("menu-ide-open", t("app.menuOpenIde"), true, None);
+        let ide_close = MenuItem::with_id("menu-ide-close", t("app.menuCloseIde"), true, None);
+        let nav_home = MenuItem::with_id(
+            "menu-nav-home",
+            t("app.menuHome"),
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Digit1)),
+        );
+        let nav_accounts = MenuItem::with_id(
+            "menu-nav-accounts",
+            t("app.menuAccounts"),
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Digit2)),
+        );
+        let nav_settings2 = MenuItem::with_id(
+            "menu-nav-settings-2",
+            t("app.menuSettings"),
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Digit3)),
+        );
+        let nav_about = MenuItem::with_id(
+            "menu-nav-about",
+            t("app.menuAboutPage"),
+            true,
+            Some(Accelerator::new(Modifiers::META, Code::Digit4)),
+        );
+        let _ = ops_sub.append_items(&[
+            &nav_home,
+            &nav_accounts,
+            &nav_settings2,
+            &nav_about,
+            &PredefinedMenuItem::separator(),
+            &ide_open,
+            &ide_close,
+        ]);
+
+        let edit_sub = Submenu::new(t("app.menuEdit"), true);
+        let undo_lbl = t("app.menuUndo");
+        let redo_lbl = t("app.menuRedo");
+        let cut_lbl = t("app.menuCut");
+        let copy_lbl = t("app.menuCopy");
+        let paste_lbl = t("app.menuPaste");
+        let select_all_lbl = t("app.menuSelectAll");
+        let _ = edit_sub.append_items(&[
+            &PredefinedMenuItem::undo(Some(&undo_lbl)),
+            &PredefinedMenuItem::redo(Some(&redo_lbl)),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::cut(Some(&cut_lbl)),
+            &PredefinedMenuItem::copy(Some(&copy_lbl)),
+            &PredefinedMenuItem::paste(Some(&paste_lbl)),
+            &PredefinedMenuItem::select_all(Some(&select_all_lbl)),
+        ]);
+
+        let win_sub = Submenu::new(t("app.menuWindow"), true);
+        let min_lbl = t("app.menuMinimize");
+        let zoom_lbl = t("app.menuZoom");
+        let front_lbl = t("app.menuBringAllToFront");
+        let _ = win_sub.append_items(&[
+            &PredefinedMenuItem::minimize(Some(&min_lbl)),
+            &PredefinedMenuItem::maximize(Some(&zoom_lbl)),
+            &PredefinedMenuItem::separator(),
+            &PredefinedMenuItem::bring_all_to_front(Some(&front_lbl)),
+        ]);
+
+        let _ = menu.append_items(&[&app_sub, &ops_sub, &edit_sub, &win_sub]);
+        menu.init_for_nsapp();
+    }
+}
+
 /// 在主线程安装应用菜单；非 macOS 不做改动
 pub fn setup_app_menu_main_thread() {
     ensure_menu_event_handler();
@@ -146,70 +261,6 @@ pub fn setup_app_menu_main_thread() {
         {
             return;
         }
-        use muda::accelerator::{Accelerator, Code, Modifiers};
-        use muda::{Menu, MenuItem, PredefinedMenuItem, Submenu};
-
-        let menu = Menu::new();
-
-        let app_sub = Submenu::new(APP_NAME, true);
-        let about_item = MenuItem::with_id("menu-about", format!("关于 {APP_NAME}"), true, None);
-        let settings_item = MenuItem::with_id(
-            "menu-nav-settings",
-            "设置…",
-            true,
-            Some(Accelerator::new(Modifiers::META, Code::Comma)),
-        );
-        let _ = app_sub.append_items(&[
-            &about_item,
-            &PredefinedMenuItem::separator(),
-            &settings_item,
-            &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::services(Some("服务")),
-            &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::hide(Some(&format!("隐藏 {APP_NAME}"))),
-            &PredefinedMenuItem::hide_others(Some("隐藏其他")),
-            &PredefinedMenuItem::show_all(Some("全部显示")),
-            &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::quit(Some(&format!("退出 {APP_NAME}"))),
-        ]);
-
-        let ops_sub = Submenu::new("操作", true);
-        let ide_open = MenuItem::with_id("menu-ide-open", "打开 Kiro IDE", true, None);
-        let ide_close = MenuItem::with_id("menu-ide-close", "关闭 Kiro IDE", true, None);
-        let nav_home = MenuItem::with_id("menu-nav-home", "仪表盘", true, None);
-        let nav_accounts = MenuItem::with_id("menu-nav-accounts", "账号管理", true, None);
-        let nav_settings2 = MenuItem::with_id("menu-nav-settings-2", "设置", true, None);
-        let nav_about = MenuItem::with_id("menu-nav-about", "关于", true, None);
-        let _ = ops_sub.append_items(&[
-            &ide_open,
-            &ide_close,
-            &PredefinedMenuItem::separator(),
-            &nav_home,
-            &nav_accounts,
-            &nav_settings2,
-            &nav_about,
-        ]);
-
-        let edit_sub = Submenu::new("编辑", true);
-        let _ = edit_sub.append_items(&[
-            &PredefinedMenuItem::undo(Some("撤销")),
-            &PredefinedMenuItem::redo(Some("重做")),
-            &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::cut(Some("剪切")),
-            &PredefinedMenuItem::copy(Some("复制")),
-            &PredefinedMenuItem::paste(Some("粘贴")),
-            &PredefinedMenuItem::select_all(Some("全选")),
-        ]);
-
-        let win_sub = Submenu::new("窗口", true);
-        let _ = win_sub.append_items(&[
-            &PredefinedMenuItem::minimize(Some("最小化")),
-            &PredefinedMenuItem::maximize(Some("缩放")),
-            &PredefinedMenuItem::separator(),
-            &PredefinedMenuItem::bring_all_to_front(Some("前置全部窗口")),
-        ]);
-
-        let _ = menu.append_items(&[&app_sub, &ops_sub, &edit_sub, &win_sub]);
-        menu.init_for_nsapp();
+        rebuild_app_menu_main_thread();
     }
 }

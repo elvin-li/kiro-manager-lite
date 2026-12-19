@@ -56,6 +56,10 @@ chmod +x "$APP_PATH/Contents/MacOS/kiro-account-lite"
 if [ -f "$ROOT_DIR/icons/icon.icns" ]; then
   cp -f "$ROOT_DIR/icons/icon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
 fi
+if [ -d "$ROOT_DIR/resources/ccursor" ]; then
+  rm -rf "$APP_PATH/Contents/Resources/ccursor"
+  cp -R "$ROOT_DIR/resources/ccursor" "$APP_PATH/Contents/Resources/ccursor"
+fi
 
 cat > "$APP_PATH/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

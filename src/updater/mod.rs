@@ -2,9 +2,10 @@ pub mod installer;
 
 use crate::logging::log;
 use crate::net::http_request;
-use crate::types::{UpdateAsset, UpdateCheckResult};
+use crate::types::{UpdateAsset, UpdateCheckResult, UpdateProgress};
 use regex::Regex;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tokio::sync::broadcast;
 
@@ -422,4 +423,215 @@ pub async fn resolve_update_asset(version: &str) -> Result<UpdateAsset, String> 
     result
         .asset
         .ok_or_else(|| "这个版本没有当前系统可用的安装包，请前往 GitHub 手动下载".to_string())
+}
+
+// ============ 更新进度事件单调顺序保护 ============
+
+#[derive(Debug, Clone, Default)]
+struct ProgressWatermark {
+    seq: u64,
+    phase: String,
+    version: String,
+    received: u64,
+    last: Option<UpdateProgress>,
+}
+
+static PROGRESS_SEQ: AtomicU64 = AtomicU64::new(0);
+static PROGRESS_WATERMARK: OnceLock<Mutex<ProgressWatermark>> = OnceLock::new();
+
+fn progress_watermark() -> &'static Mutex<ProgressWatermark> {
+    PROGRESS_WATERMARK.get_or_init(|| Mutex::new(ProgressWatermark::default()))
+}
+
+/// 更新阶段的单调优先级（越高越靠后）
+pub fn phase_rank(phase: &str) -> u8 {
+    match phase {
+        "idle" => 0,
+        "checking" => 1,
+        "downloading" => 2,
+        "verifying" => 3,
+        "ready" => 4,
+        "installing" => 5,
+        "error" | "canceled" => 6,
+        _ => 0,
+    }
+}
+
+fn is_terminal_phase(phase: &str) -> bool {
+    matches!(phase, "error" | "canceled" | "installing")
+}
+
+/// 开启一轮新的下载进度序列，旧序列的延迟事件将被丢弃
+pub fn begin_update_progress_sequence() -> u64 {
+    let seq = PROGRESS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut g = progress_watermark().lock().unwrap();
+    *g = ProgressWatermark {
+        seq,
+        ..ProgressWatermark::default()
+    };
+    seq
+}
+
+/// 获取当前活跃的更新进度序列号
+pub fn current_update_progress_sequence() -> u64 {
+    PROGRESS_SEQ.load(Ordering::SeqCst)
+}
+
+/// 校验带序列号的进度事件是否单调有效；过期/倒退事件返回 `false`
+pub fn accept_update_progress(seq: u64, progress: &UpdateProgress) -> bool {
+    let mut g = progress_watermark().lock().unwrap();
+    if seq < g.seq {
+        return false;
+    }
+    if seq > g.seq {
+        PROGRESS_SEQ.store(seq, Ordering::SeqCst);
+        *g = ProgressWatermark {
+            seq,
+            phase: progress.phase.clone(),
+            version: progress.version.clone(),
+            received: progress.received,
+            last: Some(progress.clone()),
+        };
+        return true;
+    }
+
+    if g.last.is_none() {
+        g.phase = progress.phase.clone();
+        g.version = progress.version.clone();
+        g.received = progress.received;
+        g.last = Some(progress.clone());
+        return true;
+    }
+
+    let cur_rank = phase_rank(&g.phase);
+    let next_rank = phase_rank(&progress.phase);
+    if next_rank < cur_rank {
+        return false;
+    }
+    if is_terminal_phase(&g.phase) && g.phase != progress.phase {
+        return false;
+    }
+    if progress.phase == "downloading"
+        && g.phase == "downloading"
+        && progress.version == g.version
+        && progress.received < g.received
+    {
+        return false;
+    }
+
+    g.phase = progress.phase.clone();
+    g.version = progress.version.clone();
+    g.received = progress.received;
+    g.last = Some(progress.clone());
+    true
+}
+
+/// 无显式序列号时的阶段/字节单调检查；允许从终态或新版本开启下一轮下载
+pub fn accept_update_progress_event(progress: &UpdateProgress) -> bool {
+    let mut g = progress_watermark().lock().unwrap();
+    let Some(ref last) = g.last else {
+        g.phase = progress.phase.clone();
+        g.version = progress.version.clone();
+        g.received = progress.received;
+        g.last = Some(progress.clone());
+        return true;
+    };
+
+    let starting_new_download = progress.phase == "downloading"
+        && (is_terminal_phase(&last.phase)
+            || last.phase == "idle"
+            || (!progress.version.is_empty() && progress.version != last.version));
+    if starting_new_download {
+        let next_seq = PROGRESS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        *g = ProgressWatermark {
+            seq: next_seq,
+            phase: progress.phase.clone(),
+            version: progress.version.clone(),
+            received: progress.received,
+            last: Some(progress.clone()),
+        };
+        return true;
+    }
+
+    let cur_rank = phase_rank(&g.phase);
+    let next_rank = phase_rank(&progress.phase);
+    if next_rank < cur_rank {
+        return false;
+    }
+    if is_terminal_phase(&g.phase) && g.phase != progress.phase {
+        return false;
+    }
+    if progress.phase == "downloading"
+        && g.phase == "downloading"
+        && progress.received < g.received
+    {
+        return false;
+    }
+
+    g.phase = progress.phase.clone();
+    g.version = progress.version.clone();
+    g.received = progress.received;
+    g.last = Some(progress.clone());
+    true
+}
+
+/// 仅当进度事件未被判定为陈旧/乱序时记录并返回其副本
+pub fn record_update_progress(progress: &UpdateProgress) -> Option<UpdateProgress> {
+    if accept_update_progress_event(progress) {
+        Some(progress.clone())
+    } else {
+        None
+    }
+}
+
+/// 读取最近一次被接受的进度事件
+pub fn last_accepted_update_progress() -> Option<UpdateProgress> {
+    progress_watermark().lock().unwrap().last.clone()
+}
+
+/// 重置单调进度保护状态（供测试或主动复位使用）
+pub fn reset_update_progress_guard() {
+    PROGRESS_SEQ.store(0, Ordering::SeqCst);
+    *progress_watermark().lock().unwrap() = ProgressWatermark::default();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_progress(phase: &str, version: &str, received: u64) -> UpdateProgress {
+        UpdateProgress {
+            phase: phase.to_string(),
+            version: version.to_string(),
+            file_name: "app.pkg".to_string(),
+            received,
+            total: 100,
+            speed: 0.0,
+            error: None,
+            expected_sha256: None,
+            actual_sha256: None,
+        }
+    }
+
+    #[test]
+    fn progress_guard_rejects_stale_and_out_of_order_events() {
+        reset_update_progress_guard();
+        let seq1 = begin_update_progress_sequence();
+        assert!(accept_update_progress(seq1, &mk_progress("downloading", "1.0.55", 20)));
+        assert!(accept_update_progress(seq1, &mk_progress("downloading", "1.0.55", 60)));
+        // Backward bytes rejected
+        assert!(!accept_update_progress(seq1, &mk_progress("downloading", "1.0.55", 40)));
+        // Phase advance accepted
+        assert!(accept_update_progress(seq1, &mk_progress("verifying", "1.0.55", 100)));
+        // Late downloading event after verifying rejected
+        assert!(!accept_update_progress(seq1, &mk_progress("downloading", "1.0.55", 90)));
+        assert!(accept_update_progress(seq1, &mk_progress("ready", "1.0.55", 100)));
+        assert!(accept_update_progress(seq1, &mk_progress("installing", "1.0.55", 100)));
+        assert!(!accept_update_progress(seq1, &mk_progress("ready", "1.0.55", 100)));
+
+        // New sequence supersedes old sequence
+        let seq2 = begin_update_progress_sequence();
+        assert!(accept_update_progress(seq2, &mk_progress("downloading", "1.0.56", 5)));
+        assert!(!accept_update_progress(seq1, &mk_progress("ready", "1.0.55", 100)));
+    }
 }

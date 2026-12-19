@@ -4,11 +4,13 @@ pub mod desktop;
 pub mod events;
 pub mod export;
 pub mod gateway;
+pub mod i18n;
 pub mod kiro;
 pub mod logging;
 pub mod memory;
 pub mod net;
 pub mod proxy;
+pub mod relay;
 pub mod runtime;
 pub mod store;
 pub mod tools;
@@ -36,8 +38,16 @@ pub fn handle_incoming_url(url: &str) {
 }
 
 pub fn apply_runtime_settings(settings: &types::AppSettings) {
+    let lang = i18n::set_language(&settings.language);
+    emit(AppEvent::LanguageChanged(lang.to_string()));
     net::set_proxy_config(settings.proxy_enabled, &settings.proxy_url);
+    net::set_cloud_config(
+        settings.cloud_enabled,
+        &settings.cloud_url,
+        &settings.cloud_custom_modes,
+    );
     desktop::portal::set_in_app_locale(Some(&settings.portal_locale));
+    gateway::set_key_usage_api_type(&settings.key_usage_api_type);
     gateway::set_gateway_retry_policy(
         settings.gateway_auto_retry_throttle,
         &settings.gateway_retry_statuses,
@@ -63,6 +73,7 @@ pub fn shutdown_cleanup() {
     gateway::flush_gateway_history();
     gateway::shutdown_key_service_sync();
     proxy::shutdown_proxy_sync();
+    relay::server::shutdown_relay_sync();
     store::flush_store();
     desktop::instance::release_single_instance_lock();
     logging::shutdown_logger_sync();
@@ -79,6 +90,7 @@ fn handoff_prepare_cleanup() {
     gateway::flush_gateway_history();
     gateway::stop_gateway();
     proxy::shutdown_proxy_sync();
+    relay::server::shutdown_relay_sync();
     store::flush_store();
     desktop::instance::release_single_instance_lock();
 }
@@ -110,8 +122,15 @@ pub fn init_backend() {
     desktop::protocol::register_app_protocols();
 
     let settings = store::get_settings();
+    i18n::init_language(&settings.language);
     net::set_proxy_config(settings.proxy_enabled, &settings.proxy_url);
+    net::set_cloud_config(
+        settings.cloud_enabled,
+        &settings.cloud_url,
+        &settings.cloud_custom_modes,
+    );
     desktop::portal::set_in_app_locale(Some(&settings.portal_locale));
+    gateway::set_key_usage_api_type(&settings.key_usage_api_type);
     gateway::set_gateway_retry_policy(
         settings.gateway_auto_retry_throttle,
         &settings.gateway_retry_statuses,
@@ -125,7 +144,9 @@ pub fn init_backend() {
     });
     let version = env!("CARGO_PKG_VERSION").to_string();
     proxy::init_proxy_server(&version);
+    relay::server::init_relay_server();
 
+    accounts::proactive_renewal::init_proactive_renewal();
     accounts::proactive_renewal::schedule_for_active_account();
     backup::scheduler::init_backup_scheduler();
     accounts::scheduler::start_scheduler();
@@ -315,6 +336,7 @@ pub fn run() {
                 && !handoff_disabled
                 && desktop::tray::has_tray_main_thread()
                 && !proxy::proxy_status().running
+                && !relay::server::relay_server_status().running
                 && !gateway::gateway_running()
                 && !store::get_key_data_arc().enabled;
 

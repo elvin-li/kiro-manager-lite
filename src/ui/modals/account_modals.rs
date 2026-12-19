@@ -11,6 +11,7 @@ use crate::events::{toast, AppEvent};
 use crate::export::{export_to_file, export_to_xlsx, export_to_zip};
 use crate::gateway::scheduler::sync_keys_batch;
 use crate::gateway::{add_key, import_keys, sync_key};
+use crate::i18n::{tr, tr_fmt};
 use crate::kiro::api_key::{create_account_api_key, delete_account_api_key, list_account_api_keys};
 use crate::kiro::auth::read_local_kiro_credentials;
 use crate::kiro::chat::{list_kiro_models, stream_kiro_chat};
@@ -44,8 +45,8 @@ use crate::ui::views::accounts::{
 };
 use crate::ui::views::context::{AccountModalRequest, UiShared};
 use crate::ui::widgets::{
-    ant_button, ant_switch, ant_tag, chip_toggle, hover_shadow, line_chart, modal_window,
-    section_card, strong, BtnKind, BtnSize, LinePoint,
+    ant_button, ant_checkbox, ant_switch, ant_tag, chip_toggle, hover_shadow, line_chart,
+    modal_window, section_card, strong, BtnKind, BtnSize, LinePoint,
 };
 use crate::utils::now_ms;
 use egui::{Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, Sense, Shadow, Stroke, Vec2};
@@ -505,14 +506,105 @@ impl AddModalState {
     }
 }
 
+// ============ 共享并发选择器与辅助函数 ============
+
+fn batch_concurrency_stepper(ui: &mut egui::Ui, p: &ThemePalette, disabled: bool) -> usize {
+    let stored = get_settings().batch_concurrency.clamp(1, 20) as u32;
+    let mut val = stored;
+    let mut next_val: Option<u32> = None;
+
+    ui.add_enabled_ui(!disabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new(tr("components.batchConcurrency", "并发"))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+            if ant_button(ui, p, "−", BtnKind::Default, BtnSize::Small, None)
+                .on_hover_text("1..20")
+                .clicked()
+                && val > 1
+            {
+                next_val = Some(val - 1);
+            }
+            let dv = ui.add_sized(
+                Vec2::new(40.0, 22.0),
+                egui::DragValue::new(&mut val).range(1..=20).speed(0.1),
+            );
+            if dv.changed() || dv.lost_focus() {
+                let clamped = val.clamp(1, 20);
+                if clamped != stored {
+                    next_val = Some(clamped);
+                }
+            }
+            if ant_button(ui, p, "+", BtnKind::Default, BtnSize::Small, None)
+                .on_hover_text("1..20")
+                .clicked()
+                && val < 20
+            {
+                next_val = Some(val + 1);
+            }
+        });
+    });
+
+    if let Some(n) = next_val {
+        let clamped = n.clamp(1, 20);
+        set_settings(json!({ "batchConcurrency": clamped }));
+        return clamped as usize;
+    }
+    stored as usize
+}
+
+fn is_stripe_billing_manage_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.contains("billing.stripe.com")
+        || lower.contains("/billing_portal")
+        || lower.contains("/p/login")
+}
+
 // ============ 2. 批量并发导入共享运行器（文件 / 文本共用） ============
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportRowState {
+    Pending,
+    Running,
+    Ok,
+    Skipped,
+    Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ImportFilter {
+    #[default]
+    All,
+    Ok,
+    Skipped,
+    Fail,
+}
+
+struct ImportRow {
+    index: usize,
+    email: String,
+    provider: String,
+    region: String,
+    state: ImportRowState,
+    is_update: bool,
+    error: Option<String>,
+    item: AccountImportItem,
+}
+
 enum ImportJobMsg {
+    ItemStarted {
+        index: usize,
+    },
     ItemResult {
         index: usize,
-        ok: bool,
+        state: ImportRowState,
+        email: Option<String>,
+        is_update: bool,
         message: String,
-        failed_item: Option<AccountImportItem>,
+        error: Option<String>,
     },
     Finished,
 }
@@ -523,8 +615,11 @@ struct ImportRunner {
     total: usize,
     done: usize,
     success: usize,
+    skipped: usize,
     failed: usize,
     updated: usize,
+    filter: ImportFilter,
+    rows: Vec<ImportRow>,
     logs: Vec<String>,
     failed_items: Vec<AccountImportItem>,
     cancel: Arc<AtomicBool>,
@@ -540,19 +635,73 @@ impl ImportRunner {
         self.total = items.len();
         self.done = 0;
         self.success = 0;
+        self.skipped = 0;
         self.failed = 0;
         self.updated = 0;
+        self.filter = ImportFilter::All;
         self.logs.clear();
         self.failed_items.clear();
+
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut to_run: Vec<(usize, AccountImportItem)> = Vec::new();
+        self.rows = items
+            .into_iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let provider = normalize_idp(item.provider.as_deref());
+                let region = item
+                    .region
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| DEFAULT_REGION.to_string());
+                let email = item
+                    .email
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_default();
+                let tok = item.refresh_token.trim().to_string();
+                let (state, error) = if tok.is_empty() {
+                    self.done += 1;
+                    self.skipped += 1;
+                    self.logs.push(format!("#{} [跳过] 缺少 RefreshToken", idx + 1));
+                    (ImportRowState::Skipped, Some("缺少 RefreshToken".to_string()))
+                } else if !seen_tokens.insert(tok) {
+                    self.done += 1;
+                    self.skipped += 1;
+                    self.logs.push(format!("#{} [跳过] 批次内重复凭据", idx + 1));
+                    (ImportRowState::Skipped, Some("批次内重复凭据".to_string()))
+                } else {
+                    to_run.push((idx, item.clone()));
+                    (ImportRowState::Pending, None)
+                };
+                ImportRow {
+                    index: idx,
+                    email,
+                    provider,
+                    region,
+                    state,
+                    is_update: false,
+                    error,
+                    item,
+                }
+            })
+            .collect();
+
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
         let queue = Arc::clone(&self.queue);
         let conc = concurrency.clamp(1, 20);
 
+        if to_run.is_empty() {
+            self.running = false;
+            toast("warning", format!("已全部跳过（{} 条）", self.skipped));
+            return;
+        }
+
         spawn(async move {
             let sem = Arc::new(Semaphore::new(conc));
-            let mut handles = Vec::with_capacity(items.len());
-            for (idx, item) in items.into_iter().enumerate() {
+            let mut handles = Vec::with_capacity(to_run.len());
+            for (idx, item) in to_run {
                 let permit = sem.clone().acquire_owned().await;
                 let cancel_item = Arc::clone(&cancel);
                 let q = Arc::clone(&queue);
@@ -561,6 +710,11 @@ impl ImportRunner {
                     if cancel_item.load(Ordering::Relaxed) {
                         return;
                     }
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(ImportJobMsg::ItemStarted { index: idx });
+                    }
+                    crate::events::repaint();
+
                     let idp = normalize_idp(item.provider.as_deref());
                     let auth_method = if is_social_idp(&idp) { "social" } else { "IdC" }.to_string();
                     let region = item
@@ -596,10 +750,12 @@ impl ImportRunner {
                             let label = if is_upd { "更新" } else { "新增" };
                             if let Ok(mut guard) = q.lock() {
                                 guard.push(ImportJobMsg::ItemResult {
-                                    index: idx + 1,
-                                    ok: true,
+                                    index: idx,
+                                    state: ImportRowState::Ok,
+                                    email: Some(email.clone()),
+                                    is_update: is_upd,
                                     message: format!("[{label}] {email}"),
-                                    failed_item: None,
+                                    error: None,
                                 });
                             }
                         }
@@ -607,10 +763,12 @@ impl ImportRunner {
                             let hint = item.email.as_deref().unwrap_or("未知邮箱");
                             if let Ok(mut guard) = q.lock() {
                                 guard.push(ImportJobMsg::ItemResult {
-                                    index: idx + 1,
-                                    ok: false,
+                                    index: idx,
+                                    state: ImportRowState::Fail,
+                                    email: None,
+                                    is_update: false,
                                     message: format!("[失败] {hint}: {err}"),
-                                    failed_item: Some(item),
+                                    error: Some(err),
                                 });
                             }
                         }
@@ -629,28 +787,55 @@ impl ImportRunner {
     }
 
     fn poll(&mut self) {
-        let msgs: Vec<ImportJobMsg> = self.queue.lock().ok().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+        let msgs: Vec<ImportJobMsg> = self
+            .queue
+            .lock()
+            .ok()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
         for m in msgs {
             match m {
+                ImportJobMsg::ItemStarted { index } => {
+                    if let Some(row) = self.rows.get_mut(index) {
+                        row.state = ImportRowState::Running;
+                    }
+                }
                 ImportJobMsg::ItemResult {
                     index,
-                    ok,
+                    state,
+                    email,
+                    is_update,
                     message,
-                    failed_item,
+                    error,
                 } => {
                     self.done += 1;
-                    if ok {
-                        self.success += 1;
-                        if message.starts_with("[更新]") {
-                            self.updated += 1;
+                    match state {
+                        ImportRowState::Ok => {
+                            self.success += 1;
+                            if is_update {
+                                self.updated += 1;
+                            }
                         }
-                    } else {
-                        self.failed += 1;
-                        if let Some(fi) = failed_item {
-                            self.failed_items.push(fi);
+                        ImportRowState::Skipped => {
+                            self.skipped += 1;
                         }
+                        ImportRowState::Fail => {
+                            self.failed += 1;
+                            if let Some(row) = self.rows.get(index) {
+                                self.failed_items.push(row.item.clone());
+                            }
+                        }
+                        _ => {}
                     }
-                    self.logs.push(format!("#{index} {message}"));
+                    if let Some(row) = self.rows.get_mut(index) {
+                        row.state = state;
+                        row.is_update = is_update;
+                        if let Some(e) = email {
+                            row.email = e;
+                        }
+                        row.error = error;
+                    }
+                    self.logs.push(format!("#{} {message}", index + 1));
                     if self.logs.len() > 200 {
                         let extra = self.logs.len() - 200;
                         self.logs.drain(..extra);
@@ -658,9 +843,24 @@ impl ImportRunner {
                 }
                 ImportJobMsg::Finished => {
                     self.running = false;
+                    // 将中止后仍停留在 Running 的条目复位为 Pending
+                    for r in &mut self.rows {
+                        if r.state == ImportRowState::Running {
+                            r.state = ImportRowState::Pending;
+                        }
+                    }
                     toast(
                         if self.failed > 0 { "warning" } else { "success" },
-                        format!("导入完成：成功 {}，失败 {}", self.success, self.failed),
+                        format!(
+                            "{}：{} {}，{} {}，{} {}",
+                            tr("accountIo.importFinished", "导入完成"),
+                            tr("common.success", "成功"),
+                            self.success,
+                            tr("accountIo.skipTag", "跳过"),
+                            self.skipped,
+                            tr("common.failed", "失败"),
+                            self.failed
+                        ),
                     );
                 }
             }
@@ -668,64 +868,195 @@ impl ImportRunner {
     }
 
     fn render_status_ui(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        if self.total > 0 {
-            let frac = if self.total > 0 {
-                self.done as f32 / self.total as f32
+        if self.total == 0 {
+            return;
+        }
+        let frac = (self.done as f32 / self.total as f32).clamp(0.0, 1.0);
+        ui.add(egui::ProgressBar::new(frac).text(format!(
+            "{} {}/{} · {} {} (更新 {}) · {} {} · {} {}",
+            if self.running {
+                tr("accountIo.rowImporting", "导入中")
             } else {
-                0.0
-            };
-            ui.add(egui::ProgressBar::new(frac).text(format!(
-                "进度 {}/{} · 成功 {} (更新 {}) · 失败 {}",
-                self.done, self.total, self.success, self.updated, self.failed
-            )));
-        }
-        if !self.logs.is_empty() {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("导入日志 (最多保留 200 条)").small().color(p.text_muted));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.small_button("复制全部日志").clicked() {
-                        let _ = copy_to_clipboard(&self.logs.join("\n"));
-                        toast("success", "已复制全部日志");
+                tr("accountIo.importFinished", "导入完成")
+            },
+            self.done,
+            self.total,
+            tr("common.success", "成功"),
+            self.success,
+            self.updated,
+            tr("accountIo.skipTag", "跳过"),
+            self.skipped,
+            tr("common.failed", "失败"),
+            self.failed
+        )));
+
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            let all_lbl = format!("{}（{}）", tr("common.all", "全部"), self.total);
+            let ok_lbl = format!("{}（{}）", tr("common.success", "成功"), self.success);
+            let skip_lbl = format!("{}（{}）", tr("accountIo.skipTag", "跳过"), self.skipped);
+            let fail_lbl = format!("{}（{}）", tr("common.failed", "失败"), self.failed);
+            if chip_toggle(ui, p, &all_lbl, self.filter == ImportFilter::All).clicked() {
+                self.filter = ImportFilter::All;
+            }
+            if chip_toggle(ui, p, &ok_lbl, self.filter == ImportFilter::Ok).clicked() {
+                self.filter = ImportFilter::Ok;
+            }
+            if chip_toggle(ui, p, &skip_lbl, self.filter == ImportFilter::Skipped).clicked() {
+                self.filter = ImportFilter::Skipped;
+            }
+            if chip_toggle(ui, p, &fail_lbl, self.filter == ImportFilter::Fail).clicked() {
+                self.filter = ImportFilter::Fail;
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.logs.is_empty() && ui.small_button("复制日志").clicked() {
+                    let _ = copy_to_clipboard(&self.logs.join("\n"));
+                    toast("success", "已复制全部日志");
+                }
+                if !self.running && !self.failed_items.is_empty() {
+                    if ui
+                        .small_button(format!("重试失败 ({})", self.failed_items.len()))
+                        .clicked()
+                    {
+                        let retry = std::mem::take(&mut self.failed_items);
+                        let conc = get_settings().batch_concurrency.clamp(1, 20) as usize;
+                        self.start(retry, conc);
                     }
-                    if !self.running && !self.failed_items.is_empty() {
-                        if ui.small_button(format!("重试失败 ({})", self.failed_items.len())).clicked() {
-                            let retry = std::mem::take(&mut self.failed_items);
-                            let conc = get_settings().import_concurrency.max(1) as usize;
-                            self.start(retry, conc);
-                        }
-                        if ui.small_button("导出失败项 JSON").clicked() {
-                            let content = build_import_items_json(&self.failed_items);
-                            let filename = failed_items_filename(self.failed_items.len());
-                            crate::runtime::spawn(async move {
-                                match export_to_file(&content, &filename).await {
-                                    Ok(v) if v.get("saved").and_then(|s| s.as_bool()) == Some(true) => {
-                                        toast("success", "已导出失败项 JSON");
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => toast("error", format!("导出失败: {e}")),
+                    if ui.small_button("导出失败项 JSON").clicked() {
+                        let content = build_import_items_json(&self.failed_items);
+                        let filename = failed_items_filename(self.failed_items.len());
+                        crate::runtime::spawn(async move {
+                            match export_to_file(&content, &filename).await {
+                                Ok(v) if v.get("saved").and_then(|s| s.as_bool()) == Some(true) => {
+                                    toast("success", "已导出失败项 JSON");
                                 }
-                            });
-                        }
+                                Ok(_) => {}
+                                Err(e) => toast("error", format!("导出失败: {e}")),
+                            }
+                        });
                     }
-                });
+                }
             });
-            egui::ScrollArea::vertical()
-                .id_salt(Id::NULL.with("import_logs_scroll"))
-                .max_height(140.0)
-                .show(ui, |ui| {
-                    for line in &self.logs {
-                        let col = if line.contains("[失败]") {
-                            p.danger
-                        } else if line.contains("[更新]") {
-                            p.info
-                        } else {
-                            p.success
-                        };
-                        ui.label(RichText::new(line).small().monospace().color(col));
-                    }
-                });
+        });
+
+        ui.add_space(6.0);
+        let mask_email = {
+            let s = get_settings();
+            s.privacy_mode && s.account_privacy_fields.iter().any(|f| f == "email")
+        };
+        let visible: Vec<&ImportRow> = self
+            .rows
+            .iter()
+            .filter(|r| match self.filter {
+                ImportFilter::All => true,
+                ImportFilter::Ok => r.state == ImportRowState::Ok,
+                ImportFilter::Skipped => r.state == ImportRowState::Skipped,
+                ImportFilter::Fail => r.state == ImportRowState::Fail,
+            })
+            .collect();
+
+        if visible.is_empty() {
+            ui.label(
+                RichText::new(tr("accountIo.importEmpty", "暂无符合条件的条目"))
+                    .small()
+                    .color(p.text_muted),
+            );
+            return;
         }
+
+        egui::ScrollArea::vertical()
+            .id_salt(Id::NULL.with("import_rows_scroll"))
+            .max_height(210.0)
+            .show(ui, |ui| {
+                for row in visible {
+                    Frame::new()
+                        .fill(p.bg_card)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{}", row.index + 1))
+                                        .small()
+                                        .monospace()
+                                        .color(p.text_muted),
+                                );
+                                ui.vertical(|ui| {
+                                    let email_txt = if row.email.is_empty() {
+                                        tr("accountIo.noEmail", "未识别邮箱")
+                                    } else {
+                                        display_email(&row.email, mask_email)
+                                    };
+                                    ui.label(strong(email_txt, 12.5).color(p.text_primary));
+                                    ui.label(
+                                        RichText::new(format!("{} · {}", row.provider, row.region))
+                                            .size(11.0)
+                                            .color(p.text_muted),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    match row.state {
+                                        ImportRowState::Pending => {
+                                            ui.label(
+                                                RichText::new(tr("accountIo.rowWaiting", "等待导入"))
+                                                    .small()
+                                                    .color(p.text_muted),
+                                            );
+                                        }
+                                        ImportRowState::Running => {
+                                            ui.label(
+                                                RichText::new(tr("accountIo.rowImporting", "导入中"))
+                                                    .small()
+                                                    .color(p.primary),
+                                            );
+                                            ui.spinner();
+                                        }
+                                        ImportRowState::Ok => {
+                                            let lbl = if row.is_update {
+                                                "已更新".to_string()
+                                            } else {
+                                                tr("accountIo.rowImported", "已导入")
+                                            };
+                                            let _ = ant_tag(ui, p, &lbl, TagColor::Success);
+                                        }
+                                        ImportRowState::Skipped => {
+                                            let tip = row.error.as_deref().unwrap_or("");
+                                            let resp = ant_tag(
+                                                ui,
+                                                p,
+                                                &tr("accountIo.rowSkipped", "已跳过"),
+                                                TagColor::Warning,
+                                            );
+                                            if !tip.is_empty() {
+                                                resp.on_hover_text(tip);
+                                            }
+                                        }
+                                        ImportRowState::Fail => {
+                                            let err_txt = row
+                                                .error
+                                                .as_deref()
+                                                .unwrap_or("失败");
+                                            let _ = ant_tag(
+                                                ui,
+                                                p,
+                                                &tr("common.failed", "失败"),
+                                                TagColor::Error,
+                                            );
+                                            ui.label(
+                                                RichText::new(err_txt).small().color(p.danger),
+                                            )
+                                            .on_hover_text(err_txt);
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
     }
 }
 
@@ -756,7 +1087,31 @@ impl Default for ImportFileState {
 #[derive(Default)]
 struct ImportTextState {
     raw: String,
+    cached_len: usize,
+    cached_hash: u64,
+    cached_full_cnt: usize,
+    cached_item_cnt: usize,
+    cache_valid: bool,
     runner: ImportRunner,
+}
+
+impl ImportTextState {
+    fn refresh_parse_cache(&mut self, force: bool) {
+        use std::hash::{Hash, Hasher};
+        let len = self.raw.len();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.raw.hash(&mut h);
+        let hash = h.finish();
+        if !force && self.cache_valid && self.cached_len == len && self.cached_hash == hash {
+            return;
+        }
+        let parsed = parse_import_content(&self.raw);
+        self.cached_full_cnt = parsed.full_accounts.as_ref().map(Vec::len).unwrap_or(0);
+        self.cached_item_cnt = parsed.items.len();
+        self.cached_len = len;
+        self.cached_hash = hash;
+        self.cache_valid = true;
+    }
 }
 
 // ============ 3. 导出弹窗状态 ============
@@ -1122,9 +1477,18 @@ impl CreateApiKeyState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BatchItemState {
+    Pending,
+    Running,
+    Ok,
+    Fail,
+}
+
 struct BatchKeyRow {
+    account_id: String,
     email: String,
-    ok: bool,
+    state: BatchItemState,
     api_key: String,
     #[allow(dead_code)]
     region: String,
@@ -1132,15 +1496,22 @@ struct BatchKeyRow {
 }
 
 enum BatchKeyMsg {
-    Row(BatchKeyRow),
+    Started(usize),
+    RowResult {
+        idx: usize,
+        ok: bool,
+        api_key: String,
+        region: String,
+        error: Option<String>,
+    },
     Finished,
     ImportedGateway(Result<String, String>),
 }
 
 struct BatchCreateApiKeyState {
-    account_ids: Vec<String>,
     label: String,
     running: bool,
+    started: bool,
     done: usize,
     rows: Vec<BatchKeyRow>,
     saved_or_copied: bool,
@@ -1153,12 +1524,26 @@ struct BatchCreateApiKeyState {
 
 impl BatchCreateApiKeyState {
     fn new(account_ids: Vec<String>) -> Self {
+        let store = get_account_data();
+        let rows = account_ids
+            .iter()
+            .filter_map(|id| {
+                store.accounts.iter().find(|a| &a.id == id).map(|a| BatchKeyRow {
+                    account_id: a.id.clone(),
+                    email: a.email.clone(),
+                    state: BatchItemState::Pending,
+                    api_key: String::new(),
+                    region: String::new(),
+                    error: None,
+                })
+            })
+            .collect();
         Self {
-            account_ids,
             label: format!("batch-{}", &Uuid::new_v4().to_string()[..6]),
             running: false,
+            started: false,
             done: 0,
-            rows: Vec::new(),
+            rows,
             saved_or_copied: false,
             confirm_close: false,
             gw_region: DEFAULT_REGION.to_string(),
@@ -1168,48 +1553,89 @@ impl BatchCreateApiKeyState {
         }
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, retry_failed_only: bool) {
         if self.running || self.label.trim().is_empty() {
             return;
         }
+        let mut to_run: Vec<(usize, String)> = Vec::new();
+        for (idx, r) in self.rows.iter_mut().enumerate() {
+            if retry_failed_only {
+                if r.state == BatchItemState::Fail || r.state == BatchItemState::Pending {
+                    r.state = BatchItemState::Pending;
+                    r.error = None;
+                    to_run.push((idx, r.account_id.clone()));
+                }
+            } else {
+                r.state = BatchItemState::Pending;
+                r.api_key.clear();
+                r.error = None;
+                to_run.push((idx, r.account_id.clone()));
+            }
+        }
+        if to_run.is_empty() {
+            return;
+        }
         self.running = true;
-        self.done = 0;
-        self.rows.clear();
-        self.saved_or_copied = false;
+        self.started = true;
+        self.done = self
+            .rows
+            .iter()
+            .filter(|r| matches!(r.state, BatchItemState::Ok | BatchItemState::Fail))
+            .count();
+        if !retry_failed_only {
+            self.saved_or_copied = false;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
-        let ids = self.account_ids.clone();
         let label = self.label.trim().to_string();
         let queue = Arc::clone(&self.queue);
+        let conc = get_settings().batch_concurrency.clamp(1, 20) as usize;
         spawn(async move {
             let store = get_account_data();
-            for id in ids {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
+            let sem = Arc::new(Semaphore::new(conc));
+            let mut handles = Vec::with_capacity(to_run.len());
+            for (idx, id) in to_run {
                 let Some(acc) = store.accounts.iter().find(|a| a.id == id).cloned() else {
                     continue;
                 };
-                let row = match create_account_api_key(&acc, &label).await {
-                    Ok(res) => BatchKeyRow {
-                        email: acc.email,
-                        ok: true,
-                        api_key: res.api_key,
-                        region: res.region,
-                        error: None,
-                    },
-                    Err(e) => BatchKeyRow {
-                        email: acc.email,
-                        ok: false,
-                        api_key: String::new(),
-                        region: String::new(),
-                        error: Some(e),
-                    },
-                };
-                if let Ok(mut q) = queue.lock() {
-                    q.push(BatchKeyMsg::Row(row));
-                }
-                crate::events::repaint();
+                let permit = sem.clone().acquire_owned().await;
+                let cancel_item = Arc::clone(&cancel);
+                let q = Arc::clone(&queue);
+                let lbl = label.clone();
+                handles.push(spawn(async move {
+                    let _permit = permit;
+                    if cancel_item.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(BatchKeyMsg::Started(idx));
+                    }
+                    crate::events::repaint();
+
+                    let msg = match create_account_api_key(&acc, &lbl).await {
+                        Ok(res) => BatchKeyMsg::RowResult {
+                            idx,
+                            ok: true,
+                            api_key: res.api_key,
+                            region: res.region,
+                            error: None,
+                        },
+                        Err(e) => BatchKeyMsg::RowResult {
+                            idx,
+                            ok: false,
+                            api_key: String::new(),
+                            region: String::new(),
+                            error: Some(e),
+                        },
+                    };
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(msg);
+                    }
+                    crate::events::repaint();
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
             }
             if let Ok(mut q) = queue.lock() {
                 q.push(BatchKeyMsg::Finished);
@@ -1219,15 +1645,49 @@ impl BatchCreateApiKeyState {
     }
 
     fn poll(&mut self) {
-        let msgs: Vec<BatchKeyMsg> = self.queue.lock().ok().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+        let msgs: Vec<BatchKeyMsg> = self
+            .queue
+            .lock()
+            .ok()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
         for m in msgs {
             match m {
-                BatchKeyMsg::Row(r) => {
-                    self.done += 1;
-                    self.rows.push(r);
+                BatchKeyMsg::Started(idx) => {
+                    if let Some(r) = self.rows.get_mut(idx) {
+                        r.state = BatchItemState::Running;
+                    }
+                }
+                BatchKeyMsg::RowResult {
+                    idx,
+                    ok,
+                    api_key,
+                    region,
+                    error,
+                } => {
+                    if let Some(r) = self.rows.get_mut(idx) {
+                        r.state = if ok {
+                            BatchItemState::Ok
+                        } else {
+                            BatchItemState::Fail
+                        };
+                        r.api_key = api_key;
+                        r.region = region;
+                        r.error = error;
+                    }
+                    self.done = self
+                        .rows
+                        .iter()
+                        .filter(|r| matches!(r.state, BatchItemState::Ok | BatchItemState::Fail))
+                        .count();
                 }
                 BatchKeyMsg::Finished => {
                     self.running = false;
+                    for r in &mut self.rows {
+                        if r.state == BatchItemState::Running {
+                            r.state = BatchItemState::Pending;
+                        }
+                    }
                 }
                 BatchKeyMsg::ImportedGateway(res) => {
                     self.gw_busy = false;
@@ -1359,16 +1819,34 @@ impl SubscriptionState {
     }
 }
 
+#[derive(Clone)]
+struct PlanTierResult {
+    url: Option<String>,
+    error: Option<String>,
+}
+
 struct BatchSubRow {
+    account_id: String,
     email: String,
-    ok: bool,
+    subscription: Option<String>,
+    state: BatchItemState,
     url: String,
     error: Option<String>,
 }
 
 enum BatchSubMsg {
     Plans(Result<Vec<SubscriptionPlan>, String>),
-    Row(BatchSubRow),
+    Started {
+        idx: usize,
+        plan_type: String,
+    },
+    RowResult {
+        idx: usize,
+        plan_type: String,
+        ok: bool,
+        url: String,
+        error: Option<String>,
+    },
     Finished,
 }
 
@@ -1378,8 +1856,15 @@ struct BatchSubscriptionState {
     plans: Vec<SubscriptionPlan>,
     selected_plan_type: String,
     running: bool,
+    started: bool,
+    aborted: bool,
     done: usize,
     rows: Vec<BatchSubRow>,
+    /// 各档位独立缓存的结果：plan_type -> (account_id -> PlanTierResult)
+    results_by_plan: HashMap<String, HashMap<String, PlanTierResult>>,
+    copy_picker_open: bool,
+    copy_email: bool,
+    copy_url: bool,
     error: Option<String>,
     cancel: Arc<AtomicBool>,
     queue: Arc<Mutex<Vec<BatchSubMsg>>>,
@@ -1387,20 +1872,69 @@ struct BatchSubscriptionState {
 
 impl BatchSubscriptionState {
     fn new(account_ids: Vec<String>) -> Self {
+        let store = get_account_data();
+        let rows = account_ids
+            .iter()
+            .filter_map(|id| {
+                store.accounts.iter().find(|a| &a.id == id).map(|a| BatchSubRow {
+                    account_id: a.id.clone(),
+                    email: a.email.clone(),
+                    subscription: if a.subscription.sub_type.is_empty() {
+                        None
+                    } else {
+                        Some(a.subscription.sub_type.clone())
+                    },
+                    state: BatchItemState::Pending,
+                    url: String::new(),
+                    error: None,
+                })
+            })
+            .collect();
         let mut st = Self {
             account_ids,
             loading_plans: true,
             plans: Vec::new(),
             selected_plan_type: String::new(),
             running: false,
+            started: false,
+            aborted: false,
             done: 0,
-            rows: Vec::new(),
+            rows,
+            results_by_plan: HashMap::new(),
+            copy_picker_open: false,
+            copy_email: true,
+            copy_url: true,
             error: None,
             cancel: Arc::new(AtomicBool::new(false)),
             queue: Arc::new(Mutex::new(Vec::new())),
         };
         st.load_plans();
         st
+    }
+
+    fn apply_plan_results(&mut self) {
+        let plan_map = self.results_by_plan.get(&self.selected_plan_type);
+        let mut done = 0usize;
+        for r in &mut self.rows {
+            if let Some(res) = plan_map.and_then(|m| m.get(&r.account_id)) {
+                if let Some(url) = &res.url {
+                    r.state = BatchItemState::Ok;
+                    r.url = url.clone();
+                    r.error = None;
+                    done += 1;
+                } else {
+                    r.state = BatchItemState::Fail;
+                    r.url.clear();
+                    r.error = res.error.clone();
+                    done += 1;
+                }
+            } else {
+                r.state = BatchItemState::Pending;
+                r.url.clear();
+                r.error = None;
+            }
+        }
+        self.done = done;
     }
 
     fn load_plans(&mut self) {
@@ -1411,14 +1945,16 @@ impl BatchSubscriptionState {
         spawn(async move {
             let Some(id) = first_id else {
                 if let Ok(mut q) = queue.lock() {
-                    q.push(BatchSubMsg::Plans(Err("未选中账号".to_string())));
+                    q.push(BatchSubMsg::Plans(Err(tr("accountForms.batchSubNoAccount", "没有选中的账号"))));
                 }
+                crate::events::repaint();
                 return;
             };
             let Some(acc) = get_account_data().accounts.into_iter().find(|a| a.id == id) else {
                 if let Ok(mut q) = queue.lock() {
                     q.push(BatchSubMsg::Plans(Err("账号不存在".to_string())));
                 }
+                crate::events::repaint();
                 return;
             };
             let res = list_subscription_plans(&acc).await;
@@ -1429,45 +1965,109 @@ impl BatchSubscriptionState {
         });
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, retry_failed_only: bool) {
         if self.running || self.selected_plan_type.is_empty() {
             return;
         }
+        let sub_type = self.selected_plan_type.clone();
+        let mut to_run: Vec<(usize, String)> = Vec::new();
+        for (idx, r) in self.rows.iter_mut().enumerate() {
+            if retry_failed_only {
+                if matches!(r.state, BatchItemState::Fail | BatchItemState::Pending) {
+                    r.state = BatchItemState::Pending;
+                    r.error = None;
+                    to_run.push((idx, r.account_id.clone()));
+                }
+            } else if r.state != BatchItemState::Ok {
+                r.state = BatchItemState::Pending;
+                r.url.clear();
+                r.error = None;
+                to_run.push((idx, r.account_id.clone()));
+            }
+        }
+        if to_run.is_empty() {
+            return;
+        }
         self.running = true;
-        self.done = 0;
-        self.rows.clear();
+        self.started = true;
+        self.aborted = false;
+        self.done = self
+            .rows
+            .iter()
+            .filter(|r| matches!(r.state, BatchItemState::Ok | BatchItemState::Fail))
+            .count();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
-        let ids = self.account_ids.clone();
-        let sub_type = self.selected_plan_type.clone();
         let queue = Arc::clone(&self.queue);
+        let conc = get_settings().batch_concurrency.clamp(1, 20) as usize;
         spawn(async move {
             let store = get_account_data();
-            for id in ids {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
+            let sem = Arc::new(Semaphore::new(conc));
+            let mut handles = Vec::with_capacity(to_run.len());
+            for (idx, id) in to_run {
                 let Some(acc) = store.accounts.iter().find(|a| a.id == id).cloned() else {
                     continue;
                 };
-                let row = match create_subscription_checkout(&acc, &sub_type, true).await {
-                    Ok(c) => BatchSubRow {
-                        email: acc.email,
-                        ok: true,
-                        url: c.url,
-                        error: None,
-                    },
-                    Err(e) => BatchSubRow {
-                        email: acc.email,
-                        ok: false,
-                        url: String::new(),
-                        error: Some(e),
-                    },
-                };
-                if let Ok(mut q) = queue.lock() {
-                    q.push(BatchSubMsg::Row(row));
-                }
-                crate::events::repaint();
+                let permit = sem.clone().acquire_owned().await;
+                let cancel_item = Arc::clone(&cancel);
+                let q = Arc::clone(&queue);
+                let plan = sub_type.clone();
+                handles.push(spawn(async move {
+                    let _permit = permit;
+                    if cancel_item.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(BatchSubMsg::Started {
+                            idx,
+                            plan_type: plan.clone(),
+                        });
+                    }
+                    crate::events::repaint();
+
+                    let msg = match create_subscription_checkout(&acc, &plan, true).await {
+                        Ok(c) if !c.url.trim().is_empty() => {
+                            if is_stripe_billing_manage_url(&c.url) {
+                                BatchSubMsg::RowResult {
+                                    idx,
+                                    plan_type: plan,
+                                    ok: false,
+                                    url: String::new(),
+                                    error: Some("已忽略 Stripe 账单管理链接（非 checkout 结账链接）".to_string()),
+                                }
+                            } else {
+                                BatchSubMsg::RowResult {
+                                    idx,
+                                    plan_type: plan,
+                                    ok: true,
+                                    url: c.url,
+                                    error: None,
+                                }
+                            }
+                        }
+                        Ok(_) => BatchSubMsg::RowResult {
+                            idx,
+                            plan_type: plan,
+                            ok: false,
+                            url: String::new(),
+                            error: Some(tr("accountForms.batchSubGenerateFailed", "生成订阅链接失败")),
+                        },
+                        Err(e) => BatchSubMsg::RowResult {
+                            idx,
+                            plan_type: plan,
+                            ok: false,
+                            url: String::new(),
+                            error: Some(e),
+                        },
+                    };
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(msg);
+                    }
+                    crate::events::repaint();
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
             }
             if let Ok(mut q) = queue.lock() {
                 q.push(BatchSubMsg::Finished);
@@ -1476,28 +2076,98 @@ impl BatchSubscriptionState {
         });
     }
 
+    fn checkout_rows(&self) -> Vec<&BatchSubRow> {
+        self.rows
+            .iter()
+            .filter(|r| {
+                r.state == BatchItemState::Ok
+                    && !r.url.trim().is_empty()
+                    && !is_stripe_billing_manage_url(&r.url)
+            })
+            .collect()
+    }
+
+    fn selected_plan_title(&self) -> &str {
+        self.plans
+            .iter()
+            .find(|p| p.subscription_type == self.selected_plan_type)
+            .map(|p| p.title.as_str())
+            .unwrap_or(&self.selected_plan_type)
+    }
+
     fn poll(&mut self) {
-        let msgs: Vec<BatchSubMsg> = self.queue.lock().ok().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+        let msgs: Vec<BatchSubMsg> = self
+            .queue
+            .lock()
+            .ok()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
         for m in msgs {
             match m {
                 BatchSubMsg::Plans(res) => {
                     self.loading_plans = false;
                     match res {
                         Ok(p) => {
-                            if let Some(first) = p.first() {
-                                self.selected_plan_type = first.subscription_type.clone();
+                            // 对齐上游：免费档没有结算链接，不列出
+                            let paid: Vec<SubscriptionPlan> =
+                                p.into_iter().filter(|pl| pl.amount > 0.0).collect();
+                            if paid.is_empty() {
+                                self.error = Some(tr("accountForms.noPlansReturned", "未返回可开通的付费订阅档位"));
+                            } else {
+                                self.selected_plan_type = paid[0].subscription_type.clone();
                             }
-                            self.plans = p;
+                            self.plans = paid;
                         }
                         Err(e) => self.error = Some(e),
                     }
                 }
-                BatchSubMsg::Row(r) => {
-                    self.done += 1;
-                    self.rows.push(r);
+                BatchSubMsg::Started { idx, plan_type } => {
+                    if plan_type == self.selected_plan_type {
+                        if let Some(r) = self.rows.get_mut(idx) {
+                            r.state = BatchItemState::Running;
+                        }
+                    }
+                }
+                BatchSubMsg::RowResult {
+                    idx,
+                    plan_type,
+                    ok,
+                    url,
+                    error,
+                } => {
+                    if let Some(r) = self.rows.get_mut(idx) {
+                        let tier_entry = PlanTierResult {
+                            url: ok.then(|| url.clone()),
+                            error: error.clone(),
+                        };
+                        self.results_by_plan
+                            .entry(plan_type.clone())
+                            .or_default()
+                            .insert(r.account_id.clone(), tier_entry);
+                        if plan_type == self.selected_plan_type {
+                            r.state = if ok {
+                                BatchItemState::Ok
+                            } else {
+                                BatchItemState::Fail
+                            };
+                            r.url = url;
+                            r.error = error;
+                        }
+                    }
+                    self.done = self
+                        .rows
+                        .iter()
+                        .filter(|r| matches!(r.state, BatchItemState::Ok | BatchItemState::Fail))
+                        .count();
                 }
                 BatchSubMsg::Finished => {
                     self.running = false;
+                    self.aborted = false;
+                    for r in &mut self.rows {
+                        if r.state == BatchItemState::Running {
+                            r.state = BatchItemState::Pending;
+                        }
+                    }
                 }
             }
         }
@@ -1642,13 +2312,19 @@ impl ModelListState {
 struct BatchModelsRow {
     account_id: String,
     email: String,
-    ok: bool,
+    state: BatchItemState,
     models: Vec<String>,
     error: Option<String>,
 }
 
 enum BatchModelsMsg {
-    Row(BatchModelsRow),
+    Started(usize),
+    RowResult {
+        idx: usize,
+        ok: bool,
+        models: Vec<String>,
+        error: Option<String>,
+    },
     Finished,
 }
 
@@ -1661,8 +2337,8 @@ enum BatchModelFilter {
 }
 
 struct BatchModelsState {
-    account_ids: Vec<String>,
     running: bool,
+    started: bool,
     done: usize,
     rows: Vec<BatchModelsRow>,
     filter: BatchModelFilter,
@@ -1672,74 +2348,123 @@ struct BatchModelsState {
 
 impl BatchModelsState {
     fn new(account_ids: Vec<String>) -> Self {
+        let store = get_account_data();
+        let rows = account_ids
+            .iter()
+            .filter_map(|id| {
+                store.accounts.iter().find(|a| &a.id == id).map(|a| BatchModelsRow {
+                    account_id: a.id.clone(),
+                    email: a.email.clone(),
+                    state: BatchItemState::Pending,
+                    models: Vec::new(),
+                    error: None,
+                })
+            })
+            .collect();
         let mut st = Self {
-            account_ids,
             running: false,
+            started: false,
             done: 0,
-            rows: Vec::new(),
+            rows,
             filter: BatchModelFilter::All,
             cancel: Arc::new(AtomicBool::new(false)),
             queue: Arc::new(Mutex::new(Vec::new())),
         };
-        st.start();
+        st.start(false);
         st
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, retry_failed_only: bool) {
         if self.running {
             return;
         }
+        let mut to_run: Vec<(usize, String)> = Vec::new();
+        for (idx, r) in self.rows.iter_mut().enumerate() {
+            if retry_failed_only {
+                if matches!(r.state, BatchItemState::Fail | BatchItemState::Pending) {
+                    r.state = BatchItemState::Pending;
+                    r.error = None;
+                    to_run.push((idx, r.account_id.clone()));
+                }
+            } else {
+                r.state = BatchItemState::Pending;
+                r.models.clear();
+                r.error = None;
+                to_run.push((idx, r.account_id.clone()));
+            }
+        }
+        if to_run.is_empty() {
+            return;
+        }
         self.running = true;
-        self.done = 0;
-        self.rows.clear();
+        self.started = true;
+        self.done = self
+            .rows
+            .iter()
+            .filter(|r| matches!(r.state, BatchItemState::Ok | BatchItemState::Fail))
+            .count();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
-        let ids = self.account_ids.clone();
         let queue = Arc::clone(&self.queue);
+        let conc = get_settings().batch_concurrency.clamp(1, 20) as usize;
         spawn(async move {
             let store = get_account_data();
-            for id in ids {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
+            let sem = Arc::new(Semaphore::new(conc));
+            let mut handles = Vec::with_capacity(to_run.len());
+            for (idx, id) in to_run {
                 let Some(mut acc) = store.accounts.iter().find(|a| a.id == id).cloned() else {
                     continue;
                 };
-                if acc.credentials.expires_at <= now_ms() + 60_000 {
-                    if let Ok(res) = refresh_account_token(&acc).await {
-                        acc.credentials.access_token = res.access_token;
-                        acc.credentials.refresh_token = res.refresh_token;
-                        acc.credentials.expires_at = now_ms() + res.expires_in * 1000;
+                let permit = sem.clone().acquire_owned().await;
+                let cancel_item = Arc::clone(&cancel);
+                let q = Arc::clone(&queue);
+                handles.push(spawn(async move {
+                    let _permit = permit;
+                    if cancel_item.load(Ordering::Relaxed) {
+                        return;
                     }
-                }
-                let row = match list_kiro_models(
-                    &acc.credentials.access_token,
-                    acc.profile_arn.as_deref(),
-                    acc.credentials.region.as_deref(),
-                    Some(&acc.idp),
-                    acc.credentials.auth_method.as_deref(),
-                )
-                .await
-                {
-                    Ok(list) => BatchModelsRow {
-                        account_id: acc.id,
-                        email: acc.email,
-                        ok: true,
-                        models: list.into_iter().map(|m| m.model_id).collect(),
-                        error: None,
-                    },
-                    Err(e) => BatchModelsRow {
-                        account_id: acc.id,
-                        email: acc.email,
-                        ok: false,
-                        models: Vec::new(),
-                        error: Some(e),
-                    },
-                };
-                if let Ok(mut q) = queue.lock() {
-                    q.push(BatchModelsMsg::Row(row));
-                }
-                crate::events::repaint();
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(BatchModelsMsg::Started(idx));
+                    }
+                    crate::events::repaint();
+
+                    if acc.credentials.expires_at <= now_ms() + 60_000 {
+                        if let Ok(res) = refresh_account_token(&acc).await {
+                            acc.credentials.access_token = res.access_token;
+                            acc.credentials.refresh_token = res.refresh_token;
+                            acc.credentials.expires_at = now_ms() + res.expires_in * 1000;
+                        }
+                    }
+                    let msg = match list_kiro_models(
+                        &acc.credentials.access_token,
+                        acc.profile_arn.as_deref(),
+                        acc.credentials.region.as_deref(),
+                        Some(&acc.idp),
+                        acc.credentials.auth_method.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(list) => BatchModelsMsg::RowResult {
+                            idx,
+                            ok: true,
+                            models: list.into_iter().map(|m| m.model_id).collect(),
+                            error: None,
+                        },
+                        Err(e) => BatchModelsMsg::RowResult {
+                            idx,
+                            ok: false,
+                            models: Vec::new(),
+                            error: Some(e),
+                        },
+                    };
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(msg);
+                    }
+                    crate::events::repaint();
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
             }
             if let Ok(mut q) = queue.lock() {
                 q.push(BatchModelsMsg::Finished);
@@ -1749,14 +2474,48 @@ impl BatchModelsState {
     }
 
     fn poll(&mut self) {
-        let msgs: Vec<BatchModelsMsg> = self.queue.lock().ok().map(|mut q| q.drain(..).collect()).unwrap_or_default();
+        let msgs: Vec<BatchModelsMsg> = self
+            .queue
+            .lock()
+            .ok()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default();
         for m in msgs {
             match m {
-                BatchModelsMsg::Row(r) => {
-                    self.done += 1;
-                    self.rows.push(r);
+                BatchModelsMsg::Started(idx) => {
+                    if let Some(r) = self.rows.get_mut(idx) {
+                        r.state = BatchItemState::Running;
+                    }
                 }
-                BatchModelsMsg::Finished => self.running = false,
+                BatchModelsMsg::RowResult {
+                    idx,
+                    ok,
+                    models,
+                    error,
+                } => {
+                    if let Some(r) = self.rows.get_mut(idx) {
+                        r.state = if ok {
+                            BatchItemState::Ok
+                        } else {
+                            BatchItemState::Fail
+                        };
+                        r.models = models;
+                        r.error = error;
+                    }
+                    self.done = self
+                        .rows
+                        .iter()
+                        .filter(|r| matches!(r.state, BatchItemState::Ok | BatchItemState::Fail))
+                        .count();
+                }
+                BatchModelsMsg::Finished => {
+                    self.running = false;
+                    for r in &mut self.rows {
+                        if r.state == BatchItemState::Running {
+                            r.state = BatchItemState::Pending;
+                        }
+                    }
+                }
             }
         }
     }
@@ -2053,12 +2812,13 @@ impl AccountModalsState {
             }
             ActiveAccountModal::BatchCreateApiKey(st) => {
                 st.poll();
-                modal_window(ctx, "acc_batch_api_key_modal", "批量生成 API Key", 620.0, &mut open, |ui| {
+                let title = tr("accountIo.batchApiKeyTitle", "批量生成 API Key");
+                modal_window(ctx, "acc_batch_api_key_modal", &title, 680.0, &mut open, |ui| {
                     render_batch_create_api_key_modal(ui, p, st);
                 });
                 if !open && !st.rows.is_empty() && !st.saved_or_copied && !st.confirm_close {
                     // Protect unsaved keys unless user confirms
-                    if st.rows.iter().any(|r| r.ok) {
+                    if st.rows.iter().any(|r| r.state == BatchItemState::Ok) {
                         st.confirm_close = true;
                         open = true;
                     }
@@ -2079,7 +2839,8 @@ impl AccountModalsState {
             }
             ActiveAccountModal::BatchSubscription(st) => {
                 st.poll();
-                modal_window(ctx, "acc_batch_sub_modal", "批量生成订阅链接", 620.0, &mut open, |ui| {
+                let title = tr("accountForms.batchSubTitle", "批量生成订阅链接");
+                modal_window(ctx, "acc_batch_sub_modal", &title, 740.0, &mut open, |ui| {
                     render_batch_subscription_modal(ui, p, st);
                 });
                 if !open && st.running {
@@ -2094,7 +2855,8 @@ impl AccountModalsState {
             }
             ActiveAccountModal::BatchModels(st) => {
                 st.poll();
-                modal_window(ctx, "acc_batch_models_modal", "批量获取账号模型", 640.0, &mut open, |ui| {
+                let title = tr("accounts.batchModels", "批量获取账号模型");
+                modal_window(ctx, "acc_batch_models_modal", &title, 720.0, &mut open, |ui| {
                     render_batch_models_modal(ui, p, st, &mut switch_to);
                 });
                 if !open && st.running {
@@ -2550,12 +3312,18 @@ fn render_add_modal(
 
             ui.label(RichText::new("Refresh Token *").size(13.0));
             ui.add_space(2.0);
-            ui.add(
-                egui::TextEdit::multiline(&mut st.refresh_token)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("请输入 Refresh Token"),
-            );
+            egui::ScrollArea::vertical()
+                .id_salt(Id::NULL.with("add_oidc_rt_scroll"))
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut st.refresh_token)
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("请输入 Refresh Token"),
+                    );
+                });
 
             if !is_social_idp(&st.provider) {
                 ui.add_space(8.0);
@@ -2628,19 +3396,30 @@ fn render_edit_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut EditModalStat
             .desired_width(f32::INFINITY),
     );
     ui.label("备注:");
-    ui.add(
-        egui::TextEdit::multiline(&mut st.note)
-            .desired_rows(2)
-            .desired_width(f32::INFINITY),
-    );
+    egui::ScrollArea::vertical()
+        .id_salt(Id::NULL.with("edit_acc_note_scroll"))
+        .max_height(96.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut st.note)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            );
+        });
     ui.add_space(4.0);
     region_selector(ui, "edit_acc_region", &mut st.region);
     ui.label("RefreshToken:");
-    ui.add(
-        egui::TextEdit::multiline(&mut st.refresh_token)
-            .desired_rows(3)
-            .desired_width(f32::INFINITY),
-    );
+    egui::ScrollArea::vertical()
+        .id_salt(Id::NULL.with("edit_acc_rt_scroll"))
+        .max_height(120.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut st.refresh_token)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace),
+            );
+        });
     ui.label("ClientId:");
     ui.add(egui::TextEdit::singleline(&mut st.client_id).desired_width(f32::INFINITY));
     ui.label("ClientSecret:");
@@ -2789,47 +3568,58 @@ fn render_import_file_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Import
         .filter_map(|f| f.full_accounts.as_ref().map(Vec::len))
         .sum();
 
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if st.runner.running {
-            if ui.button("停止导入").clicked() {
-                st.runner.cancel.store(true, Ordering::Relaxed);
-            }
-        } else {
-            let can_go = total_items > 0 || total_full > 0;
-            if ui
-                .add_enabled_ui(can_go, |ui| {
-                    ant_button(
-                        ui,
-                        p,
-                        &format!("开始导入 ({} 项)", total_items + total_full),
-                        BtnKind::Primary,
-                        BtnSize::Middle,
-                        None,
-                    )
-                })
-                .inner
+    ui.horizontal(|ui| {
+        let conc = batch_concurrency_stepper(ui, p, st.runner.running);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if st.runner.running {
+                if ant_button(
+                    ui,
+                    p,
+                    &tr("accountIo.abort", "中止"),
+                    BtnKind::Danger,
+                    BtnSize::Middle,
+                    None,
+                )
                 .clicked()
-            {
-                let mut full_merged = 0usize;
-                for f in &st.files {
-                    if let Some(accs) = &f.full_accounts {
-                        full_merged += merge_full_backup(accs, &f.full_groups);
+                {
+                    st.runner.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                let can_go = total_items > 0 || total_full > 0;
+                if ui
+                    .add_enabled_ui(can_go, |ui| {
+                        ant_button(
+                            ui,
+                            p,
+                            &format!("开始导入 ({} 项)", total_items + total_full),
+                            BtnKind::Primary,
+                            BtnSize::Middle,
+                            None,
+                        )
+                    })
+                    .inner
+                    .clicked()
+                {
+                    let mut full_merged = 0usize;
+                    for f in &st.files {
+                        if let Some(accs) = &f.full_accounts {
+                            full_merged += merge_full_backup(accs, &f.full_groups);
+                        }
+                    }
+                    if full_merged > 0 {
+                        toast("success", format!("已合并恢复 {full_merged} 个完整备份账号"));
+                    }
+                    let items: Vec<AccountImportItem> = st
+                        .files
+                        .iter()
+                        .flat_map(|f| f.items.iter().cloned())
+                        .collect();
+                    if !items.is_empty() {
+                        st.runner.start(items, conc);
                     }
                 }
-                if full_merged > 0 {
-                    toast("success", format!("已合并恢复 {full_merged} 个完整备份账号"));
-                }
-                let items: Vec<AccountImportItem> = st
-                    .files
-                    .iter()
-                    .flat_map(|f| f.items.iter().cloned())
-                    .collect();
-                if !items.is_empty() {
-                    let conc = get_settings().import_concurrency.max(1) as usize;
-                    st.runner.start(items, conc);
-                }
             }
-        }
+        });
     });
 
     ui.add_space(8.0);
@@ -2838,15 +3628,23 @@ fn render_import_file_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Import
 
 fn render_import_text_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut ImportTextState) {
     ui.label("粘贴账号凭据或 JSON 内容:");
-    ui.add(
-        egui::TextEdit::multiline(&mut st.raw)
-            .desired_rows(7)
-            .desired_width(f32::INFINITY)
-            .hint_text("支持 JSON / OIDC 数组 / email----password----refreshToken----provider / 每行一条"),
-    );
-    let parsed = parse_import_content(&st.raw);
-    let full_cnt = parsed.full_accounts.as_ref().map(Vec::len).unwrap_or(0);
-    let item_cnt = parsed.items.len();
+    let mut text_changed = false;
+    egui::ScrollArea::vertical()
+        .id_salt("acc_import_text_scroll")
+        .max_height(220.0)
+        .show(ui, |ui| {
+            let resp = ui.add(
+                egui::TextEdit::multiline(&mut st.raw)
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("支持 JSON / OIDC 数组 / email----password----refreshToken----provider / 每行一条"),
+            );
+            text_changed = resp.changed();
+        });
+    st.refresh_parse_cache(text_changed);
+    let full_cnt = st.cached_full_cnt;
+    let item_cnt = st.cached_item_cnt;
 
     ui.add_space(6.0);
     ui.horizontal(|ui| {
@@ -2856,9 +3654,19 @@ fn render_import_text_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Import
         if item_cnt > 0 {
             let _ = ant_tag(ui, p, &format!("识别凭据条目: {item_cnt} 条"), TagColor::Purple);
         }
+        let conc = batch_concurrency_stepper(ui, p, st.runner.running);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if st.runner.running {
-                if ant_button(ui, p, "停止导入", BtnKind::Danger, BtnSize::Middle, None).clicked() {
+                if ant_button(
+                    ui,
+                    p,
+                    &tr("accountIo.abort", "中止"),
+                    BtnKind::Danger,
+                    BtnSize::Middle,
+                    None,
+                )
+                .clicked()
+                {
                     st.runner.cancel.store(true, Ordering::Relaxed);
                 }
             } else {
@@ -2870,12 +3678,12 @@ fn render_import_text_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut Import
                     .inner
                     .clicked()
                 {
+                    let parsed = parse_import_content(&st.raw);
                     if let Some(accs) = parsed.full_accounts {
                         let merged = merge_full_backup(&accs, &parsed.full_groups);
                         toast("success", format!("已导入 {merged} 个完整备份账号"));
                     }
                     if !parsed.items.is_empty() {
-                        let conc = get_settings().import_concurrency.max(1) as usize;
                         st.runner.start(parsed.items, conc);
                     }
                 }
@@ -3214,11 +4022,16 @@ fn render_test_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut AccountTestSt
     ui.add_space(10.0);
     ui.label(RichText::new("发送内容").size(13.0).color(p.text_primary));
     ui.add_space(4.0);
-    ui.add(
-        egui::TextEdit::multiline(&mut st.prompt)
-            .desired_rows(3)
-            .desired_width(f32::INFINITY),
-    );
+    egui::ScrollArea::vertical()
+        .id_salt(Id::NULL.with("acc_test_prompt_scroll"))
+        .max_height(120.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(&mut st.prompt)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+        });
 
     ui.add_space(10.0);
     Frame::new()
@@ -3539,25 +4352,58 @@ fn render_batch_create_api_key_modal(
     p: &ThemePalette,
     st: &mut BatchCreateApiKeyState,
 ) {
-    ui.label(RichText::new(format!("选中 {} 个账号批量生成 API Key", st.account_ids.len())).strong());
+    modal_alert(
+        ui,
+        p,
+        TagColor::Processing,
+        &tr(
+            "accountIo.batchApiKeyAlert",
+            "按列表顺序逐个为账号生成一个 API Key，单个失败不影响后续账号。完整 Key 只显示这一次，生成后请复制或添加到 API Key 管理。",
+        ),
+        None,
+    );
     ui.add_space(6.0);
 
-    ui.horizontal(|ui| {
-        ui.label("Key 名称:");
-        ui.add(egui::TextEdit::singleline(&mut st.label).desired_width(180.0));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+        ui.label(tr("common.name", "Key 名称"));
+        ui.add_enabled(
+            !st.running,
+            egui::TextEdit::singleline(&mut st.label)
+                .desired_width(180.0)
+                .hint_text(tr("accountIo.apiKeyNamePlaceholder", "密钥名称（留空则每个随机生成）")),
+        );
+        let _ = batch_concurrency_stepper(ui, p, st.running);
         if st.running {
             ui.spinner();
-            if ui.button("停止").clicked() {
+            if ant_button(
+                ui,
+                p,
+                &tr("accountIo.abort", "中止"),
+                BtnKind::Danger,
+                BtnSize::Middle,
+                None,
+            )
+            .clicked()
+            {
                 st.cancel.store(true, Ordering::Relaxed);
             }
-        } else if ui
-            .add_enabled_ui(!st.label.trim().is_empty(), |ui| {
-                ant_button(ui, p, "开始生成", BtnKind::Primary, BtnSize::Middle, Some(Icon::Key))
-            })
-            .inner
-            .clicked()
-        {
-            st.start();
+        } else {
+            let has_fail = st.started && st.rows.iter().any(|r| r.state == BatchItemState::Fail);
+            let btn_lbl = if has_fail {
+                "重试失败项".to_string()
+            } else {
+                "开始生成".to_string()
+            };
+            if ui
+                .add_enabled_ui(!st.label.trim().is_empty(), |ui| {
+                    ant_button(ui, p, &btn_lbl, BtnKind::Primary, BtnSize::Middle, Some(Icon::Key))
+                })
+                .inner
+                .clicked()
+            {
+                st.start(has_fail);
+            }
         }
     });
 
@@ -3574,15 +4420,15 @@ fn render_batch_create_api_key_modal(
                     let txt: Vec<String> = st
                         .rows
                         .iter()
-                        .filter(|r| r.ok)
+                        .filter(|r| r.state == BatchItemState::Ok)
                         .map(|r| r.api_key.clone())
                         .collect();
                     let _ = copy_to_clipboard(&txt.join("\n"));
                     st.saved_or_copied = true;
                     st.confirm_close = false;
-                    toast("success", "已复制全部 API Key");
+                    toast("success", tr_fmt("accountIo.apiKeysCopied", "已复制 {count} 个 API Key", &[("count", &txt.len().to_string())]));
                 }
-                if ui.small_button("确认放弃并允许关闭").clicked() {
+                if ui.small_button(tr("accountIo.closeAnyway", "仍然关闭")).clicked() {
                     st.saved_or_copied = true;
                     st.confirm_close = false;
                 }
@@ -3591,35 +4437,59 @@ fn render_batch_create_api_key_modal(
     }
 
     if !st.rows.is_empty() {
-        let ok_cnt = st.rows.iter().filter(|r| r.ok).count();
-        let err_cnt = st.rows.len() - ok_cnt;
+        let ok_cnt = st.rows.iter().filter(|r| r.state == BatchItemState::Ok).count();
+        let err_cnt = st.rows.iter().filter(|r| r.state == BatchItemState::Fail).count();
+        let pending_cnt = st
+            .rows
+            .iter()
+            .filter(|r| matches!(r.state, BatchItemState::Pending | BatchItemState::Running))
+            .count();
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            let _ = ant_tag(ui, p, &format!("进度 {}/{}", st.done, st.account_ids.len()), TagColor::Processing);
-            let _ = ant_tag(ui, p, &format!("成功 {ok_cnt}"), TagColor::Success);
+            let _ = ant_tag(ui, p, &format!("进度 {}/{}", st.done, st.rows.len()), TagColor::Processing);
+            let _ = ant_tag(ui, p, &format!("{} {ok_cnt}", tr("common.success", "成功")), TagColor::Success);
             if err_cnt > 0 {
-                let _ = ant_tag(ui, p, &format!("失败 {err_cnt}"), TagColor::Error);
+                let _ = ant_tag(ui, p, &format!("{} {err_cnt}", tr("common.failed", "失败")), TagColor::Error);
+            }
+            if pending_cnt > 0 {
+                let _ = ant_tag(ui, p, &format!("待处理 {pending_cnt}"), TagColor::Default);
             }
             if ok_cnt > 0 && ui.small_button("复制全部 Key").clicked() {
-                let txt: Vec<String> = st.rows.iter().filter(|r| r.ok).map(|r| r.api_key.clone()).collect();
+                let txt: Vec<String> = st
+                    .rows
+                    .iter()
+                    .filter(|r| r.state == BatchItemState::Ok)
+                    .map(|r| r.api_key.clone())
+                    .collect();
                 let _ = copy_to_clipboard(&txt.join("\n"));
                 st.saved_or_copied = true;
-                toast("success", format!("已复制 {ok_cnt} 个 API Key"));
+                toast(
+                    "success",
+                    tr_fmt(
+                        "accountIo.apiKeysCopied",
+                        "已复制 {count} 个 API Key",
+                        &[("count", &ok_cnt.to_string())],
+                    ),
+                );
             }
         });
 
         if ok_cnt > 0 && !st.running {
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 region_selector(ui, "batch_ak_gw_reg", &mut st.gw_region);
                 if ui
-                    .add_enabled(!st.gw_busy, egui::Button::new("全部添加到 API Key 管理并同步"))
+                    .add_enabled(
+                        !st.gw_busy,
+                        egui::Button::new(tr("accountIo.addToApiKeys", "添加到 API Key 管理")),
+                    )
                     .clicked()
                 {
                     st.gw_busy = true;
                     let lines: String = st
                         .rows
                         .iter()
-                        .filter(|r| r.ok)
+                        .filter(|r| r.state == BatchItemState::Ok)
                         .map(|r| r.api_key.as_str())
                         .collect::<Vec<_>>()
                         .join("\n");
@@ -3654,26 +4524,65 @@ fn render_batch_create_api_key_modal(
         ui.add_space(6.0);
         egui::ScrollArea::vertical()
             .id_salt(Id::NULL.with("batch_ak_rows"))
-            .max_height(220.0)
+            .max_height(240.0)
             .show(ui, |ui| {
                 for r in &st.rows {
                     section_card(ui, p, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&r.email).strong());
-                            if r.ok {
-                                let _ = ant_tag(ui, p, "成功", TagColor::Success);
-                                ui.label(RichText::new(mask_key(&r.api_key)).small().monospace());
-                                if ant_button(ui, p, "复制", BtnKind::Link, BtnSize::Small, Some(Icon::Copy)).clicked() {
-                                    let _ = copy_to_clipboard(&r.api_key);
-                                    st.saved_or_copied = true;
-                                    toast("success", "已复制 API Key");
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                match r.state {
+                                    BatchItemState::Pending => {
+                                        ui.label(
+                                            RichText::new(tr("accountIo.rowPending", "等待生成"))
+                                                .small()
+                                                .color(p.text_muted),
+                                        );
+                                    }
+                                    BatchItemState::Running => {
+                                        ui.label(
+                                            RichText::new(tr("accountIo.rowRunning", "生成中"))
+                                                .small()
+                                                .color(p.primary),
+                                        );
+                                        ui.spinner();
+                                    }
+                                    BatchItemState::Ok => {
+                                        if ant_button(
+                                            ui,
+                                            p,
+                                            &tr("common.copy", "复制"),
+                                            BtnKind::Link,
+                                            BtnSize::Small,
+                                            Some(Icon::Copy),
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = copy_to_clipboard(&r.api_key);
+                                            st.saved_or_copied = true;
+                                            toast("success", tr("accountIo.apiKeyCopied", "已复制 API Key"));
+                                        }
+                                        ui.label(RichText::new(mask_key(&r.api_key)).small().monospace());
+                                        let _ = ant_tag(
+                                            ui,
+                                            p,
+                                            &tr("accountIo.rowDone", "已生成"),
+                                            TagColor::Success,
+                                        );
+                                    }
+                                    BatchItemState::Fail => {
+                                        if let Some(err) = &r.error {
+                                            ui.label(RichText::new(err).small().color(p.danger));
+                                        }
+                                        let _ = ant_tag(
+                                            ui,
+                                            p,
+                                            &tr("common.failed", "失败"),
+                                            TagColor::Error,
+                                        );
+                                    }
                                 }
-                            } else {
-                                let _ = ant_tag(ui, p, "失败", TagColor::Error);
-                                if let Some(err) = &r.error {
-                                    ui.label(RichText::new(err).small().color(p.danger));
-                                }
-                            }
+                            });
                         });
                     });
                     ui.add_space(4.0);
@@ -3788,147 +4697,460 @@ fn render_batch_subscription_modal(
     if st.loading_plans {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label("正在拉取可用订阅方案…");
+            ui.label(tr(
+                "accountForms.batchSubLoadingPlans",
+                "正在用第一个账号查询可开通的订阅档位…",
+            ));
         });
         return;
     }
     if let Some(err) = &st.error {
-        ui.label(RichText::new(err).color(p.danger));
-        if ui.button("重试").clicked() {
+        modal_alert(
+            ui,
+            p,
+            TagColor::Error,
+            &tr("accountForms.batchSubPlansQueryFailed", "订阅档位查询失败"),
+            Some(err),
+        );
+        ui.add_space(6.0);
+        if ant_button(ui, p, &tr("common.retry", "重试"), BtnKind::Primary, BtnSize::Middle, Some(Icon::Refresh)).clicked() {
             st.load_plans();
         }
         return;
     }
 
-    ui.horizontal(|ui| {
-        ui.label("选择方案:");
-        let cur_title = st
-            .plans
-            .iter()
-            .find(|pl| pl.subscription_type == st.selected_plan_type)
-            .map(|pl| format!("{} ({} {:.2}/{})", pl.title, pl.currency, pl.amount, pl.billing_interval))
-            .unwrap_or_else(|| st.selected_plan_type.clone());
-        egui::ComboBox::from_id_salt(Id::NULL.with("batch_sub_plan_cb"))
-            .selected_text(cur_title)
-            .width(240.0)
-            .show_ui(ui, |ui| {
-                for pl in &st.plans {
-                    let lbl = format!(
-                        "{} ({} {:.2}/{})",
-                        pl.title, pl.currency, pl.amount, pl.billing_interval
-                    );
-                    ui.selectable_value(&mut st.selected_plan_type, pl.subscription_type.clone(), lbl);
-                }
-            });
+    modal_alert(
+        ui,
+        p,
+        TagColor::Processing,
+        &tr(
+            "accountForms.batchSubAlert",
+            "为每个账号生成所选档位的 Stripe 订阅链接，单个失败不影响后续账号；已有订阅的账号会判为失败，已自动排除 Stripe 账单管理链接。",
+        ),
+        None,
+    );
+    ui.add_space(8.0);
 
-        if st.running {
-            ui.spinner();
-            if ui.button("停止").clicked() {
-                st.cancel.store(true, Ordering::Relaxed);
+    // 按档位分组标签页（切换档位时还原该档位缓存的链接与错误）
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        ui.label(strong(tr("accountForms.batchSubPlanType", "订阅类型"), 12.5));
+        let mut switch_plan: Option<String> = None;
+        for pl in &st.plans {
+            let price = if pl.currency == "USD" {
+                format!("${:.0}", pl.amount)
+            } else {
+                format!("{:.0} {}", pl.amount, pl.currency)
+            };
+            let tier_ok = st
+                .results_by_plan
+                .get(&pl.subscription_type)
+                .map(|m| m.values().filter(|v| v.url.is_some()).count())
+                .unwrap_or(0);
+            let lbl = if tier_ok > 0 {
+                format!("{} · {price}/{} ({tier_ok})", pl.title, pl.billing_interval)
+            } else {
+                format!("{} · {price}/{}", pl.title, pl.billing_interval)
+            };
+            let is_sel = st.selected_plan_type == pl.subscription_type;
+            if ui
+                .add_enabled_ui(!st.running, |ui| chip_toggle(ui, p, &lbl, is_sel))
+                .inner
+                .clicked()
+                && !is_sel
+            {
+                switch_plan = Some(pl.subscription_type.clone());
             }
-        } else if ui
-            .add_enabled_ui(!st.selected_plan_type.is_empty(), |ui| {
-                ant_button(ui, p, "批量生成结账链接", BtnKind::Primary, BtnSize::Middle, None)
-            })
-            .inner
-            .clicked()
-        {
-            st.start();
+        }
+        if let Some(next_plan) = switch_plan {
+            st.selected_plan_type = next_plan;
+            st.apply_plan_results();
         }
     });
 
-    if !st.rows.is_empty() {
-        let ok_cnt = st.rows.iter().filter(|r| r.ok).count();
-        ui.add_space(6.0);
-        ui.horizontal_wrapped(|ui| {
-            let _ = ant_tag(ui, p, &format!("进度 {}/{}", st.done, st.account_ids.len()), TagColor::Processing);
-            let _ = ant_tag(ui, p, &format!("成功 {ok_cnt}"), TagColor::Success);
-            if ok_cnt > 0 && !st.running {
-                if ui.small_button("导出 TXT").clicked() {
-                    let txt: String = st
-                        .rows
-                        .iter()
-                        .filter(|r| r.ok)
-                        .map(|r| format!("{}----{}", r.email, r.url))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let name = format!("subscriptions-{}.txt", export_stamp());
-                    crate::runtime::spawn(async move {
-                        match export_to_file(&txt, &name).await {
-                            Ok(v) if v.get("saved").and_then(|s| s.as_bool()) == Some(true) => {
-                                toast("success", "订阅 TXT 导出成功");
-                            }
-                            Ok(_) => {}
-                            Err(e) => toast("error", format!("导出失败: {e}")),
+    let ok_cnt = st.checkout_rows().len();
+    let fail_cnt = st
+        .rows
+        .iter()
+        .filter(|r| r.state == BatchItemState::Fail)
+        .count();
+    let pending_cnt = st
+        .rows
+        .iter()
+        .filter(|r| matches!(r.state, BatchItemState::Pending | BatchItemState::Running))
+        .count();
+
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+        let _ = ant_tag(
+            ui,
+            p,
+            &tr_fmt(
+                "accountForms.batchSubTotal",
+                "共 {count} 个账号",
+                &[("count", &st.rows.len().to_string())],
+            ),
+            TagColor::Processing,
+        );
+        let _ = ant_tag(
+            ui,
+            p,
+            &format!("{} {ok_cnt}", tr("common.success", "成功")),
+            TagColor::Success,
+        );
+        if fail_cnt > 0 {
+            let _ = ant_tag(
+                ui,
+                p,
+                &format!("{} {fail_cnt}", tr("common.failed", "失败")),
+                TagColor::Error,
+            );
+        }
+        let _ = ant_tag(
+            ui,
+            p,
+            &tr_fmt(
+                "accountForms.batchSubStatPending",
+                "未生成 {count}",
+                &[("count", &pending_cnt.to_string())],
+            ),
+            TagColor::Default,
+        );
+        if st.running {
+            ui.spinner();
+            ui.label(
+                RichText::new(tr_fmt(
+                    "accountForms.batchSubProgress",
+                    "正在生成 {current}/{total}",
+                    &[
+                        ("current", &(st.done + 1).min(st.rows.len()).to_string()),
+                        ("total", &st.rows.len().to_string()),
+                    ],
+                ))
+                .small()
+                .color(p.primary),
+            );
+        }
+    });
+
+    ui.add_space(8.0);
+    let mask_email = {
+        let s = get_settings();
+        s.privacy_mode && s.account_privacy_fields.iter().any(|f| f == "email")
+    };
+    egui::ScrollArea::vertical()
+        .id_salt(Id::NULL.with("batch_sub_rows"))
+        .max_height(240.0)
+        .show(ui, |ui| {
+            for r in &st.rows {
+                section_card(ui, p, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(strong(display_email(&r.email, mask_email), 12.5));
+                        if let Some(sub) = &r.subscription {
+                            let (sub_lbl, _) = subscription_badge(sub, None);
+                            let _ = ant_tag(ui, p, &sub_lbl, TagColor::Default);
                         }
-                    });
-                }
-                if ui.small_button("导出 XLSX").clicked() {
-                    let sheet = XlsxSheet {
-                        name: "订阅链接".to_string(),
-                        columns: vec![
-                            XlsxColumn { title: "邮箱".into(), width: Some(30.0), format: None, decimals: None },
-                            XlsxColumn { title: "状态".into(), width: Some(12.0), format: None, decimals: None },
-                            XlsxColumn { title: "结账链接 / 错误".into(), width: Some(60.0), format: None, decimals: None },
-                        ],
-                        rows: st
-                            .rows
-                            .iter()
-                            .map(|r| {
-                                vec![
-                                    Value::String(r.email.clone()),
-                                    Value::String(if r.ok { "成功" } else { "失败" }.into()),
-                                    Value::String(if r.ok { r.url.clone() } else { r.error.clone().unwrap_or_default() }),
-                                ]
-                            })
-                            .collect(),
-                    };
-                    let name = format!("subscriptions-{}.xlsx", export_stamp());
-                    crate::runtime::spawn(async move {
-                        match export_to_xlsx(&sheet, &name).await {
-                            Ok(v) if v.get("saved").and_then(|s| s.as_bool()) == Some(true) => {
-                                toast("success", "订阅 XLSX 导出成功");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match r.state {
+                            BatchItemState::Pending => {
+                                ui.label(
+                                    RichText::new(tr("accountForms.batchSubPending", "等待生成"))
+                                        .small()
+                                        .color(p.text_muted),
+                                );
                             }
-                            Ok(_) => {}
-                            Err(e) => toast("error", format!("导出失败: {e}")),
-                        }
-                    });
-                }
-            }
-        });
-        ui.add_space(6.0);
-        egui::ScrollArea::vertical()
-            .id_salt(Id::NULL.with("batch_sub_rows"))
-            .max_height(240.0)
-            .show(ui, |ui| {
-                for r in &st.rows {
-                    section_card(ui, p, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&r.email).strong());
-                            if r.ok {
-                                let _ = ant_tag(ui, p, "成功", TagColor::Success);
-                                if ant_button(ui, p, "复制", BtnKind::Link, BtnSize::Small, None).clicked() {
-                                    let _ = copy_to_clipboard(&r.url);
-                                    toast("success", "已复制链接");
-                                }
-                                if ant_button(ui, p, "打开", BtnKind::Link, BtnSize::Small, None).clicked() {
+                            BatchItemState::Running => {
+                                ui.label(
+                                    RichText::new(tr("accountForms.batchSubRunning", "生成中"))
+                                        .small()
+                                        .color(p.primary),
+                                );
+                                ui.spinner();
+                            }
+                            BatchItemState::Ok => {
+                                if ant_button(
+                                    ui,
+                                    p,
+                                    "打开",
+                                    BtnKind::Link,
+                                    BtnSize::Small,
+                                    None,
+                                )
+                                .clicked()
+                                {
                                     let u = r.url.clone();
                                     spawn(async move {
                                         let _ = open_url(&u, None).await;
                                     });
                                 }
-                            } else {
-                                let _ = ant_tag(ui, p, "失败", TagColor::Error);
-                                if let Some(err) = &r.error {
-                                    ui.label(RichText::new(err).small().color(p.danger));
+                                if ant_button(
+                                    ui,
+                                    p,
+                                    &tr("accountForms.batchSubCopyLink", "复制链接"),
+                                    BtnKind::Link,
+                                    BtnSize::Small,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    let _ = copy_to_clipboard(&r.url);
+                                    toast(
+                                        "success",
+                                        tr("accountForms.batchSubLinkCopied", "已复制订阅链接"),
+                                    );
                                 }
+                                let _ = ant_tag(
+                                    ui,
+                                    p,
+                                    &tr("accountForms.batchSubDone", "已生成"),
+                                    TagColor::Success,
+                                );
+                            }
+                            BatchItemState::Fail => {
+                                if let Some(err) = &r.error {
+                                    ui.label(RichText::new(err).small().color(p.danger))
+                                        .on_hover_text(err);
+                                }
+                                let _ = ant_tag(
+                                    ui,
+                                    p,
+                                    &tr("common.failed", "失败"),
+                                    TagColor::Error,
+                                );
                             }
                         });
                     });
-                    ui.add_space(4.0);
+                });
+                ui.add_space(4.0);
+            }
+        });
+
+    // 复制字段选择器（对齐上游：邮箱 / 订阅链接，---- 分隔）
+    if st.copy_picker_open {
+        ui.add_space(6.0);
+        section_card(ui, p, |ui| {
+            ui.label(strong(
+                tr_fmt(
+                    "accountForms.batchSubCopyPickerTitle",
+                    "复制到剪贴板（{count}个账号）",
+                    &[("count", &ok_cnt.to_string())],
+                ),
+                12.5,
+            ));
+            ui.label(
+                RichText::new(tr_fmt(
+                    "accountForms.batchSubCopyTip",
+                    "选择要复制的字段，按 {fields} 的顺序排列。",
+                    &[("fields", "邮箱 → 订阅链接")],
+                ))
+                .small()
+                .color(p.text_muted),
+            );
+            ui.horizontal(|ui| {
+                ant_checkbox(ui, p, &mut st.copy_email, &tr("common.email", "邮箱"));
+                ant_checkbox(
+                    ui,
+                    p,
+                    &mut st.copy_url,
+                    &tr("accountForms.subscriptionLink", "订阅链接"),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let can_copy = ok_cnt > 0 && (st.copy_email || st.copy_url);
+                    if ui
+                        .add_enabled_ui(can_copy, |ui| {
+                            ant_button(ui, p, &tr("common.copy", "复制"), BtnKind::Primary, BtnSize::Small, Some(Icon::Copy))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        let txt: String = st
+                            .checkout_rows()
+                            .iter()
+                            .map(|r| {
+                                let mut parts = Vec::new();
+                                if st.copy_email {
+                                    parts.push(r.email.as_str());
+                                }
+                                if st.copy_url {
+                                    parts.push(r.url.as_str());
+                                }
+                                parts.join("----")
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let _ = copy_to_clipboard(&txt);
+                        toast(
+                            "success",
+                            tr_fmt(
+                                "accountForms.batchSubCopied",
+                                "已复制 {count} 个订阅链接到剪贴板",
+                                &[("count", &ok_cnt.to_string())],
+                            ),
+                        );
+                        st.copy_picker_open = false;
+                    }
+                    if ant_button(ui, p, &tr("common.cancel", "取消"), BtnKind::Default, BtnSize::Small, None).clicked() {
+                        st.copy_picker_open = false;
+                    }
+                });
+            });
+        });
+    }
+
+    ui.add_space(10.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        let no_dl = ok_cnt == 0 || st.running;
+        if ui
+            .add_enabled_ui(!no_dl, |ui| {
+                ant_button(
+                    ui,
+                    p,
+                    &tr_fmt(
+                        "accountForms.batchSubDownloadTxt",
+                        "下载 txt（{count}）",
+                        &[("count", &ok_cnt.to_string())],
+                    ),
+                    BtnKind::Default,
+                    BtnSize::Small,
+                    Some(Icon::Download),
+                )
+            })
+            .inner
+            .clicked()
+        {
+            let txt: String = st
+                .checkout_rows()
+                .iter()
+                .map(|r| format!("{}----{}", r.email, r.url))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let plan = st
+                .selected_plan_title()
+                .replace(|c: char| !c.is_ascii_alphanumeric() && c != '+', "_");
+            let name = format!("subscription-{plan}-{ok_cnt}-{}.txt", export_stamp());
+            crate::runtime::spawn(async move {
+                match export_to_file(&format!("{txt}\n"), &name).await {
+                    Ok(v) if v.get("saved").and_then(|s| s.as_bool()) == Some(true) => {
+                        toast(
+                            "success",
+                            tr_fmt(
+                                "accountForms.batchSubExported",
+                                "已导出 {count} 个订阅链接",
+                                &[("count", &ok_cnt.to_string())],
+                            ),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => toast("error", format!("导出失败: {e}")),
                 }
             });
-    }
+        }
+        if ui
+            .add_enabled_ui(!no_dl, |ui| {
+                ant_button(
+                    ui,
+                    p,
+                    &tr_fmt(
+                        "accountForms.batchSubDownloadXlsx",
+                        "下载 xlsx（{count}）",
+                        &[("count", &ok_cnt.to_string())],
+                    ),
+                    BtnKind::Default,
+                    BtnSize::Small,
+                    Some(Icon::Download),
+                )
+            })
+            .inner
+            .clicked()
+        {
+            let rows_data: Vec<Vec<Value>> = st
+                .checkout_rows()
+                .iter()
+                .map(|r| vec![Value::String(r.email.clone()), Value::String(r.url.clone())])
+                .collect();
+            let sheet = XlsxSheet {
+                name: tr("accountForms.subscriptionLink", "订阅链接"),
+                columns: vec![
+                    XlsxColumn { title: tr("common.email", "邮箱"), width: Some(36.0), format: None, decimals: None },
+                    XlsxColumn { title: tr("accountForms.subscriptionLink", "订阅链接"), width: Some(120.0), format: Some("link".into()), decimals: None },
+                ],
+                rows: rows_data,
+            };
+            let plan = st
+                .selected_plan_title()
+                .replace(|c: char| !c.is_ascii_alphanumeric() && c != '+', "_");
+            let name = format!("subscription-{plan}-{ok_cnt}-{}.xlsx", export_stamp());
+            crate::runtime::spawn(async move {
+                match export_to_xlsx(&sheet, &name).await {
+                    Ok(v) if v.get("saved").and_then(|s| s.as_bool()) == Some(true) => {
+                        toast(
+                            "success",
+                            tr_fmt(
+                                "accountForms.batchSubExported",
+                                "已导出 {count} 个订阅链接",
+                                &[("count", &ok_cnt.to_string())],
+                            ),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => toast("error", format!("导出失败: {e}")),
+                }
+            });
+        }
+        if ui
+            .add_enabled_ui(!no_dl, |ui| {
+                ant_button(
+                    ui,
+                    p,
+                    &tr_fmt(
+                        "accountForms.batchSubCopyToClipboard",
+                        "复制到剪贴板（{count}）",
+                        &[("count", &ok_cnt.to_string())],
+                    ),
+                    BtnKind::Default,
+                    BtnSize::Small,
+                    Some(Icon::Copy),
+                )
+            })
+            .inner
+            .clicked()
+        {
+            st.copy_picker_open = !st.copy_picker_open;
+        }
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if st.running {
+                let lbl = if st.aborted {
+                    tr("accountForms.batchSubAborting", "正在中止")
+                } else {
+                    tr("accountForms.batchSubAbort", "中止")
+                };
+                if ant_button(ui, p, &lbl, BtnKind::Danger, BtnSize::Middle, None).clicked() {
+                    st.aborted = true;
+                    st.cancel.store(true, Ordering::Relaxed);
+                }
+            } else {
+                let retry_fail = st.started && fail_cnt > 0;
+                let btn_lbl = if retry_fail {
+                    tr("accountForms.batchSubRetryFailed", "重试失败项")
+                } else {
+                    tr("accountForms.batchSubStart", "开始生成")
+                };
+                let can_start = !st.selected_plan_type.is_empty() && (pending_cnt > 0 || fail_cnt > 0);
+                if ui
+                    .add_enabled_ui(can_start, |ui| {
+                        ant_button(ui, p, &btn_lbl, BtnKind::Primary, BtnSize::Middle, None)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    st.start(retry_fail);
+                }
+            }
+            let _ = batch_concurrency_stepper(ui, p, st.running);
+        });
+    });
 }
 
 fn render_usage_history_modal(ui: &mut egui::Ui, p: &ThemePalette, st: &mut UsageHistoryState) {
@@ -4084,43 +5306,90 @@ fn render_batch_models_modal(
     switch_to: &mut Option<AccountModalRequest>,
 ) {
     let mut ok_count = 0usize;
+    let mut fail_cnt = 0usize;
     let mut count_buckets: HashMap<usize, usize> = HashMap::new();
     for r in &st.rows {
-        if r.ok {
-            ok_count += 1;
-            *count_buckets.entry(r.models.len()).or_insert(0) += 1;
+        match r.state {
+            BatchItemState::Ok => {
+                ok_count += 1;
+                *count_buckets.entry(r.models.len()).or_insert(0) += 1;
+            }
+            BatchItemState::Fail => fail_cnt += 1,
+            _ => {}
         }
     }
-    let fail_cnt = st.rows.len() - ok_count;
     let mut bucket_keys: Vec<usize> = count_buckets.keys().copied().collect();
     bucket_keys.sort_unstable();
 
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
         if st.running {
             ui.spinner();
-            ui.label(format!("正在查询 {}/{}…", st.done, st.account_ids.len()));
-            if ui.small_button("停止").clicked() {
+            ui.label(format!("正在查询 {}/{}…", st.done, st.rows.len()));
+            if ant_button(
+                ui,
+                p,
+                &tr("common.abort", "中止"),
+                BtnKind::Danger,
+                BtnSize::Small,
+                None,
+            )
+            .clicked()
+            {
                 st.cancel.store(true, Ordering::Relaxed);
             }
         } else {
-            let _ = ant_tag(ui, p, &format!("完成 {}/{}", st.done, st.account_ids.len()), TagColor::Processing);
-            if ant_button(ui, p, "重新查询", BtnKind::Default, BtnSize::Small, Some(Icon::Refresh)).clicked() {
-                st.start();
+            let _ = ant_tag(
+                ui,
+                p,
+                &format!("完成 {}/{}", st.done, st.rows.len()),
+                TagColor::Processing,
+            );
+            if fail_cnt > 0
+                && ant_button(
+                    ui,
+                    p,
+                    "重试失败项",
+                    BtnKind::Primary,
+                    BtnSize::Small,
+                    Some(Icon::Refresh),
+                )
+                .clicked()
+            {
+                st.start(true);
+            }
+            if ant_button(
+                ui,
+                p,
+                "重新查询",
+                BtnKind::Default,
+                BtnSize::Small,
+                Some(Icon::Refresh),
+            )
+            .clicked()
+            {
+                st.start(false);
             }
         }
+        let _ = batch_concurrency_stepper(ui, p, st.running);
     });
 
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
-        if chip_toggle(ui, p, &format!("全部 ({})", st.rows.len()), st.filter == BatchModelFilter::All)
-            .clicked()
+        if chip_toggle(
+            ui,
+            p,
+            &format!("{} ({})", tr("common.all", "全部"), st.rows.len()),
+            st.filter == BatchModelFilter::All,
+        )
+        .clicked()
         {
             st.filter = BatchModelFilter::All;
         }
         if chip_toggle(
             ui,
             p,
-            &format!("成功 ({ok_count})"),
+            &format!("{} ({ok_count})", tr("common.success", "成功")),
             st.filter == BatchModelFilter::Success,
         )
         .clicked()
@@ -4144,7 +5413,7 @@ fn render_batch_models_modal(
             && chip_toggle(
                 ui,
                 p,
-                &format!("失败 ({fail_cnt})"),
+                &format!("{} ({fail_cnt})", tr("common.failed", "失败")),
                 st.filter == BatchModelFilter::Failed,
             )
             .clicked()
@@ -4158,9 +5427,9 @@ fn render_batch_models_modal(
         .iter()
         .filter(|r| match st.filter {
             BatchModelFilter::All => true,
-            BatchModelFilter::Success => r.ok,
-            BatchModelFilter::Failed => !r.ok,
-            BatchModelFilter::Count(c) => r.ok && r.models.len() == c,
+            BatchModelFilter::Success => r.state == BatchItemState::Ok,
+            BatchModelFilter::Failed => r.state == BatchItemState::Fail,
+            BatchModelFilter::Count(c) => r.state == BatchItemState::Ok && r.models.len() == c,
         })
         .collect();
 
@@ -4174,8 +5443,9 @@ fn render_batch_models_modal(
             if ui.small_button("导出模型 TXT").clicked() {
                 let txt: String = visible
                     .iter()
+                    .filter(|r| matches!(r.state, BatchItemState::Ok | BatchItemState::Fail))
                     .map(|r| {
-                        if r.ok {
+                        if r.state == BatchItemState::Ok {
                             format!("{}----{}个----{}", r.email, r.models.len(), r.models.join(","))
                         } else {
                             format!("{}----失败----{}", r.email, r.error.as_deref().unwrap_or(""))
@@ -4206,11 +5476,17 @@ fn render_batch_models_modal(
                     rows: visible
                         .iter()
                         .map(|r| {
+                            let st_lbl = match r.state {
+                                BatchItemState::Ok => "成功",
+                                BatchItemState::Fail => "失败",
+                                BatchItemState::Running => "查询中",
+                                BatchItemState::Pending => "等待中",
+                            };
                             vec![
                                 Value::String(r.email.clone()),
-                                Value::String(if r.ok { "成功" } else { "失败" }.into()),
+                                Value::String(st_lbl.into()),
                                 json!(r.models.len()),
-                                Value::String(if r.ok {
+                                Value::String(if r.state == BatchItemState::Ok {
                                     r.models.join(", ")
                                 } else {
                                     r.error.clone().unwrap_or_default()
@@ -4242,16 +5518,28 @@ fn render_batch_models_modal(
                 section_card(ui, p, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&r.email).strong());
-                        if r.ok {
-                            let _ = ant_tag(ui, p, &format!("{} 个模型", r.models.len()), TagColor::Success);
-                        } else {
-                            let _ = ant_tag(ui, p, "失败", TagColor::Error);
+                        match r.state {
+                            BatchItemState::Pending => {
+                                let _ = ant_tag(ui, p, "等待中", TagColor::Default);
+                            }
+                            BatchItemState::Running => {
+                                ui.spinner();
+                                let _ = ant_tag(ui, p, "查询中", TagColor::Processing);
+                            }
+                            BatchItemState::Ok => {
+                                let _ = ant_tag(ui, p, &format!("{} 个模型", r.models.len()), TagColor::Success);
+                            }
+                            BatchItemState::Fail => {
+                                let _ = ant_tag(ui, p, &tr("common.failed", "失败"), TagColor::Error);
+                            }
                         }
                     });
-                    if r.ok {
+                    if r.state == BatchItemState::Ok {
                         ui.label(RichText::new(r.models.join(", ")).small().color(p.text_muted));
-                    } else if let Some(err) = &r.error {
-                        ui.label(RichText::new(err).small().color(p.danger));
+                    } else if r.state == BatchItemState::Fail {
+                        if let Some(err) = &r.error {
+                            ui.label(RichText::new(err).small().color(p.danger));
+                        }
                     }
                 });
                 ui.add_space(4.0);
@@ -4267,12 +5555,17 @@ fn render_batch_note_modal(
 ) -> bool {
     ui.label(RichText::new(format!("为选中的 {} 个账号统一设置备注", account_ids.len())).strong());
     ui.add_space(6.0);
-    ui.add(
-        egui::TextEdit::multiline(note)
-            .desired_rows(3)
-            .desired_width(f32::INFINITY)
-            .hint_text("输入新的备注内容（留空点击“清空备注”可清除）"),
-    );
+    egui::ScrollArea::vertical()
+        .id_salt(Id::NULL.with("acc_batch_note_scroll"))
+        .max_height(120.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(note)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("输入新的备注内容（留空点击“清空备注”可清除）"),
+            );
+        });
     ui.add_space(10.0);
     let mut done = false;
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4312,12 +5605,17 @@ fn apply_batch_note(account_ids: &[String], note: Option<String>) {
 fn render_batch_query_modal(ui: &mut egui::Ui, p: &ThemePalette, text: &mut String) -> bool {
     ui.label("每行输入一个查询关键词（匹配邮箱 / 昵称 / 备注）：");
     ui.add_space(4.0);
-    ui.add(
-        egui::TextEdit::multiline(text)
-            .desired_rows(8)
-            .desired_width(f32::INFINITY)
-            .hint_text("user1@example.com\nuser2@example.com"),
-    );
+    egui::ScrollArea::vertical()
+        .id_salt(Id::NULL.with("acc_batch_query_scroll"))
+        .max_height(200.0)
+        .show(ui, |ui| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("user1@example.com\nuser2@example.com"),
+            );
+        });
     let lines: Vec<String> = text
         .lines()
         .map(str::trim)

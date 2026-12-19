@@ -8,17 +8,19 @@ use crate::gateway::scheduler::{
 use crate::gateway::{
     configure_gateway, delete_key, detect_kiro_capability, disable_gateway, enable_gateway,
     get_gateway_stats, get_gateway_status, inspect_gateway_conflict, list_key_model_details,
-    load_keys, select_key, set_keys_trashed, sync_key, update_key, update_key_region,
-    KeyDataStatusResult,
+    load_keys, select_key, set_gateway_retry_policy, set_keys_trashed, sync_key, update_key,
+    update_key_region, KeyDataStatusResult,
 };
+use crate::i18n::{tr, tr_fmt};
 use crate::kiro::process::restart_kiro_ide;
 use crate::runtime::spawn;
 use crate::store::aux::{read_aux_field, set_aux_field};
 use crate::store::{get_key_data_arc, get_settings, set_settings};
 use crate::types::{
-    group_ids_of_key, is_credential_rejected, is_key_trashed, AccountGroup, AppSettings,
-    GatewayPorts, KeyEntry, KeyGatewayConflict, KeyGatewayData, KeyGatewayStatus,
-    KeyGatewayUsageStats, KiroCapability, KiroModelInfo, RestartIdeResult, DEFAULT_REGION,
+    group_ids_of_key, is_credential_rejected, is_key_trashed, normalize_retry_statuses,
+    AccountGroup, AppSettings, GatewayPorts, KeyEntry, KeyGatewayConflict, KeyGatewayData,
+    KeyGatewayStatus, KeyGatewayUsageStats, KiroCapability, KiroModelInfo, RestartIdeResult,
+    DEFAULT_REGION,
 };
 use crate::ui::helpers::{
     copy_to_clipboard, display_email, display_key, display_note, display_user_id,
@@ -34,11 +36,12 @@ use crate::ui::modals::key_modals::{
 };
 use crate::ui::theme::{TagColor, ThemePalette};
 use crate::ui::views::context::{KeyModalRequest, UiAction, UiShared};
+use crate::ui::views::tools::{RECOMMENDED_RETRY_STATUSES, RETRYABLE_STATUS_OPTIONS};
 use crate::ui::widgets::{
     ant_button, ant_checkbox, ant_checkbox_indeterminate, ant_percent_text,
-    ant_privacy_button_group, ant_search_scope_input, ant_segmented_bar, ant_select_btn, ant_tag,
-    ant_tag_borderless, ant_tag_borderless_icon, ant_vertical_divider, chip_toggle, hover_shadow,
-    modal_window, section_card, side_drawer, strong, BtnKind, BtnSize,
+    ant_privacy_button_group, ant_search_scope_input, ant_segmented_bar, ant_select_btn,
+    ant_switch_sized, ant_tag, ant_tag_borderless, ant_tag_borderless_icon, ant_vertical_divider,
+    chip_toggle, hover_shadow, modal_window, section_card, side_drawer, strong, BtnKind, BtnSize,
 };
 use crate::utils::now_ms;
 use chrono::{Duration as ChronoDuration, Local, NaiveDate, TimeZone};
@@ -483,6 +486,13 @@ pub struct KeysViewState {
     restart_prompt: Option<RestartPrompt>,
     unsupported_modal_open: bool,
 
+    // 网关错误自动续接（v1.0.53+ 迁入 API Key 接管卡片）
+    retry_panel_open: bool,
+    retry_max_attempts_draft: u32,
+    retry_delay_draft: u64,
+    last_synced_retry_attempts: u32,
+    last_synced_retry_delay: u64,
+
     // 复用 key_modals 里的网关历史与 Kiro CLI 弹窗
     gateway_history: GatewayHistoryModalState,
     kiro_cli: KiroCliConnectModalState,
@@ -523,6 +533,11 @@ impl KeysViewState {
         self.data_arc = Some(get_key_data_arc());
         self.stats = get_gateway_stats();
         self.last_stats_poll = Some(Instant::now());
+        let s = get_settings();
+        self.retry_max_attempts_draft = s.gateway_retry_max_attempts;
+        self.retry_delay_draft = s.gateway_retry_delay_ms;
+        self.last_synced_retry_attempts = s.gateway_retry_max_attempts;
+        self.last_synced_retry_delay = s.gateway_retry_delay_ms;
 
         if let Some(saved_sort) = read_aux_field::<String>(SORT_PREF_STORE, SORT_PREF_FIELD) {
             if let Some((f, d)) = saved_sort.split_once(':') {
@@ -1540,8 +1555,8 @@ impl KeysViewState {
             .or_else(|| self.data.keys.first())
             .cloned();
 
-        // 1. 顶部网关接管卡片
-        self.render_gateway_card(ui, palette, mask_key, mask_note, first_listed_key);
+        // 1. 顶部网关接管卡片（含网关错误自动续接设置面板）
+        self.render_gateway_card(ui, shared, mask_key, mask_note, first_listed_key);
         ui.add_space(12.0);
 
         // 2. 工具栏与统计筛选栏
@@ -1669,14 +1684,39 @@ impl KeysViewState {
         out
     }
 
+    fn apply_gateway_retry_patch(patch: serde_json::Value, shared: &mut UiShared<'_>) {
+        set_settings(patch);
+        let s = get_settings();
+        set_gateway_retry_policy(
+            s.gateway_auto_retry_throttle,
+            &s.gateway_retry_statuses,
+            s.gateway_retry_max_attempts,
+            s.gateway_retry_delay_ms,
+        );
+        shared.push(UiAction::ApplyThemeSettings);
+    }
+
     fn render_gateway_card(
         &mut self,
         ui: &mut egui::Ui,
-        palette: &ThemePalette,
+        shared: &mut UiShared<'_>,
         mask_key: bool,
         mask_note: bool,
         first_listed_key: Option<KeyEntry>,
     ) {
+        let palette = shared.palette;
+        let settings = get_settings();
+        if settings.gateway_retry_max_attempts != self.last_synced_retry_attempts {
+            self.retry_max_attempts_draft = settings.gateway_retry_max_attempts;
+            self.last_synced_retry_attempts = settings.gateway_retry_max_attempts;
+        }
+        if settings.gateway_retry_delay_ms != self.last_synced_retry_delay {
+            self.retry_delay_draft = settings.gateway_retry_delay_ms;
+            self.last_synced_retry_delay = settings.gateway_retry_delay_ms;
+        }
+        let auto_retry = settings.gateway_auto_retry_throttle;
+        let selected_statuses = normalize_retry_statuses(&settings.gateway_retry_statuses);
+
         let card_bg = mix_color(
             palette.bg_card,
             palette.primary,
@@ -1697,19 +1737,22 @@ impl KeysViewState {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                             paint_icon(ui.painter(), ir, Icon::Key, palette.primary);
-                            ui.label(strong("API Key 接管", 16.0).color(palette.text_primary));
+                            ui.label(
+                                strong(tr("keys.takeoverTitle", "API Key 接管"), 16.0)
+                                    .color(palette.text_primary),
+                            );
                             let (badge_txt, badge_kind) = if self
                                 .status
                                 .as_ref()
                                 .is_some_and(|s| s.ide_taken_over)
                             {
-                                ("运行中", TagColor::Success)
+                                (tr("keys.gatewayRunning", "运行中"), TagColor::Success)
                             } else if self.data.enabled {
-                                ("启动中", TagColor::Warning)
+                                (tr("keys.gatewayStarting", "启动中"), TagColor::Warning)
                             } else {
-                                ("未开启", TagColor::Default)
+                                (tr("keys.gatewayOff", "未开启"), TagColor::Default)
                             };
-                            let _ = ant_tag(ui, palette, badge_txt, badge_kind);
+                            let _ = ant_tag(ui, palette, &badge_txt, badge_kind);
 
                             if self
                                 .status
@@ -1719,10 +1762,13 @@ impl KeysViewState {
                                 ant_tag(
                                     ui,
                                     palette,
-                                    "端点被回写，已自动恢复",
+                                    &tr("keys.endpointsHijacked", "端点被回写，已自动恢复"),
                                     TagColor::Warning,
                                 )
-                                .on_hover_text("Kiro IDE 把 settings.json 里的端点改回去了，应用已自动改写回本地网关。若该提示长期不消失，请检查该文件是否可写。");
+                                .on_hover_text(tr(
+                                    "keys.endpointsHijackedHint",
+                                    "Kiro IDE 把 settings.json 里的端点改回去了，应用已自动改写回本地网关。若该提示长期不消失，请检查该文件是否可写。",
+                                ));
                             }
                         });
 
@@ -1743,7 +1789,7 @@ impl KeysViewState {
                                     n
                                 }
                             }
-                            None => "未选择 Key".to_string(),
+                            None => tr("keys.noKeySelected", "未选择 Key"),
                         };
                         let cur_region = active_entry
                             .map(|e| e.region.as_str())
@@ -1752,25 +1798,32 @@ impl KeysViewState {
                             .unwrap_or(DEFAULT_REGION);
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format!(
-                                "当前：{cur_label} · {cur_region} · KRS {} / CPS {}",
-                                self.data.ports.krs, self.data.ports.cps
+                            RichText::new(tr_fmt(
+                                "keys.currentSummary",
+                                "当前：{key} · {region} · KRS {krs} / CPS {cps}",
+                                &[
+                                    ("key", &cur_label),
+                                    ("region", cur_region),
+                                    ("krs", &self.data.ports.krs.to_string()),
+                                    ("cps", &self.data.ports.cps.to_string()),
+                                ],
                             ))
                             .size(13.0)
                             .color(palette.text_primary),
                         );
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new(
+                            RichText::new(tr(
+                                "keys.takeoverDesc",
                                 "API Key 不会替换 IDE 登录账号；开启后仅将 AI 请求额度切换为当前 Key。默认端口为 KRS 19830 / CPS 19831。",
-                            )
+                            ))
                             .size(12.0)
                             .color(palette.text_muted),
                         );
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let busy = self.toggling_gateway || self.inspecting_conflict;
                         let port_btn = ui
                             .add_enabled_ui(!self.data.enabled && !busy, |ui| {
@@ -1784,12 +1837,40 @@ impl KeysViewState {
                                 )
                             })
                             .inner
-                            .on_disabled_hover_text("关闭接管后才能修改")
-                            .on_hover_text("本地网关端口");
+                            .on_disabled_hover_text(tr(
+                                "keys.portLockedTip",
+                                "关闭接管后才能修改",
+                            ))
+                            .on_hover_text(tr("keys.gatewayPortsTitle", "本地网关端口"));
                         if port_btn.clicked() {
                             self.config_krs = self.data.ports.krs;
                             self.config_cps = self.data.ports.cps;
                             self.config_open = true;
+                        }
+
+                        // 自动续接策略按钮（对齐上游 v1.0.53+ API Key 页面内入口）
+                        let retry_btn_lbl = if auto_retry {
+                            tr("keys.autoRetryOn", "网关错误自动续接（已开启）")
+                        } else {
+                            tr("keys.autoRetryOff", "网关错误自动续接（未开启）")
+                        };
+                        let retry_btn_kind = if self.retry_panel_open {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Default
+                        };
+                        if ant_button(
+                            ui,
+                            palette,
+                            &retry_btn_lbl,
+                            retry_btn_kind,
+                            BtnSize::Middle,
+                            Some(Icon::Refresh),
+                        )
+                        .on_hover_text(tr("keysUi.retryMeta", "修改即时保存，网关运行中也会立即生效"))
+                        .clicked()
+                        {
+                            self.retry_panel_open = !self.retry_panel_open;
                         }
 
                         let toggle_resp = ui
@@ -1798,7 +1879,7 @@ impl KeysViewState {
                                     solid_danger_button(
                                         ui,
                                         palette,
-                                        "关闭网关",
+                                        &tr("keys.disableGateway", "关闭网关"),
                                         BtnSize::Middle,
                                         Some(KeyGlyph::Power),
                                     )
@@ -1806,7 +1887,7 @@ impl KeysViewState {
                                     ant_button(
                                         ui,
                                         palette,
-                                        "开启网关",
+                                        &tr("keys.enableGateway", "开启网关"),
                                         BtnKind::Default,
                                         BtnSize::Middle,
                                         Some(Icon::Power),
@@ -1823,6 +1904,228 @@ impl KeysViewState {
                     });
                 });
 
+                // 展开的「网关错误自动续接」内联配置面板（实时保存并同步网关 RwLock）
+                if self.retry_panel_open {
+                    ui.add_space(12.0);
+                    let div_rect = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover())
+                        .0;
+                    ui.painter().line_segment(
+                        [div_rect.left_center(), div_rect.right_center()],
+                        Stroke::new(1.0, palette.border),
+                    );
+                    ui.add_space(10.0);
+
+                    let panel_bg = mix_color(
+                        palette.bg_card,
+                        palette.text_primary,
+                        if palette.is_dark { 0.04 } else { 0.015 },
+                    );
+                    Frame::new()
+                        .fill(panel_bg)
+                        .stroke(Stroke::new(1.0, palette.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let mut next_enabled = auto_retry;
+                            let mut switch_changed = false;
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (ir, _) =
+                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                paint_icon(ui.painter(), ir, Icon::Zap, palette.primary);
+                                ui.label(
+                                    strong(tr("keysUi.retryTitle", "网关错误自动续接"), 14.0)
+                                        .color(palette.text_primary),
+                                );
+                                let (tag_txt, tag_col) = if auto_retry {
+                                    (tr("common.enabled", "已开启"), TagColor::Success)
+                                } else {
+                                    (tr("common.disabled", "已关闭"), TagColor::Default)
+                                };
+                                let _ = ant_tag(ui, palette, &tag_txt, tag_col);
+                                ui.label(
+                                    RichText::new(tr(
+                                        "keysUi.retryMeta",
+                                        "修改即时保存，网关运行中也会立即生效",
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.text_muted),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ant_switch_sized(ui, palette, &mut next_enabled, BtnSize::Small)
+                                        .changed()
+                                    {
+                                        switch_changed = true;
+                                    }
+                                });
+                            });
+
+                            if switch_changed {
+                                let mut patch = serde_json::Map::new();
+                                patch.insert(
+                                    "gatewayAutoRetryThrottle".into(),
+                                    serde_json::Value::Bool(next_enabled),
+                                );
+                                if next_enabled && selected_statuses.is_empty() {
+                                    patch.insert(
+                                        "gatewayRetryStatuses".into(),
+                                        json!(RECOMMENDED_RETRY_STATUSES),
+                                    );
+                                }
+                                Self::apply_gateway_retry_patch(
+                                    serde_json::Value::Object(patch),
+                                    shared,
+                                );
+                                toast(
+                                    "success",
+                                    if next_enabled {
+                                        tr(
+                                            "keysUi.retryEnabled",
+                                            "已开启：命中所选错误时网关会自动重试，不会更换 Key",
+                                        )
+                                    } else {
+                                        tr(
+                                            "keysUi.retryDisabled",
+                                            "已关闭：错误会直接透传给 Kiro IDE",
+                                        )
+                                    },
+                                );
+                            }
+
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(tr(
+                                    "keysUi.retryDesc",
+                                    "开启后 API Key 网关遇到 Kiro 限流会自己等待并重发，对话不会中断，无需手动点继续。",
+                                ))
+                                .size(12.0)
+                                .color(palette.text_muted),
+                            );
+                            ui.add_space(10.0);
+
+                            ui.add_enabled_ui(auto_retry, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                                    ui.label(strong(tr("keysUi.retryMaxAttempts", "最多重试"), 12.5));
+                                    let resp_att = ui.add_sized(
+                                        Vec2::new(68.0, 24.0),
+                                        egui::DragValue::new(&mut self.retry_max_attempts_draft)
+                                            .range(1..=100)
+                                            .speed(0.2),
+                                    );
+                                    if resp_att.changed() || resp_att.lost_focus() {
+                                        let clamped = self.retry_max_attempts_draft.clamp(1, 100);
+                                        self.retry_max_attempts_draft = clamped;
+                                        if clamped != settings.gateway_retry_max_attempts {
+                                            self.last_synced_retry_attempts = clamped;
+                                            Self::apply_gateway_retry_patch(
+                                                json!({ "gatewayRetryMaxAttempts": clamped }),
+                                                shared,
+                                            );
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new(tr("keysUi.retryTimesUnit", "次"))
+                                            .size(12.0)
+                                            .color(palette.text_muted),
+                                    );
+
+                                    ant_vertical_divider(ui, palette);
+
+                                    ui.label(strong(tr("keysUi.retryInterval", "间隔"), 12.5));
+                                    let resp_delay = ui.add_sized(
+                                        Vec2::new(84.0, 24.0),
+                                        egui::DragValue::new(&mut self.retry_delay_draft)
+                                            .range(0..=60_000)
+                                            .speed(10.0),
+                                    );
+                                    if resp_delay.changed() || resp_delay.lost_focus() {
+                                        let clamped = self.retry_delay_draft.clamp(0, 60_000);
+                                        self.retry_delay_draft = clamped;
+                                        if clamped != settings.gateway_retry_delay_ms {
+                                            self.last_synced_retry_delay = clamped;
+                                            Self::apply_gateway_retry_patch(
+                                                json!({ "gatewayRetryDelayMs": clamped }),
+                                                shared,
+                                            );
+                                        }
+                                    }
+                                    ui.label(
+                                        RichText::new("ms").size(12.0).color(palette.text_muted),
+                                    );
+
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ant_button(
+                                            ui,
+                                            palette,
+                                            &tr("keysUi.retryResetRecommended", "恢复推荐"),
+                                            BtnKind::Link,
+                                            BtnSize::Small,
+                                            None,
+                                        )
+                                        .clicked()
+                                        {
+                                            Self::apply_gateway_retry_patch(
+                                                json!({ "gatewayRetryStatuses": RECOMMENDED_RETRY_STATUSES }),
+                                                shared,
+                                            );
+                                            toast(
+                                                "success",
+                                                tr("keysUi.retryResetDone", "已恢复为推荐的状态码"),
+                                            );
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(strong(
+                                        tr("keysUi.retryStatusesTitle", "遇到哪些错误时自动重试"),
+                                        12.5,
+                                    ));
+                                    ui.label(
+                                        RichText::new(tr_fmt(
+                                            "keysUi.retrySelectedCount",
+                                            "已选 {count} 项",
+                                            &[("count", &selected_statuses.len().to_string())],
+                                        ))
+                                        .size(12.0)
+                                        .color(palette.text_muted),
+                                    );
+                                });
+                                ui.add_space(6.0);
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    for opt in RETRYABLE_STATUS_OPTIONS {
+                                        let is_on = selected_statuses.contains(&opt.status);
+                                        let chip_lbl = format!("{} {}", opt.status, opt.label);
+                                        if chip_toggle(ui, palette, &chip_lbl, is_on)
+                                            .on_hover_text(opt.desc)
+                                            .clicked()
+                                        {
+                                            let mut next = selected_statuses.clone();
+                                            if is_on {
+                                                next.retain(|&s| s != opt.status);
+                                            } else {
+                                                next.push(opt.status);
+                                            }
+                                            let normalized = normalize_retry_statuses(&next);
+                                            Self::apply_gateway_retry_patch(
+                                                json!({ "gatewayRetryStatuses": normalized }),
+                                                shared,
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+
                 if self.gateway_unsupported() {
                     ui.add_space(12.0);
                     let ver = self
@@ -1834,7 +2137,7 @@ impl KeysViewState {
                         ui,
                         palette,
                         palette.warning,
-                        "当前 Kiro 版本不支持本地网关",
+                        &tr("keys.unsupportedTitle", "当前 Kiro 版本不支持本地网关"),
                         Some(&format!(
                             "检测到 Kiro {ver}，当前版本不支持本地网关。请升级 Kiro 到 0.12.xxx 及以上版本后再使用。"
                         )),
@@ -1843,7 +2146,7 @@ impl KeysViewState {
                     if ant_button(
                         ui,
                         palette,
-                        "前往下载新版本 →",
+                        &tr("keys.downloadNewVersion", "前往下载新版本 →"),
                         BtnKind::Link,
                         BtnSize::Small,
                         None,
@@ -1960,7 +2263,7 @@ impl KeysViewState {
                         ant_button(
                             ui,
                             palette,
-                            "导出",
+                            &tr("common.export", "导出"),
                             BtnKind::Default,
                             BtnSize::Middle,
                             Some(Icon::Upload),
@@ -1976,7 +2279,7 @@ impl KeysViewState {
                 if ant_button(
                     ui,
                     palette,
-                    "导入",
+                    &tr("common.import", "导入"),
                     BtnKind::Default,
                     BtnSize::Middle,
                     Some(Icon::Download),
@@ -1988,7 +2291,7 @@ impl KeysViewState {
                 if ant_button(
                     ui,
                     palette,
-                    "添加 API Key",
+                    &tr("keys.addApiKey", "添加 API Key"),
                     BtnKind::Primary,
                     BtnSize::Middle,
                     Some(Icon::Plus),
@@ -4547,12 +4850,17 @@ impl KeysViewState {
         };
         let mut open = true;
         modal_window(ctx, "key_edit_note_modal", "修改备注", 440.0, &mut open, |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut self.edit_note_text)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(3)
-                    .hint_text("留空表示无备注"),
-            );
+            egui::ScrollArea::vertical()
+                .id_salt("key_edit_note_scroll")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.edit_note_text)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3)
+                            .hint_text("留空表示无备注"),
+                    );
+                });
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

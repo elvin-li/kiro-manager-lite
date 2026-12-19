@@ -7,34 +7,41 @@ use crate::events::{repaint, toast, AppEvent};
 use crate::export::export_to_file;
 use crate::gateway::scheduler::scheduler_snapshot as key_scheduler_snapshot;
 use crate::gateway::{disable_gateway, load_keys};
+use crate::i18n::{
+    current_language, detect_system_languages, language_meta, resolve_language_setting, t, t_fmt,
+    LANGUAGES,
+};
 use crate::kiro::cli_env::{kiro_cli_env_written, remove_kiro_cli_env};
 use crate::kiro::machine_id::restore_machine_id;
 use crate::kiro::permissions::{disable_shell_auto_approve, get_shell_auto_approve_status};
+use crate::net::cloud::{active_cloud_mode, cloud_mode, probe_cloud_mode, test_cloud_connection};
 use crate::proxy::clients::{restore_proxy_client, ClientApplyInfo};
 use crate::runtime::{spawn, spawn_blocking};
 use crate::store::{
-    get_backup_dir, get_data_dir, get_machine_id_backup, get_settings,
-    proxy_client_backup_targets, set_settings,
+    confirm_cloud, delete_custom_cloud_url, get_backup_dir, get_data_dir, get_machine_id_backup,
+    get_settings, normalize_cloud_origin, proxy_client_backup_targets, set_settings,
+    upsert_custom_cloud_url,
 };
 use crate::types::{
     normalize_backup_cycle, normalize_backup_keep, normalize_portal_locale,
-    normalize_retry_statuses, AppSettings, BackupCycle, BackupScheduleStatus, DataBackupSummary,
-    BACKUP_KEEP_MAX, BACKUP_KEEP_MIN, BACKUP_MIN_INTERVAL_MINUTES, DEFAULT_PORTAL_LOCALE,
+    normalize_retry_statuses, AppSettings, BackupCycle, BackupScheduleStatus, CloudConfirmation,
+    CloudTestResult, DataBackupSummary, BACKUP_KEEP_MAX, BACKUP_KEEP_MIN,
+    BACKUP_MIN_INTERVAL_MINUTES, CLOUD_PRESETS, DEFAULT_CLOUD_URL, DEFAULT_PORTAL_LOCALE,
     DEFAULT_REGION,
 };
 use crate::ui::helpers::{
     copy_to_clipboard, format_checked_at, format_full_datetime, pick_open_file,
 };
-use crate::ui::icons::Icon;
-use crate::ui::theme::{parse_hex_color, ThemePalette};
+use crate::ui::icons::{paint_icon, Icon};
+use crate::ui::theme::{parse_hex_color, TagColor, ThemePalette};
 use crate::ui::transfer::export_stamp;
 use crate::ui::views::context::{UiAction, UiShared};
 use crate::ui::views::tools::{
     solid_danger_button, RECOMMENDED_RETRY_STATUSES, RETRYABLE_STATUS_OPTIONS,
 };
 use crate::ui::widgets::{
-    ant_button, ant_checkbox_indeterminate, ant_select_btn, ant_switch, chip_toggle, modal_window,
-    section_card, strong, BtnKind, BtnSize,
+    ant_button, ant_checkbox_indeterminate, ant_select_btn, ant_switch, ant_tag, chip_toggle,
+    modal_window, section_card, strong, BtnKind, BtnSize,
 };
 use crate::utils::now_ms;
 use egui::{
@@ -141,6 +148,15 @@ const ENTERPRISE_REGIONS: [&str; 6] = [
     "ap-southeast-1",
 ];
 
+const CLOUD_GUIDE_URL: &str =
+    "https://github.com/lucks-cloud/kiro-manager-lite/blob/main/cloud-services/README.md";
+
+enum CloudDialogMode {
+    Add,
+    Edit,
+    Delete,
+}
+
 enum SettingsMsg {
     BackupStatus(BackupScheduleStatus),
     BackupRan(BackupScheduleStatus),
@@ -148,12 +164,20 @@ enum SettingsMsg {
     ImportPicked(Result<Option<(DataFile, DataBackupSummary)>, String>),
     ImportApplied(Result<(), String>),
     ResetDone,
+    CloudTestDone(CloudTestResult),
+    CloudConfirmDone(Result<AppSettings, String>),
+    CloudUrlSaved {
+        action: &'static str,
+        res: Result<(AppSettings, String), String>,
+    },
 }
 
 pub struct SettingsViewState {
     initialized: bool,
     tx: Sender<SettingsMsg>,
     rx: Receiver<SettingsMsg>,
+
+    system_language_label: &'static str,
 
     custom_color_draft: String,
     last_primary_color: String,
@@ -165,6 +189,19 @@ pub struct SettingsViewState {
 
     proxy_draft: String,
     last_proxy_url: String,
+
+    // Cloud forwarding state
+    cloud_testing: bool,
+    cloud_test_feedback: Option<CloudTestResult>,
+    cloud_confirm_pending: Option<CloudConfirmation>,
+    cloud_confirm_saving: bool,
+    cloud_confirm_error: Option<String>,
+    cloud_dialog_open: bool,
+    cloud_dialog_mode: CloudDialogMode,
+    cloud_dialog_original: String,
+    cloud_dialog_draft: String,
+    cloud_dialog_saving: bool,
+    cloud_dialog_error: Option<String>,
 
     locale_custom_mode: bool,
     locale_draft: String,
@@ -189,6 +226,9 @@ impl Default for SettingsViewState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         let s = get_settings();
+        let sys_tags = detect_system_languages();
+        let sys_code = resolve_language_setting("system", &sys_tags);
+        let sys_label = language_meta(sys_code).label;
         let locale = if s.portal_locale.is_empty() {
             DEFAULT_PORTAL_LOCALE.to_string()
         } else {
@@ -199,6 +239,7 @@ impl Default for SettingsViewState {
             initialized: false,
             tx,
             rx,
+            system_language_label: sys_label,
             custom_color_draft: s.primary_color.clone(),
             last_primary_color: s.primary_color.clone(),
             enterprise_url_draft: s.enterprise_start_url.clone(),
@@ -207,6 +248,17 @@ impl Default for SettingsViewState {
             last_enterprise_region: s.enterprise_region.clone(),
             proxy_draft: s.proxy_url.clone(),
             last_proxy_url: s.proxy_url.clone(),
+            cloud_testing: false,
+            cloud_test_feedback: None,
+            cloud_confirm_pending: None,
+            cloud_confirm_saving: false,
+            cloud_confirm_error: None,
+            cloud_dialog_open: false,
+            cloud_dialog_mode: CloudDialogMode::Add,
+            cloud_dialog_original: String::new(),
+            cloud_dialog_draft: String::new(),
+            cloud_dialog_saving: false,
+            cloud_dialog_error: None,
             locale_custom_mode: !is_preset,
             locale_draft: locale.clone(),
             last_locale: locale,
@@ -300,12 +352,80 @@ impl SettingsViewState {
                     toast("success", "已初始化全部数据，正在重启应用…");
                     relaunch_app();
                 }
+                SettingsMsg::CloudTestDone(res) => {
+                    self.cloud_testing = false;
+                    if res.ok {
+                        let ms_s = res.latency_ms.unwrap_or(0).to_string();
+                        let mode_s = res.mode.as_deref().unwrap_or("relay");
+                        let mode_lbl = if mode_s == "direct" {
+                            t("settings.cloudDirect")
+                        } else {
+                            t("settings.cloudRelay")
+                        };
+                        toast(
+                            "success",
+                            format!(
+                                "{} [{mode_lbl}]",
+                                t_fmt("settings.cloudConnected", &[("ms", ms_s.as_str())])
+                            ),
+                        );
+                    } else {
+                        let err = res.error.as_deref().unwrap_or("");
+                        let msg = if err.is_empty() {
+                            t("settings.cloudFailed")
+                        } else {
+                            format!("{}: {err}", t("settings.cloudFailed"))
+                        };
+                        toast("error", msg);
+                    }
+                    self.cloud_test_feedback = Some(res);
+                }
+                SettingsMsg::CloudConfirmDone(res) => {
+                    self.cloud_confirm_saving = false;
+                    match res {
+                        Ok(updated) => {
+                            self.cloud_confirm_pending = None;
+                            self.cloud_confirm_error = None;
+                            crate::apply_runtime_settings(&updated);
+                            shared.push(UiAction::ApplyThemeSettings);
+                            toast("success", t("settings.cloudSaved"));
+                        }
+                        Err(e) => {
+                            self.cloud_confirm_error = Some(e);
+                        }
+                    }
+                }
+                SettingsMsg::CloudUrlSaved { action, res } => {
+                    self.cloud_dialog_saving = false;
+                    match res {
+                        Ok((updated, mode)) => {
+                            self.cloud_dialog_open = false;
+                            self.cloud_dialog_error = None;
+                            crate::apply_runtime_settings(&updated);
+                            shared.push(UiAction::ApplyThemeSettings);
+                            let mode_lbl = if mode == "direct" {
+                                t("settings.cloudDirect")
+                            } else {
+                                t("settings.cloudRelay")
+                            };
+                            if action == "delete" {
+                                toast("success", t("settings.cloudDeleted"));
+                            } else {
+                                toast("success", format!("{} [{mode_lbl}]", t("settings.cloudSaved")));
+                            }
+                        }
+                        Err(e) => {
+                            self.cloud_dialog_error = Some(e);
+                        }
+                    }
+                }
             }
         }
     }
 
     fn save_patch(&self, patch: Value, shared: &mut UiShared<'_>) -> AppSettings {
         let updated = set_settings(patch);
+        crate::apply_runtime_settings(&updated);
         shared.push(UiAction::ApplyThemeSettings);
         updated
     }
@@ -359,6 +479,8 @@ impl SettingsViewState {
         ui.add_space(16.0);
         self.show_network_card(ui, &s, shared);
         ui.add_space(16.0);
+        self.show_cloud_card(ui, &s, shared);
+        ui.add_space(16.0);
         self.show_portal_card(ui, &s, shared);
         ui.add_space(16.0);
         self.show_import_card(ui, &s, shared);
@@ -380,15 +502,73 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "外观", |_| {});
+            settings_card_header(ui, pal, &t("settings.appearanceTitle"), |_| {});
+
+            // Language selector
+            setting_row(ui, pal, &t("settings.language"), |ui| {
+                let sys_lbl = t_fmt(
+                    "settings.languageSystem",
+                    &[("name", self.system_language_label)],
+                );
+                let cur_lang_lbl = if s.language == "system" {
+                    sys_lbl.clone()
+                } else {
+                    LANGUAGES
+                        .iter()
+                        .find(|l| l.code == s.language)
+                        .map(|l| l.label.to_string())
+                        .unwrap_or_else(|| s.language.clone())
+                };
+                let lang_resp = ant_select_btn(
+                    ui,
+                    pal,
+                    &cur_lang_lbl,
+                    Some(240.0),
+                    BtnSize::Middle,
+                    None,
+                    false,
+                );
+                egui::Popup::menu(&lang_resp)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        ui.set_min_width(240.0);
+                        if ui
+                            .selectable_label(s.language == "system", &sys_lbl)
+                            .clicked()
+                        {
+                            self.save_patch(json!({ "language": "system" }), shared);
+                            ui.close();
+                        }
+                        for lang in LANGUAGES {
+                            if ui
+                                .selectable_label(s.language == lang.code, lang.label)
+                                .clicked()
+                            {
+                                self.save_patch(json!({ "language": lang.code }), shared);
+                                ui.close();
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(t("settings.languageHint"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+            });
 
             // Theme Mode
-            setting_row(ui, pal, "主题风格", |ui| {
+            setting_row(ui, pal, &t("settings.themeMode"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                    for (val, lbl) in [("auto", "自动"), ("light", "浅色"), ("dark", "深色")] {
+                    for (val, lbl_key) in [
+                        ("auto", "settings.themeAuto"),
+                        ("light", "settings.themeLight"),
+                        ("dark", "settings.themeDark"),
+                    ] {
                         let sel = s.theme_mode == val;
-                        if choice_card(ui, pal, sel, lbl, |painter, rect, col| {
+                        let lbl = t(lbl_key);
+                        if choice_card(ui, pal, sel, &lbl, |painter, rect, col| {
                             draw_theme_mode_icon(painter, rect.center(), val, col, pal.bg_card);
                         })
                         .clicked()
@@ -399,20 +579,31 @@ impl SettingsViewState {
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("选择界面主题风格，「自动」跟随系统的浅色 / 深色切换")
+                    RichText::new(t("settings.themeModeHint"))
                         .size(12.0)
                         .color(pal.text_muted),
                 );
             });
 
             // Primary Color Choice Cards
-            setting_row(ui, pal, "主题色", |ui| {
+            setting_row(ui, pal, &t("settings.primaryColor"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                    for (hex, label) in COLOR_PRESETS {
+                    for (hex, _fallback) in COLOR_PRESETS {
+                        let lbl_key = match hex {
+                            "#7c3aed" => "settings.colorViolet",
+                            "#1677ff" => "settings.colorSkyBlue",
+                            "#13c2c2" => "settings.colorCyan",
+                            "#52c41a" => "settings.colorEmerald",
+                            "#fa8c16" => "settings.colorAmber",
+                            "#eb2f96" => "settings.colorSakura",
+                            "#f5222d" => "settings.colorVermilion",
+                            _ => "settings.colorViolet",
+                        };
+                        let label = t(lbl_key);
                         let c = parse_hex_color(hex, pal.primary);
                         let sel = s.primary_color.eq_ignore_ascii_case(hex);
-                        if choice_card(ui, pal, sel, label, |painter, rect, _| {
+                        if choice_card(ui, pal, sel, &label, |painter, rect, _| {
                             let sw = Rect::from_center_size(rect.center(), vec2(30.0, 18.0));
                             painter.rect_filled(sw, CornerRadius::same(5), c);
                         })
@@ -425,7 +616,7 @@ impl SettingsViewState {
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("选择界面的强调色，用于按钮、链接与选中态")
+                    RichText::new(t("settings.primaryColorHint"))
                         .size(12.0)
                         .color(pal.text_muted),
                 );
@@ -470,12 +661,16 @@ impl SettingsViewState {
             });
 
             // Layout Mode
-            setting_row(ui, pal, "布局风格", |ui| {
+            setting_row(ui, pal, &t("settings.layoutMode"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                    for (val, lbl) in [("side", "左右布局"), ("top", "上下布局")] {
+                    for (val, lbl_key) in [
+                        ("side", "settings.layoutSide"),
+                        ("top", "settings.layoutTop"),
+                    ] {
                         let sel = s.layout_mode == val;
-                        if choice_card(ui, pal, sel, lbl, |painter, rect, col| {
+                        let lbl = t(lbl_key);
+                        if choice_card(ui, pal, sel, &lbl, |painter, rect, col| {
                             draw_layout_mode_icon(painter, rect.center(), val, col);
                         })
                         .clicked()
@@ -486,20 +681,22 @@ impl SettingsViewState {
                 });
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("左右布局把导航放在左侧，上下布局把导航放到窗口顶部，内容区更宽")
+                    RichText::new(t("settings.layoutModeHint"))
                         .size(12.0)
                         .color(pal.text_muted),
                 );
             });
 
             // Component Size
-            setting_row(ui, pal, "控件尺寸", |ui| {
+            setting_row(ui, pal, &t("settings.componentSize"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
+                    let middle_lbl = t("settings.sizeDefault");
+                    let large_lbl = t("settings.sizeLarge");
                     for (val, lbl) in [
                         ("small", "紧凑"),
-                        ("middle", "默认尺寸"),
-                        ("large", "大尺寸"),
+                        ("middle", middle_lbl.as_str()),
+                        ("large", large_lbl.as_str()),
                     ] {
                         let selected = if val == "middle" {
                             s.component_size == "middle" || s.component_size == "default"
@@ -514,7 +711,7 @@ impl SettingsViewState {
             });
 
             // Privacy Mode
-            setting_row(ui, pal, "隐私打码", |ui| {
+            setting_row(ui, pal, &t("settings.privacyMode"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let mut pm = s.privacy_mode;
@@ -522,7 +719,7 @@ impl SettingsViewState {
                         self.save_patch(json!({ "privacyMode": pm }), shared);
                     }
                     ui.label(
-                        RichText::new("列表与详情中隐藏邮箱、昵称、API Key 等隐私信息")
+                        RichText::new(t("settings.privacyModeHint"))
                             .size(13.0)
                             .color(pal.text_muted),
                     );
@@ -590,7 +787,7 @@ impl SettingsViewState {
             });
 
             // Usage Precision & Login Private Mode
-            setting_row(ui, pal, "积分两位小数", |ui| {
+            setting_row(ui, pal, &t("settings.usagePrecision"), |ui| {
                 let mut up = s.usage_precision;
                 if ant_switch(ui, pal, &mut up).changed() {
                     self.save_patch(json!({ "usagePrecision": up }), shared);
@@ -697,11 +894,11 @@ impl SettingsViewState {
         let sched = account_scheduler_snapshot();
 
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "账号刷新", |ui| {
+            settings_card_header(ui, pal, &t("settings.accountRefreshTitle"), |ui| {
                 if ant_button(
                     ui,
                     pal,
-                    "任务管理",
+                    &t("settings.taskManager"),
                     BtnKind::Link,
                     BtnSize::Small,
                     Some(Icon::FileText),
@@ -714,7 +911,7 @@ impl SettingsViewState {
                 }
             });
 
-            setting_row(ui, pal, "自动刷新密钥", |ui| {
+            setting_row(ui, pal, &t("settings.autoRefreshKey"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let mut v = s.auto_refresh;
@@ -722,14 +919,14 @@ impl SettingsViewState {
                         self.save_patch(json!({ "autoRefresh": v }), shared);
                     }
                     ui.label(
-                        RichText::new("只刷新 30 分钟内即将过期的账号，避免无谓轮换 Refresh Token")
+                        RichText::new(t("settings.autoRefreshKeyHint"))
                             .size(13.0)
                             .color(pal.text_muted),
                     );
                 });
             });
 
-            setting_row(ui, pal, "IDE 主动续期", |ui| {
+            setting_row(ui, pal, &t("settings.proactiveRenewal"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let mut v = s.proactive_renewal_enabled;
@@ -737,16 +934,14 @@ impl SettingsViewState {
                         self.save_patch(json!({ "proactiveRenewalEnabled": v }), shared);
                     }
                     ui.label(
-                        RichText::new(
-                            "在 IDE 激活账号的 token 剩 ~15 分钟时抢先 refresh，让 Kiro IDE 永远不自己 refresh",
-                        )
-                        .size(13.0)
-                        .color(pal.text_muted),
+                        RichText::new(t("settings.proactiveRenewalHint"))
+                            .size(13.0)
+                            .color(pal.text_muted),
                     );
                 });
             });
 
-            setting_row(ui, pal, "自动刷新用量", |ui| {
+            setting_row(ui, pal, &t("settings.autoRefreshUsage"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let mut v = s.auto_refresh_usage;
@@ -754,11 +949,39 @@ impl SettingsViewState {
                         self.save_patch(json!({ "autoRefreshUsage": v }), shared);
                     }
                     ui.label(
-                        RichText::new("按下面的用量刷新间隔与批量并发，定期拉取账号的积分用量与订阅信息")
+                        RichText::new(t("settings.autoRefreshUsageHint"))
                             .size(13.0)
                             .color(pal.text_muted),
                     );
                 });
+            });
+
+            setting_row(ui, pal, &t("settings.skipExhausted"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mut v = s.skip_exhausted_account_key;
+                        if ant_switch(ui, pal, &mut v).changed() {
+                            self.save_patch(json!({ "skipExhaustedAccountKey": v }), shared);
+                        }
+                        ui.label(RichText::new(t("settings.skipExhaustedKey")).size(13.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mut v = s.skip_exhausted_account_usage;
+                        if ant_switch(ui, pal, &mut v).changed() {
+                            self.save_patch(json!({ "skipExhaustedAccountUsage": v }), shared);
+                        }
+                        ui.label(RichText::new(t("settings.skipExhaustedCredits")).size(13.0));
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t("settings.skipExhaustedHint"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
             });
 
             setting_row(ui, pal, "密钥刷新间隔", |ui| {
@@ -939,11 +1162,11 @@ impl SettingsViewState {
         let selected_statuses = normalize_retry_statuses(&s.gateway_retry_statuses);
 
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "API Key 刷新", |ui| {
+            settings_card_header(ui, pal, &t("settings.apiKeyRefreshTitle"), |ui| {
                 if ant_button(
                     ui,
                     pal,
-                    "任务管理",
+                    &t("settings.taskManager"),
                     BtnKind::Link,
                     BtnSize::Small,
                     Some(Icon::FileText),
@@ -956,7 +1179,7 @@ impl SettingsViewState {
                 }
             });
 
-            setting_row(ui, pal, "自动刷新用量", |ui| {
+            setting_row(ui, pal, &t("settings.autoRefreshUsage"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
                     let mut v = s.auto_refresh_api_key_usage;
@@ -964,10 +1187,41 @@ impl SettingsViewState {
                         self.save_patch(json!({ "autoRefreshApiKeyUsage": v }), shared);
                     }
                     ui.label(
-                        RichText::new("定期同步全部 API Key 的订阅类型与积分用量，默认开启")
+                        RichText::new(t("settings.apiKeyAutoRefreshUsageHint"))
                             .size(13.0)
                             .color(pal.text_muted),
                     );
+                });
+            });
+
+            setting_row(ui, pal, &t("settings.skipExhausted"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.skip_exhausted_key_usage;
+                    if ant_switch(ui, pal, &mut v).changed() {
+                        self.save_patch(json!({ "skipExhaustedKeyUsage": v }), shared);
+                    }
+                    ui.label(
+                        RichText::new(t("settings.apiKeySkipExhaustedHint"))
+                            .size(13.0)
+                            .color(pal.text_muted),
+                    );
+                });
+            });
+
+            setting_row(ui, pal, &t("settings.usageApi"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 18.0;
+                    for (val, lbl_key) in [
+                        ("management", "settings.usageApiManagementRecommended"),
+                        ("rest", "settings.usageApiRest"),
+                        ("cbor", "settings.usageApiCbor"),
+                    ] {
+                        let lbl = t(lbl_key);
+                        if ant_radio(ui, pal, s.key_usage_api_type == val, &lbl).clicked() {
+                            self.save_patch(json!({ "keyUsageApiType": val }), shared);
+                        }
+                    }
                 });
             });
 
@@ -1238,30 +1492,31 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "网络", |_| {});
+            settings_card_header(ui, pal, &t("settings.proxyTitle"), |_| {});
 
-            setting_row(ui, pal, "用量接口", |ui| {
+            setting_row(ui, pal, &t("settings.usageApi"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
-                    for (val, lbl) in [
-                        ("rest", "REST（q.*.amazonaws.com，推荐）"),
-                        ("cbor", "CBOR（app.kiro.dev 门户）"),
+                    for (val, lbl_key) in [
+                        ("rest", "settings.usageApiRestRecommended"),
+                        ("cbor", "settings.usageApiCbor"),
                     ] {
-                        if ant_radio(ui, pal, s.usage_api_type == val, lbl).clicked() {
+                        let lbl = t(lbl_key);
+                        if ant_radio(ui, pal, s.usage_api_type == val, &lbl).clicked() {
                             self.save_patch(json!({ "usageApiType": val }), shared);
                         }
                     }
                 });
             });
 
-            setting_row(ui, pal, "启用代理", |ui| {
+            setting_row(ui, pal, &t("settings.proxyEnabled"), |ui| {
                 let mut v = s.proxy_enabled;
                 if ant_switch(ui, pal, &mut v).changed() {
                     self.save_patch(json!({ "proxyEnabled": v }), shared);
                 }
             });
 
-            setting_row(ui, pal, "代理地址", |ui| {
+            setting_row(ui, pal, &t("settings.proxyUrl"), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let resp = ant_text_input(
@@ -1273,23 +1528,365 @@ impl SettingsViewState {
                     );
                     let enter =
                         resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ant_button(ui, pal, "保存", BtnKind::Primary, BtnSize::Middle, None)
-                        .clicked()
+                    if ant_button(
+                        ui,
+                        pal,
+                        &t("common.save"),
+                        BtnKind::Primary,
+                        BtnSize::Middle,
+                        None,
+                    )
+                    .clicked()
                         || enter
                     {
                         let trimmed = self.proxy_draft.trim().to_string();
                         self.last_proxy_url = trimmed.clone();
                         self.save_patch(json!({ "proxyUrl": trimmed }), shared);
-                        toast("success", "代理地址已保存");
+                        toast("success", t("settings.proxySaved"));
                     }
                 });
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("留空则回退到系统环境变量 HTTPS_PROXY / HTTP_PROXY")
+                    RichText::new(t("settings.proxyTipFallback"))
                         .size(12.0)
                         .color(pal.text_muted),
                 );
             });
+        });
+    }
+
+    fn start_cloud_test(&mut self, origin: String) {
+        if self.cloud_testing {
+            return;
+        }
+        self.cloud_testing = true;
+        let tx = self.tx.clone();
+        spawn(async move {
+            let res = test_cloud_connection(&origin).await;
+            let _ = tx.send(SettingsMsg::CloudTestDone(res));
+            repaint();
+        });
+    }
+
+    fn ask_cloud_confirm(&mut self, origin: String, s: &AppSettings) {
+        if self.cloud_confirm_saving || self.cloud_confirm_pending.is_some() {
+            return;
+        }
+        if s.cloud_enabled && origin == s.cloud_url {
+            return;
+        }
+        self.cloud_confirm_error = None;
+        self.cloud_confirm_pending = Some(CloudConfirmation {
+            origin,
+            previous: s.cloud_url.clone(),
+            was_enabled: s.cloud_enabled,
+        });
+    }
+
+    fn open_cloud_dialog(&mut self, mode: CloudDialogMode, url: String) {
+        self.cloud_dialog_mode = mode;
+        self.cloud_dialog_original = url.clone();
+        self.cloud_dialog_draft = url;
+        self.cloud_dialog_error = None;
+        self.cloud_dialog_saving = false;
+        self.cloud_dialog_open = true;
+    }
+
+    fn show_cloud_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        s: &AppSettings,
+        shared: &mut UiShared<'_>,
+    ) {
+        let pal = shared.palette;
+        let busy = self.cloud_testing || self.cloud_confirm_saving || self.cloud_dialog_saving;
+        let active_mode = active_cloud_mode(&s.cloud_url, &s.cloud_custom_modes);
+
+        section_card(ui, pal, |ui| {
+            settings_card_header(ui, pal, &t("settings.cloudTitle"), |ui| {
+                let (m_lbl, m_tag) = if active_mode == "direct" {
+                    (t("settings.cloudDirect"), TagColor::Purple)
+                } else {
+                    (t("settings.cloudRelay"), TagColor::Processing)
+                };
+                ant_tag(ui, pal, &m_lbl, m_tag);
+            });
+
+            // Enable switch
+            setting_row(ui, pal, &t("settings.cloudEnabled"), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    let mut v = s.cloud_enabled;
+                    let mut toggled = false;
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if ant_switch(ui, pal, &mut v).changed() {
+                            toggled = true;
+                        }
+                    });
+                    if toggled {
+                        if v {
+                            self.ask_cloud_confirm(s.cloud_url.clone(), s);
+                        } else {
+                            self.cloud_confirm_pending = None;
+                            self.save_patch(json!({ "cloudEnabled": false }), shared);
+                        }
+                    }
+                    ui.label(
+                        RichText::new(if active_mode == "direct" {
+                            t("settings.cloudDirectHint")
+                        } else {
+                            t("settings.cloudRelayHint")
+                        })
+                        .size(12.0)
+                        .color(pal.text_muted),
+                    );
+                });
+            });
+
+            // Cloud URL dropdown + Test button
+            setting_row(ui, pal, &t("settings.cloudUrl"), |ui| {
+                let mut select_origin: Option<String> = None;
+                let mut edit_url: Option<String> = None;
+                let mut delete_url: Option<String> = None;
+                let mut open_add = false;
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let sel_resp = ant_select_btn(
+                            ui,
+                            pal,
+                            &s.cloud_url,
+                            Some(300.0),
+                            BtnSize::Middle,
+                            None,
+                            false,
+                        );
+                        egui::Popup::menu(&sel_resp)
+                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                            .show(|ui| {
+                                ui.set_min_width(340.0);
+                                ui.label(
+                                    RichText::new(t("settings.cloudOfficial"))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                );
+                                ui.add_space(2.0);
+                                for &(preset_url, preset_mode) in CLOUD_PRESETS {
+                                    ui.horizontal(|ui| {
+                                        let is_sel = s.cloud_url == preset_url;
+                                        if ui
+                                            .selectable_label(is_sel, preset_url)
+                                            .clicked()
+                                        {
+                                            select_origin = Some(preset_url.to_string());
+                                            ui.close();
+                                        }
+                                        let (ml, mt) = if preset_mode == "direct" {
+                                            (t("settings.cloudDirect"), TagColor::Purple)
+                                        } else {
+                                            (t("settings.cloudRelay"), TagColor::Processing)
+                                        };
+                                        ant_tag(ui, pal, &ml, mt);
+                                    });
+                                }
+
+                                ui.add_space(6.0);
+                                subtle_divider(ui, pal);
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(t("settings.cloudCustom"))
+                                            .size(11.5)
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ant_button(
+                                                ui,
+                                                pal,
+                                                &t("common.add"),
+                                                BtnKind::Link,
+                                                BtnSize::Small,
+                                                Some(Icon::Plus),
+                                            )
+                                            .clicked()
+                                            {
+                                                open_add = true;
+                                                ui.close();
+                                            }
+                                        },
+                                    );
+                                });
+                                if s.cloud_custom_urls.is_empty() {
+                                    ui.label(
+                                        RichText::new(t("common.none"))
+                                            .size(12.0)
+                                            .color(pal.text_muted),
+                                    );
+                                } else {
+                                    for custom_url in &s.cloud_custom_urls {
+                                        let cmode =
+                                            active_cloud_mode(custom_url, &s.cloud_custom_modes);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let is_sel = s.cloud_url == *custom_url;
+                                            if ui
+                                                .selectable_label(is_sel, custom_url)
+                                                .clicked()
+                                            {
+                                                select_origin = Some(custom_url.clone());
+                                                ui.close();
+                                            }
+                                            let (ml, mt) = if cmode == "direct" {
+                                                (t("settings.cloudDirect"), TagColor::Purple)
+                                            } else {
+                                                (t("settings.cloudRelay"), TagColor::Processing)
+                                            };
+                                            ant_tag(ui, pal, &ml, mt);
+                                            if small_icon_btn(ui, pal, Icon::Edit, &t("common.edit"))
+                                                .clicked()
+                                            {
+                                                edit_url = Some(custom_url.clone());
+                                                ui.close();
+                                            }
+                                            if small_icon_btn(
+                                                ui,
+                                                pal,
+                                                Icon::Trash,
+                                                &t("common.delete"),
+                                            )
+                                            .clicked()
+                                            {
+                                                delete_url = Some(custom_url.clone());
+                                                ui.close();
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let test_lbl = if self.cloud_testing {
+                            t("settings.cloudTesting")
+                        } else {
+                            t("settings.cloudTest")
+                        };
+                        if ant_button(
+                            ui,
+                            pal,
+                            &test_lbl,
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(Icon::Activity),
+                        )
+                        .clicked()
+                        {
+                            self.start_cloud_test(s.cloud_url.clone());
+                        }
+                    });
+
+                    if ant_button(
+                        ui,
+                        pal,
+                        &t("common.add"),
+                        BtnKind::Default,
+                        BtnSize::Middle,
+                        Some(Icon::Plus),
+                    )
+                    .clicked()
+                    {
+                        open_add = true;
+                    }
+                });
+
+                if let Some(origin) = select_origin {
+                    self.ask_cloud_confirm(origin, s);
+                } else if open_add {
+                    self.open_cloud_dialog(CloudDialogMode::Add, String::new());
+                } else if let Some(u) = edit_url {
+                    self.open_cloud_dialog(CloudDialogMode::Edit, u);
+                } else if let Some(u) = delete_url {
+                    self.open_cloud_dialog(CloudDialogMode::Delete, u);
+                }
+
+                // Inline preset quick chips with mode badges
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    for &(preset_url, preset_mode) in CLOUD_PRESETS {
+                        let is_cur = s.cloud_url == preset_url;
+                        let mode_lbl = if preset_mode == "direct" {
+                            t("settings.cloudDirect")
+                        } else {
+                            t("settings.cloudRelay")
+                        };
+                        let chip_lbl = format!("{preset_url} · {mode_lbl}");
+                        if chip_toggle(ui, pal, &chip_lbl, is_cur).clicked() && !busy {
+                            self.ask_cloud_confirm(preset_url.to_string(), s);
+                        }
+                    }
+                });
+
+                // Inline test feedback
+                if let Some(ref fb) = self.cloud_test_feedback {
+                    ui.add_space(6.0);
+                    if fb.ok {
+                        let ms_s = fb.latency_ms.unwrap_or(0).to_string();
+                        let mode_lbl = if fb.mode.as_deref() == Some("direct") {
+                            t("settings.cloudDirect")
+                        } else {
+                            t("settings.cloudRelay")
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "✓ {} · {} [{mode_lbl}]",
+                                fb.origin,
+                                t_fmt("settings.cloudConnected", &[("ms", ms_s.as_str())])
+                            ))
+                            .size(12.0)
+                            .color(pal.success),
+                        );
+                    } else {
+                        let err = fb.error.as_deref().unwrap_or("");
+                        ui.label(
+                            RichText::new(format!("✕ {} · {err}", fb.origin))
+                                .size(12.0)
+                                .color(pal.danger),
+                        );
+                    }
+                }
+            });
+
+            let tip_purpose = t_fmt("settings.cloudPurpose", &[("guide", "")]);
+            let tip_hint = t("settings.cloudHint");
+            let tip_reconfirm = t("settings.cloudReconfirm");
+            let tip_privacy = t("settings.cloudPrivacy");
+            tips_box(
+                ui,
+                pal,
+                &[
+                    tip_purpose.as_str(),
+                    tip_hint.as_str(),
+                    tip_reconfirm.as_str(),
+                    tip_privacy.as_str(),
+                ],
+            );
+            ui.add_space(4.0);
+            if ant_button(
+                ui,
+                pal,
+                &t("settings.cloudGuide"),
+                BtnKind::Link,
+                BtnSize::Small,
+                Some(Icon::ExternalLink),
+            )
+            .clicked()
+            {
+                let _ = open::that_detached(CLOUD_GUIDE_URL);
+            }
         });
     }
 
@@ -1307,7 +1904,7 @@ impl SettingsViewState {
         };
 
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "内置浏览器", |_| {});
+            settings_card_header(ui, pal, &t("settings.browserTitle"), |_| {});
 
             setting_row(ui, pal, "浏览器地区", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1423,7 +2020,7 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "批量导入", |_| {});
+            settings_card_header(ui, pal, &t("settings.importTitle"), |_| {});
 
             setting_row(ui, pal, "并发数", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1471,7 +2068,7 @@ impl SettingsViewState {
     ) {
         let pal = shared.palette;
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "系统托盘", |_| {});
+            settings_card_header(ui, pal, &t("settings.trayTitle"), |_| {});
 
             setting_row(ui, pal, "启用系统托盘", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1548,7 +2145,7 @@ impl SettingsViewState {
         let data_dir_str = data_dir.to_string_lossy().into_owned();
 
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "数据管理", |_| {});
+            settings_card_header(ui, pal, &t("settings.dataTitle"), |_| {});
 
             setting_row(ui, pal, "数据目录", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1700,7 +2297,7 @@ impl SettingsViewState {
         let backup_dir_str = backup_dir.to_string_lossy().into_owned();
 
         section_card(ui, pal, |ui| {
-            settings_card_header(ui, pal, "备份计划", |_| {});
+            settings_card_header(ui, pal, &t("settings.backupTitle"), |_| {});
 
             setting_row(ui, pal, "备份计划", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -2247,6 +2844,330 @@ impl SettingsViewState {
                 repaint();
             });
         }
+
+        self.show_cloud_modals(ctx, pal);
+    }
+
+    fn show_cloud_modals(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let s = get_settings();
+
+        // Cloud consent confirmation modal
+        if let Some(pending) = self.cloud_confirm_pending.clone() {
+            let preset = cloud_mode(&pending.origin);
+            let is_direct = preset == "direct"
+                || (preset == "custom"
+                    && s.cloud_custom_modes
+                        .get(&pending.origin)
+                        .is_some_and(|m| m == "direct"));
+            let mut open = true;
+            let mut cancel_req = false;
+            let mut ok_req = false;
+
+            modal_window(
+                ctx,
+                "settings_cloud_confirm",
+                &t("settings.cloudConfirmTitle"),
+                540.0,
+                &mut open,
+                |ui| {
+                    ui.label(RichText::new(t("settings.cloudScope")).size(13.5));
+                    ui.add_space(10.0);
+                    Frame::new()
+                        .fill(pal.bg_block)
+                        .stroke(Stroke::new(1.0, pal.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.label(
+                                    strong(&pending.origin, 14.0)
+                                        .monospace()
+                                        .color(pal.text_primary),
+                                );
+                                let (ml, mt) = if is_direct {
+                                    (t("settings.cloudDirect"), TagColor::Purple)
+                                } else {
+                                    (t("settings.cloudRelay"), TagColor::Processing)
+                                };
+                                ant_tag(ui, pal, &ml, mt);
+                            });
+                        });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(if is_direct {
+                            t("settings.cloudDirectHint")
+                        } else {
+                            t("settings.cloudRelayHint")
+                        })
+                        .size(12.5)
+                        .color(pal.text_muted),
+                    );
+                    if let Some(ref err) = self.cloud_confirm_error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(err).size(12.5).color(pal.danger));
+                    }
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let ok_lbl = if self.cloud_confirm_saving {
+                                t("settings.cloudTesting")
+                            } else {
+                                t("settings.cloudAcknowledge")
+                            };
+                            if solid_danger_button(
+                                ui,
+                                pal,
+                                &ok_lbl,
+                                BtnSize::Middle,
+                                None,
+                                !self.cloud_confirm_saving,
+                            )
+                            .clicked()
+                            {
+                                ok_req = true;
+                            }
+                            ui.add_enabled_ui(!self.cloud_confirm_saving, |ui| {
+                                if ant_button(
+                                    ui,
+                                    pal,
+                                    &t("common.cancel"),
+                                    BtnKind::Default,
+                                    BtnSize::Middle,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    cancel_req = true;
+                                }
+                            });
+                        });
+                    });
+                },
+            );
+
+            if (!open || cancel_req) && !self.cloud_confirm_saving {
+                self.cloud_confirm_pending = None;
+                self.cloud_confirm_error = None;
+            } else if ok_req && !self.cloud_confirm_saving {
+                self.cloud_confirm_saving = true;
+                self.cloud_confirm_error = None;
+                let tx = self.tx.clone();
+                spawn(async move {
+                    let test_res = test_cloud_connection(&pending.origin).await;
+                    let res = if !test_res.ok {
+                        let detail = test_res.error.unwrap_or_default();
+                        Err(if detail.is_empty() {
+                            t("settings.cloudFailed")
+                        } else {
+                            format!("{}: {detail}", t("settings.cloudFailed"))
+                        })
+                    } else {
+                        let mode = test_res.mode.as_deref().unwrap_or("relay");
+                        confirm_cloud(&pending, mode)
+                    };
+                    let _ = tx.send(SettingsMsg::CloudConfirmDone(res));
+                    repaint();
+                });
+            }
+        }
+
+        // Custom Cloud URL Add / Edit / Delete modal
+        if self.cloud_dialog_open {
+            let deleting = matches!(self.cloud_dialog_mode, CloudDialogMode::Delete);
+            let editing = matches!(self.cloud_dialog_mode, CloudDialogMode::Edit);
+            let title = if deleting {
+                t("settings.cloudDelete")
+            } else if editing {
+                t("settings.cloudEdit")
+            } else {
+                t("settings.cloudAdd")
+            };
+
+            let norm_origin = normalize_cloud_origin(&self.cloud_dialog_draft);
+            let is_dup = norm_origin.as_ref().is_some_and(|o| {
+                o != &self.cloud_dialog_original
+                    && (CLOUD_PRESETS.iter().any(|(p, _)| *p == o.as_str())
+                        || s.cloud_custom_urls.contains(o))
+            });
+            let input_err: Option<String> = if self.cloud_dialog_draft.is_empty() {
+                None
+            } else if norm_origin.is_none() {
+                Some(t("settings.cloudInvalid"))
+            } else if is_dup {
+                Some(t("settings.cloudDuplicate"))
+            } else {
+                None
+            };
+            let can_submit = deleting
+                || (norm_origin.is_some()
+                    && norm_origin.as_deref() != Some(self.cloud_dialog_original.as_str())
+                    && input_err.is_none());
+
+            let mut open = self.cloud_dialog_open;
+            let mut cancel_req = false;
+            let mut save_req = false;
+
+            modal_window(ctx, "settings_cloud_url_dialog", &title, 500.0, &mut open, |ui| {
+                if deleting {
+                    ui.label(t_fmt(
+                        "settings.cloudDeleteConfirm",
+                        &[("url", self.cloud_dialog_original.as_str())],
+                    ));
+                    if self.cloud_dialog_original == s.cloud_url {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(t_fmt(
+                                "settings.cloudDeleteActive",
+                                &[("url", DEFAULT_CLOUD_URL)],
+                            ))
+                            .size(12.5)
+                            .color(pal.warning),
+                        );
+                    }
+                    if let Some(ref err) = self.cloud_dialog_error {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(err).size(12.5).color(pal.danger));
+                    }
+                } else {
+                    ui.label(strong(t("settings.cloudUrl"), 13.0));
+                    ui.add_space(6.0);
+                    let resp = ant_text_input(
+                        ui,
+                        pal,
+                        &mut self.cloud_dialog_draft,
+                        "https://relay.example.org",
+                        440.0,
+                    );
+                    if resp.changed() {
+                        self.cloud_dialog_error = None;
+                    }
+                    if resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && can_submit
+                        && !self.cloud_dialog_saving
+                    {
+                        save_req = true;
+                    }
+                    ui.add_space(6.0);
+                    if let Some(ref err) = input_err.as_ref().or(self.cloud_dialog_error.as_ref()) {
+                        ui.label(RichText::new(*err).size(12.0).color(pal.danger));
+                    } else {
+                        ui.label(
+                            RichText::new(if editing {
+                                t("settings.cloudEditHint")
+                            } else {
+                                t("settings.cloudAddHint")
+                            })
+                            .size(12.0)
+                            .color(pal.text_muted),
+                        );
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if deleting {
+                            if solid_danger_button(
+                                ui,
+                                pal,
+                                &t("common.delete"),
+                                BtnSize::Middle,
+                                None,
+                                !self.cloud_dialog_saving,
+                            )
+                            .clicked()
+                            {
+                                save_req = true;
+                            }
+                        } else {
+                            let ok_lbl = if self.cloud_dialog_saving {
+                                t("settings.cloudTesting")
+                            } else {
+                                t("common.save")
+                            };
+                            ui.add_enabled_ui(can_submit && !self.cloud_dialog_saving, |ui| {
+                                if ant_button(
+                                    ui,
+                                    pal,
+                                    &ok_lbl,
+                                    BtnKind::Primary,
+                                    BtnSize::Middle,
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    save_req = true;
+                                }
+                            });
+                        }
+                        ui.add_enabled_ui(!self.cloud_dialog_saving, |ui| {
+                            if ant_button(
+                                ui,
+                                pal,
+                                &t("common.cancel"),
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                cancel_req = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+            if (!open || cancel_req) && !self.cloud_dialog_saving {
+                self.cloud_dialog_open = false;
+                self.cloud_dialog_error = None;
+            } else if save_req && !self.cloud_dialog_saving {
+                if deleting {
+                    let target = self.cloud_dialog_original.clone();
+                    let updated = delete_custom_cloud_url(&target);
+                    self.cloud_dialog_open = false;
+                    let _ = self.tx.send(SettingsMsg::CloudUrlSaved {
+                        action: "delete",
+                        res: Ok((updated, "relay".to_string())),
+                    });
+                    repaint();
+                } else if let Some(origin) = norm_origin {
+                    self.cloud_dialog_saving = true;
+                    self.cloud_dialog_error = None;
+                    let replace = if editing {
+                        Some(self.cloud_dialog_original.clone())
+                    } else {
+                        None
+                    };
+                    let tx = self.tx.clone();
+                    spawn(async move {
+                        let probe = probe_cloud_mode(&origin).await;
+                        let res = if !probe.ok {
+                            let detail = probe.error.unwrap_or_default();
+                            Err(if detail.is_empty() {
+                                t("settings.cloudFailed")
+                            } else {
+                                format!("{}: {detail}", t("settings.cloudFailed"))
+                            })
+                        } else {
+                            let mode = probe.mode.unwrap_or_else(|| "relay".to_string());
+                            upsert_custom_cloud_url(&origin, &mode, replace.as_deref())
+                                .map(|updated| (updated, mode))
+                        };
+                        let _ = tx.send(SettingsMsg::CloudUrlSaved {
+                            action: if replace.is_some() { "edit" } else { "add" },
+                            res,
+                        });
+                        repaint();
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -2276,15 +3197,50 @@ fn subtle_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
     );
 }
 
+fn small_icon_btn(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    icon: Icon,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(4), pal.fill_hover);
+        }
+        let col = if resp.hovered() {
+            pal.primary
+        } else {
+            pal.text_muted
+        };
+        paint_icon(
+            ui.painter(),
+            Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+            icon,
+            col,
+        );
+    }
+    resp.on_hover_text(tooltip)
+}
+
 fn setting_row(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
     label: &str,
     add_contents: impl FnOnce(&mut egui::Ui),
 ) {
+    let label_w = if matches!(current_language(), "zh-CN" | "zh-TW" | "ja") {
+        130.0
+    } else {
+        200.0
+    };
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 12.0;
-        let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(130.0, 26.0), Sense::hover());
+        let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(label_w, 26.0), Sense::hover());
         if !label.is_empty() {
             let text = format!("{label}:");
             ui.painter().text(

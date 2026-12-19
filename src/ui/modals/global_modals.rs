@@ -5,6 +5,7 @@ use crate::accounts::scheduler::{
 use crate::events::{repaint, toast, AppEvent};
 use crate::export::export_to_xlsx;
 use crate::gateway::scheduler::{cancel_sync, scheduler_snapshot as key_scheduler_snapshot};
+use crate::i18n::{t, t_fmt, tr};
 use crate::runtime::spawn;
 use crate::store::{get_settings, set_settings};
 use crate::types::{
@@ -227,14 +228,14 @@ impl GlobalModalsState {
                     Err(e) => toast("error", e),
                 },
                 GlobalMsg::InstallError(e) => {
-                    toast("error", format!("安装失败：{e}"));
+                    toast("error", format!("{}: {e}", t("components.updateInstallFailed")));
                 }
                 GlobalMsg::ExportDone(res) => {
                     self.refresh_detail_exporting = false;
                     match res {
-                        Ok(true) => toast("success", "刷新结果已导出"),
+                        Ok(true) => toast("success", t("common.done")),
                         Ok(false) => {}
-                        Err(e) => toast("error", format!("导出失败：{e}")),
+                        Err(e) => toast("error", format!("{}: {e}", t("accountTasks.exportFailed"))),
                     }
                 }
             }
@@ -259,45 +260,69 @@ impl GlobalModalsState {
         let mut open = self.close_confirm_open;
         let mut choice: Option<&'static str> = None;
 
-        modal_window(ctx, "global_close_confirm", "关闭窗口", 420.0, &mut open, |ui| {
-            ui.label(RichText::new("关闭窗口后要如何处理？").size(14.0));
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("可以在「设置 - 系统托盘」里固定这个行为，不再每次询问。")
-                    .size(12.0)
-                    .color(pal.text_muted),
-            );
-            ui.add_space(10.0);
-            ui.checkbox(&mut self.close_remember, "记住我的选择（不再询问）");
-            ui.add_space(14.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ant_button(
-                        ui,
-                        pal,
-                        "最小化到托盘",
-                        BtnKind::Primary,
-                        BtnSize::Middle,
-                        None,
-                    )
-                    .clicked()
-                    {
-                        choice = Some("minimize");
-                    }
-                    if solid_danger_button(ui, pal, "退出程序", BtnSize::Middle, None, true)
+        modal_window(
+            ctx,
+            "global_close_confirm",
+            &t("app.closeTitle"),
+            420.0,
+            &mut open,
+            |ui| {
+                ui.label(RichText::new(t("app.closeMessage")).size(14.0));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(t("app.closeDetail"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(10.0);
+                ui.checkbox(
+                    &mut self.close_remember,
+                    tr("app.closeRemember", "记住我的选择（不再询问）"),
+                );
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ant_button(
+                            ui,
+                            pal,
+                            &t("app.closeMinimize"),
+                            BtnKind::Primary,
+                            BtnSize::Middle,
+                            None,
+                        )
                         .clicked()
-                    {
-                        choice = Some("quit");
-                    }
-                    if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
+                        {
+                            choice = Some("minimize");
+                        }
+                        if solid_danger_button(
+                            ui,
+                            pal,
+                            &t("app.closeQuit"),
+                            BtnSize::Middle,
+                            None,
+                            true,
+                        )
                         .clicked()
-                    {
-                        choice = Some("cancel");
-                    }
+                        {
+                            choice = Some("quit");
+                        }
+                        if ant_button(
+                            ui,
+                            pal,
+                            &t("app.closeCancel"),
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            choice = Some("cancel");
+                        }
+                    });
                 });
-            });
-        });
+            },
+        );
 
         if !open {
             self.close_confirm_open = false;
@@ -341,22 +366,36 @@ impl GlobalModalsState {
         modal_window(
             ctx,
             "global_quit_confirm",
-            "退出 Kiro Manager Lite",
+            &t("app.quitTitle"),
             420.0,
             &mut open,
             |ui| {
-                ui.label("退出后自动刷新与 IDE 主动续期都会停止，托盘图标也会一起关闭。");
+                ui.label(t("app.quitContent"));
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if solid_danger_button(ui, pal, "退出", BtnSize::Middle, None, true)
-                            .clicked()
+                        if solid_danger_button(
+                            ui,
+                            pal,
+                            &t("app.quitOk"),
+                            BtnSize::Middle,
+                            None,
+                            true,
+                        )
+                        .clicked()
                         {
                             quit_now = true;
                         }
-                        if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
-                            .clicked()
+                        if ant_button(
+                            ui,
+                            pal,
+                            &t("common.cancel"),
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
                         {
                             self.quit_confirm_open = false;
                         }
@@ -386,7 +425,7 @@ impl GlobalModalsState {
         modal_window(
             ctx,
             "global_update_available",
-            "发现新版本",
+            &t("components.updateTitle"),
             720.0,
             &mut open,
             |ui| {
@@ -395,25 +434,42 @@ impl GlobalModalsState {
                         ui.add_space(16.0);
                         ui.spinner();
                         ui.add_space(8.0);
-                        ui.label("正在检查更新…");
+                        ui.label(t("app.aboutChecking"));
                         ui.add_space(16.0);
                     });
                     return;
                 }
                 if let Some(ref err) = self.update_check_error {
-                    ui.label(RichText::new(format!("检查更新失败：{err}")).color(pal.danger));
+                    ui.label(
+                        RichText::new(format!("{}: {err}", t("app.aboutCheckFailed")))
+                            .color(pal.danger),
+                    );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        if ant_button(ui, pal, "重试", BtnKind::Primary, BtnSize::Middle, None)
-                            .clicked()
+                        if ant_button(
+                            ui,
+                            pal,
+                            &t("common.retry"),
+                            BtnKind::Primary,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
                         {
                             self.update_info = None;
                             self.update_check_error = None;
                             self.open_update();
                         }
-                        if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
-                            .clicked()
+                        if ant_button(
+                            ui,
+                            pal,
+                            &t("common.close"),
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
                         {
                             close_req = true;
                         }
@@ -430,19 +486,31 @@ impl GlobalModalsState {
                         let (ir, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
                         paint_icon(ui.painter(), ir, Icon::Check, pal.success);
                         ui.add_space(8.0);
-                        ui.label(strong("当前已是最新版本", 16.0).color(pal.text_primary));
+                        ui.label(
+                            strong(t("app.updateAlreadyLatest"), 16.0).color(pal.text_primary),
+                        );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!("当前版本 v{}", info.current))
-                                .size(13.0)
-                                .color(pal.text_muted),
+                            RichText::new(t_fmt(
+                                "app.aboutCurrentVersion",
+                                &[("version", info.current.as_str())],
+                            ))
+                            .size(13.0)
+                            .color(pal.text_muted),
                         );
                     });
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                &t("common.close"),
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
                             {
                                 close_req = true;
                             }
@@ -456,7 +524,9 @@ impl GlobalModalsState {
                     let (ir, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                     paint_icon(ui.painter(), ir, Icon::Sparkles, pal.primary);
                     ui.add_space(8.0);
-                    ui.label(strong("有新版本可以更新", 16.0).color(pal.text_primary));
+                    ui.label(
+                        strong(t("components.updateAvailable"), 16.0).color(pal.text_primary),
+                    );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let avail = ui.available_width();
@@ -471,11 +541,12 @@ impl GlobalModalsState {
                         version_chip(ui, &format!("v{}", info.latest), pal.primary, Color32::WHITE);
                     });
                     if !info.published_at.is_empty() {
+                        let pub_date: String = info.published_at.chars().take(10).collect();
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new(format!(
-                                "发布于 {}",
-                                info.published_at.chars().take(10).collect::<String>()
+                            RichText::new(t_fmt(
+                                "components.updatePublishedAt",
+                                &[("date", pub_date.as_str())],
                             ))
                             .size(12.0)
                             .color(pal.text_muted),
@@ -492,7 +563,11 @@ impl GlobalModalsState {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            ui.label(RichText::new("更新说明").size(12.0).color(pal.text_muted));
+                            ui.label(
+                                RichText::new(t("components.updateNotes"))
+                                    .size(12.0)
+                                    .color(pal.text_muted),
+                            );
                             ui.add_space(6.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("update_notes_scroll")
@@ -509,7 +584,7 @@ impl GlobalModalsState {
                     if ant_button(
                         ui,
                         pal,
-                        "在 GitHub 查看发布页",
+                        &t("components.updateGithubAria"),
                         BtnKind::Default,
                         BtnSize::Middle,
                         Some(Icon::ExternalLink),
@@ -523,7 +598,7 @@ impl GlobalModalsState {
                         if ant_button(
                             ui,
                             pal,
-                            "开始更新",
+                            &t("components.updateStart"),
                             BtnKind::Primary,
                             BtnSize::Middle,
                             Some(Icon::Download),
@@ -535,7 +610,7 @@ impl GlobalModalsState {
                         if ant_button(
                             ui,
                             pal,
-                            "稍后再说",
+                            &t("components.updateLater"),
                             BtnKind::Default,
                             BtnSize::Middle,
                             None,
@@ -587,13 +662,13 @@ impl GlobalModalsState {
         let p = self.update_progress.clone();
         let phase = p.phase.as_str();
         let phase_title = match phase {
-            "downloading" => "正在下载更新",
-            "verifying" => "正在校验安装包",
-            "ready" => "下载完成",
-            "installing" => "正在启动安装程序",
-            "error" => "更新失败",
-            "canceled" => "已取消更新",
-            _ => "准备更新",
+            "downloading" => t("components.updatePhaseDownloading"),
+            "verifying" => t("components.updatePhaseVerifying"),
+            "ready" => t("components.updatePhaseReady"),
+            "installing" => t("components.updatePhaseInstalling"),
+            "error" => t("components.updateFailed"),
+            "canceled" => t("app.updateCanceled"),
+            _ => t("components.updatePhasePreparing"),
         };
 
         let mut open = self.update_overlay_open;
@@ -605,7 +680,7 @@ impl GlobalModalsState {
         modal_window(
             ctx,
             "global_update_progress",
-            phase_title,
+            &phase_title,
             520.0,
             &mut open,
             |ui| {
@@ -636,9 +711,11 @@ impl GlobalModalsState {
                     let secs =
                         ((p.total.saturating_sub(p.received)) as f64 / p.speed).round() as u64;
                     if secs < 60 {
-                        format!("约 {secs} 秒")
+                        let s_str = secs.to_string();
+                        t_fmt("components.updateEtaSeconds", &[("n", s_str.as_str())])
                     } else {
-                        format!("约 {} 分钟", (secs + 59) / 60)
+                        let m_str = ((secs + 59) / 60).to_string();
+                        t_fmt("components.updateEtaMinutes", &[("n", m_str.as_str())])
                     }
                 } else {
                     "-".to_string()
@@ -647,7 +724,7 @@ impl GlobalModalsState {
                 let total_str = if p.total > 0 {
                     format_bytes(p.total)
                 } else {
-                    "获取中…".to_string()
+                    t("components.updateSizeLoading")
                 };
                 let speed_str = if phase == "downloading" && p.speed > 0.0 {
                     format!("{}/s", format_bytes(p.speed as u64))
@@ -656,10 +733,10 @@ impl GlobalModalsState {
                 };
                 let received_str = format_bytes(p.received);
                 ui.columns(4, |cols| {
-                    stat_cell(&mut cols[0], pal, "总大小", &total_str);
-                    stat_cell(&mut cols[1], pal, "已下载", &received_str);
-                    stat_cell(&mut cols[2], pal, "速度", &speed_str);
-                    stat_cell(&mut cols[3], pal, "剩余", &eta);
+                    stat_cell(&mut cols[0], pal, &t("components.updateTotalSize"), &total_str);
+                    stat_cell(&mut cols[1], pal, &t("components.updateReceived"), &received_str);
+                    stat_cell(&mut cols[2], pal, &t("components.updateSpeed"), &speed_str);
+                    stat_cell(&mut cols[3], pal, &t("components.updateRemaining"), &eta);
                 });
 
                 if let (Some(actual), Some(expected)) =
@@ -674,26 +751,44 @@ impl GlobalModalsState {
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(strong("SHA-256 校验", 12.0));
+                                ui.label(strong(t("components.updateHashCheck"), 12.0));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         if matched {
-                                            ant_tag(ui, pal, "一致", TagColor::Success);
+                                            ant_tag(
+                                                ui,
+                                                pal,
+                                                &t("components.updateHashMatched"),
+                                                TagColor::Success,
+                                            );
                                         } else {
-                                            ant_tag(ui, pal, "不一致", TagColor::Error);
+                                            ant_tag(
+                                                ui,
+                                                pal,
+                                                &t("components.updateHashMismatch"),
+                                                TagColor::Error,
+                                            );
                                         }
                                     },
                                 );
                             });
                             ui.add_space(6.0);
-                            hash_row(ui, pal, "GitHub", expected, pal.text_primary);
                             hash_row(
                                 ui,
                                 pal,
-                                "本地文件",
+                                "GitHub",
+                                expected,
+                                pal.text_primary,
+                                "components.updateGithubHashCopied",
+                            );
+                            hash_row(
+                                ui,
+                                pal,
+                                &t("components.updateLocalFile"),
                                 actual,
                                 if matched { pal.text_primary } else { pal.danger },
+                                "components.updateLocalHashCopied",
                             );
                         });
                 }
@@ -701,29 +796,30 @@ impl GlobalModalsState {
                 ui.add_space(12.0);
                 match phase {
                     "error" => {
-                        let err = p.error.as_deref().unwrap_or("更新失败");
+                        let fallback = t("components.updateFailed");
+                        let err = p.error.as_deref().unwrap_or(fallback.as_str());
                         ui.label(RichText::new(err).size(12.5).color(pal.danger));
                     }
                     "ready" => {
                         let hint = if cfg!(target_os = "macos") {
-                            "点击「安装并重启」后本应用会先退出，再打开系统安装器；按向导装完关闭安装器，应用会自动重新打开。"
+                            t("components.updateInstallHintMac")
                         } else if cfg!(target_os = "windows") {
-                            "点击「安装并重启」后本应用会先退出，再打开安装向导；装完在最后一页勾选运行即可。"
+                            t("components.updateInstallHintWindows")
                         } else {
-                            "点击「安装并重启」后本应用会先退出，用新版本替换当前的 AppImage 并自动重新启动。"
+                            t("components.updateInstallHintLinux")
                         };
                         ui.label(RichText::new(hint).size(12.5).color(pal.text_muted));
                     }
                     "installing" => {
                         ui.label(
-                            RichText::new("本应用正在退出，请稍候…")
+                            RichText::new(t("components.updateQuitting"))
                                 .size(12.5)
                                 .color(pal.text_muted),
                         );
                     }
                     "verifying" => {
                         ui.label(
-                            RichText::new("正在核对安装包的 sha256，确保文件完整、未被篡改。")
+                            RichText::new(t("components.updateVerifyingHint"))
                                 .size(12.5)
                                 .color(pal.text_muted),
                         );
@@ -736,13 +832,27 @@ impl GlobalModalsState {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if phase == "error" {
-                            if ant_button(ui, pal, "重试", BtnKind::Primary, BtnSize::Middle, None)
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                &t("common.retry"),
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
                             {
                                 retry_req = true;
                             }
-                            if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                &t("common.close"),
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
                             {
                                 close_req = true;
                             }
@@ -750,7 +860,7 @@ impl GlobalModalsState {
                                 if ant_button(
                                     ui,
                                     pal,
-                                    "手动下载",
+                                    &t("components.updateManualDownload"),
                                     BtnKind::Default,
                                     BtnSize::Middle,
                                     Some(Icon::ExternalLink),
@@ -764,7 +874,7 @@ impl GlobalModalsState {
                             if ant_button(
                                 ui,
                                 pal,
-                                "安装并重启",
+                                &t("components.updateInstall"),
                                 BtnKind::Primary,
                                 BtnSize::Middle,
                                 None,
@@ -776,7 +886,7 @@ impl GlobalModalsState {
                             if ant_button(
                                 ui,
                                 pal,
-                                "取消更新",
+                                &t("components.updateCancel"),
                                 BtnKind::Default,
                                 BtnSize::Middle,
                                 None,
@@ -789,7 +899,7 @@ impl GlobalModalsState {
                             if ant_button(
                                 ui,
                                 pal,
-                                "取消更新",
+                                &t("components.updateCancel"),
                                 BtnKind::Danger,
                                 BtnSize::Middle,
                                 None,
@@ -838,11 +948,15 @@ impl GlobalModalsState {
         }
         let pal = shared.palette;
         let is_key = self.refresh_logs_scope == "apikey";
-        let subtitle = if is_key {
-            "保留最近 30 次 API Key 刷新任务"
+        let scope_name = if is_key {
+            t("accountTasks.taskScopeApiKey")
         } else {
-            "保留最近 30 次账号刷新任务"
+            t("accountTasks.taskScopeAccount")
         };
+        let subtitle = t_fmt(
+            "accountTasks.taskLogSubtitle",
+            &[("name", scope_name.as_str())],
+        );
 
         let logs: Vec<RefreshTaskLog> = self
             .refresh_logs_cache
@@ -866,24 +980,28 @@ impl GlobalModalsState {
         modal_window(
             ctx,
             "global_refresh_logs",
-            "任务管理",
+            &t("accountTasks.taskLogTitle"),
             880.0,
             &mut open,
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if chip_toggle(ui, pal, "账号刷新", !is_key).clicked() {
+                    if chip_toggle(ui, pal, &t("settings.accountRefreshTitle"), !is_key).clicked() {
                         self.refresh_logs_scope = "account".to_string();
                         self.refresh_logs_clear_confirm = false;
                     }
-                    if chip_toggle(ui, pal, "API Key 刷新", is_key).clicked() {
+                    if chip_toggle(ui, pal, &t("settings.apiKeyRefreshTitle"), is_key).clicked() {
                         self.refresh_logs_scope = "apikey".to_string();
                         self.refresh_logs_clear_confirm = false;
                     }
+                    let log_count = logs.len().to_string();
                     ui.label(
-                        RichText::new(format!("{subtitle} · 共 {} 条", logs.len()))
-                            .size(12.0)
-                            .color(pal.text_muted),
+                        RichText::new(format!(
+                            "{subtitle} · {}",
+                            t_fmt("accountTasks.taskLogTotal", &[("count", log_count.as_str())])
+                        ))
+                        .size(12.0)
+                        .color(pal.text_muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
@@ -891,7 +1009,7 @@ impl GlobalModalsState {
                             if solid_danger_button(
                                 ui,
                                 pal,
-                                "确认清空",
+                                &t("common.confirm"),
                                 BtnSize::Small,
                                 None,
                                 true,
@@ -901,10 +1019,24 @@ impl GlobalModalsState {
                                 let count = clear_refresh_task_logs(Some(&self.refresh_logs_scope));
                                 self.refresh_logs_cache = get_refresh_task_logs();
                                 self.refresh_logs_clear_confirm = false;
-                                toast("success", format!("已清空 {count} 条任务日志"));
+                                let c_str = count.to_string();
+                                toast(
+                                    "success",
+                                    t_fmt(
+                                        "accountTasks.clearedTaskLogs",
+                                        &[("count", c_str.as_str())],
+                                    ),
+                                );
                             }
-                            if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Small, None)
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                &t("common.cancel"),
+                                BtnKind::Default,
+                                BtnSize::Small,
+                                None,
+                            )
+                            .clicked()
                             {
                                 self.refresh_logs_clear_confirm = false;
                             }
@@ -913,7 +1045,7 @@ impl GlobalModalsState {
                                 if ant_button(
                                     ui,
                                     pal,
-                                    "清空",
+                                    &t("common.clear"),
                                     BtnKind::Danger,
                                     BtnSize::Small,
                                     Some(Icon::Trash),
@@ -928,7 +1060,7 @@ impl GlobalModalsState {
                         if ant_button(
                             ui,
                             pal,
-                            "刷新",
+                            &t("common.refresh"),
                             BtnKind::Default,
                             BtnSize::Small,
                             Some(Icon::Refresh),
@@ -958,7 +1090,7 @@ impl GlobalModalsState {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(40.0);
                                 ui.label(
-                                    RichText::new("暂无刷新任务记录")
+                                    RichText::new(t("common.none"))
                                         .size(13.0)
                                         .color(pal.text_muted),
                                 );
@@ -987,12 +1119,26 @@ impl GlobalModalsState {
                                         );
                                         ui.label(strong(kind_label(&log.kind), 12.5));
                                         if log.trigger == "auto" {
-                                            ant_tag(ui, pal, "自动", TagColor::Processing);
+                                            ant_tag(
+                                                ui,
+                                                pal,
+                                                &t("accountTasks.triggerAuto"),
+                                                TagColor::Processing,
+                                            );
                                         } else {
-                                            ant_tag(ui, pal, "手动", TagColor::Purple);
+                                            ant_tag(
+                                                ui,
+                                                pal,
+                                                &t("accountTasks.triggerManual"),
+                                                TagColor::Purple,
+                                            );
                                         }
 
-                                        let unit = if is_key { "Key" } else { "账号" };
+                                        let unit = if is_key {
+                                            "Key".to_string()
+                                        } else {
+                                            t("accountTasks.nounAccount")
+                                        };
                                         ui.label(
                                             RichText::new(format!("{} {unit}", log.total))
                                                 .size(12.0),
@@ -1001,8 +1147,10 @@ impl GlobalModalsState {
                                         if !is_key && (log.kind == "key" || log.kind == "both") {
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "密钥 {}/{}",
-                                                    log.key_count.ok, log.key_count.fail
+                                                    "{} {}/{}",
+                                                    t("settings.skipExhaustedKey"),
+                                                    log.key_count.ok,
+                                                    log.key_count.fail
                                                 ))
                                                 .size(12.0),
                                             );
@@ -1013,8 +1161,10 @@ impl GlobalModalsState {
                                         {
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "用量 {}/{}",
-                                                    log.usage_count.ok, log.usage_count.fail
+                                                    "{} {}/{}",
+                                                    t("settings.skipExhaustedCredits"),
+                                                    log.usage_count.ok,
+                                                    log.usage_count.fail
                                                 ))
                                                 .size(12.0),
                                             );
@@ -1029,14 +1179,21 @@ impl GlobalModalsState {
                                         let (st_text, st_tag) = match log.status.as_str() {
                                             "running" => (
                                                 format!(
-                                                    "进行中 {}/{}",
+                                                    "{} {}/{}",
+                                                    t("accountTasks.statusRunning"),
                                                     log.success + log.failed,
                                                     log.total
                                                 ),
                                                 TagColor::Processing,
                                             ),
-                                            "done" => ("已完成".to_string(), TagColor::Success),
-                                            _ => ("已中止".to_string(), TagColor::Warning),
+                                            "done" => (
+                                                t("accountTasks.statusDone"),
+                                                TagColor::Success,
+                                            ),
+                                            _ => (
+                                                t("accountTasks.statusAborted"),
+                                                TagColor::Warning,
+                                            ),
                                         };
                                         ant_tag(ui, pal, &st_text, st_tag);
 
@@ -1047,7 +1204,7 @@ impl GlobalModalsState {
                                                 if ant_button(
                                                     ui,
                                                     pal,
-                                                    "查看",
+                                                    &t("common.view"),
                                                     BtnKind::Link,
                                                     BtnSize::Small,
                                                     None,
@@ -1074,9 +1231,11 @@ impl GlobalModalsState {
                                                     if can_abort {
                                                         if aborting {
                                                             ui.label(
-                                                                RichText::new("正在终止…")
-                                                                    .size(12.0)
-                                                                    .color(pal.text_muted),
+                                                                RichText::new(t(
+                                                                    "accountTasks.aborting",
+                                                                ))
+                                                                .size(12.0)
+                                                                .color(pal.text_muted),
                                                             );
                                                         } else if self
                                                             .refresh_logs_abort_confirm_id
@@ -1086,7 +1245,7 @@ impl GlobalModalsState {
                                                             if solid_danger_button(
                                                                 ui,
                                                                 pal,
-                                                                "确认终止",
+                                                                &t("accountTasks.abortOk"),
                                                                 BtnSize::Small,
                                                                 None,
                                                                 true,
@@ -1104,13 +1263,13 @@ impl GlobalModalsState {
                                                                     None;
                                                                 toast(
                                                                     "info",
-                                                                    "已请求终止，等手上的请求返回后停止",
+                                                                    t("accountTasks.abortRequested"),
                                                                 );
                                                             }
                                                             if ant_button(
                                                                 ui,
                                                                 pal,
-                                                                "取消",
+                                                                &t("common.cancel"),
                                                                 BtnKind::Default,
                                                                 BtnSize::Small,
                                                                 None,
@@ -1123,7 +1282,7 @@ impl GlobalModalsState {
                                                         } else if ant_button(
                                                             ui,
                                                             pal,
-                                                            "中止",
+                                                            &t("accountTasks.abort"),
                                                             BtnKind::Danger,
                                                             BtnSize::Small,
                                                             None,
@@ -1192,12 +1351,13 @@ impl GlobalModalsState {
             .collect();
 
         let title = format!(
-            "刷新结果 · {} · {} · {}",
+            "{} · {} · {} · {}",
+            t("accountTasks.refreshResultTitle"),
             kind_label(&log.kind),
             if log.trigger == "auto" {
-                "自动"
+                t("accountTasks.triggerAuto")
             } else {
-                "手动"
+                t("accountTasks.triggerManual")
             },
             format_full_datetime(Some(log.started_at))
         );
@@ -1217,13 +1377,13 @@ impl GlobalModalsState {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.add(
                         egui::TextEdit::singleline(&mut self.refresh_detail_search)
-                            .hint_text("搜索邮箱")
+                            .hint_text(t("accountTasks.searchEmail"))
                             .desired_width(190.0),
                     );
                     if chip_toggle(
                         ui,
                         pal,
-                        &format!("全部 {total_items}"),
+                        &format!("{} {total_items}", t("common.all")),
                         self.refresh_detail_filter == "all",
                     )
                     .clicked()
@@ -1233,7 +1393,7 @@ impl GlobalModalsState {
                     if chip_toggle(
                         ui,
                         pal,
-                        &format!("成功 {ok_count}"),
+                        &format!("{} {ok_count}", t("common.success")),
                         self.refresh_detail_filter == "ok",
                     )
                     .clicked()
@@ -1243,7 +1403,7 @@ impl GlobalModalsState {
                     if chip_toggle(
                         ui,
                         pal,
-                        &format!("失败 {fail_count}"),
+                        &format!("{} {fail_count}", t("common.failed")),
                         self.refresh_detail_filter == "fail",
                     )
                     .clicked()
@@ -1252,15 +1412,19 @@ impl GlobalModalsState {
                     }
 
                     let (st_txt, st_tag) = match log.status.as_str() {
-                        "running" => ("进行中", TagColor::Processing),
-                        "done" => ("已完成", TagColor::Success),
-                        _ => ("已中止", TagColor::Warning),
+                        "running" => (t("accountTasks.statusRunning"), TagColor::Processing),
+                        "done" => (t("accountTasks.statusDone"), TagColor::Success),
+                        _ => (t("accountTasks.statusAborted"), TagColor::Warning),
                     };
-                    ant_tag(ui, pal, st_txt, st_tag);
+                    ant_tag(ui, pal, &st_txt, st_tag);
+                    let total_s = log.total.to_string();
                     ui.label(
-                        RichText::new(format!("计划 {} 个", log.total))
-                            .size(12.0)
-                            .color(pal.text_muted),
+                        RichText::new(t_fmt(
+                            "accountTasks.plannedCount",
+                            &[("count", total_s.as_str())],
+                        ))
+                        .size(12.0)
+                        .color(pal.text_muted),
                     );
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1268,10 +1432,10 @@ impl GlobalModalsState {
                             if ant_button(
                                 ui,
                                 pal,
-                                if self.refresh_detail_exporting {
-                                    "导出中…"
+                                &if self.refresh_detail_exporting {
+                                    t("common.loading")
                                 } else {
-                                    "导出 Excel"
+                                    t("common.export")
                                 },
                                 BtnKind::Default,
                                 BtnSize::Small,
@@ -1281,13 +1445,13 @@ impl GlobalModalsState {
                             {
                                 let mut columns = vec![
                                     XlsxColumn {
-                                        title: "时间".to_string(),
+                                        title: t("accountTasks.time"),
                                         width: Some(21.0),
                                         format: Some("datetime".to_string()),
                                         decimals: None,
                                     },
                                     XlsxColumn {
-                                        title: "邮箱".to_string(),
+                                        title: t("common.email"),
                                         width: Some(36.0),
                                         format: None,
                                         decimals: None,
@@ -1295,13 +1459,13 @@ impl GlobalModalsState {
                                 ];
                                 if has_key_step {
                                     columns.push(XlsxColumn {
-                                        title: "密钥刷新".to_string(),
+                                        title: t("accountTasks.keyStep"),
                                         width: Some(10.0),
                                         format: None,
                                         decimals: None,
                                     });
                                     columns.push(XlsxColumn {
-                                        title: "密钥刷新失败原因".to_string(),
+                                        title: t("accountTasks.keyStepFailReason"),
                                         width: Some(60.0),
                                         format: None,
                                         decimals: None,
@@ -1309,13 +1473,13 @@ impl GlobalModalsState {
                                 }
                                 if has_usage_step {
                                     columns.push(XlsxColumn {
-                                        title: "用量积分刷新".to_string(),
+                                        title: t("accountTasks.usageStep"),
                                         width: Some(12.0),
                                         format: None,
                                         decimals: None,
                                     });
                                     columns.push(XlsxColumn {
-                                        title: "用量积分刷新失败原因".to_string(),
+                                        title: t("accountTasks.usageStepFailReason"),
                                         width: Some(60.0),
                                         format: None,
                                         decimals: None,
@@ -1352,7 +1516,7 @@ impl GlobalModalsState {
                                     })
                                     .collect();
                                 let sheet = XlsxSheet {
-                                    name: "刷新结果".to_string(),
+                                    name: t("accountTasks.refreshResultTitle"),
                                     columns,
                                     rows,
                                 };
@@ -1384,7 +1548,7 @@ impl GlobalModalsState {
                         if filtered.is_empty() {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(36.0);
-                                ui.label(RichText::new("暂无匹配结果").color(pal.text_muted));
+                                ui.label(RichText::new(t("common.none")).color(pal.text_muted));
                                 ui.add_space(36.0);
                             });
                             return;
@@ -1411,9 +1575,12 @@ impl GlobalModalsState {
 
                                         if has_key_step {
                                             ui.label(
-                                                RichText::new("密钥:")
-                                                    .size(12.0)
-                                                    .color(pal.text_muted),
+                                                RichText::new(format!(
+                                                    "{}:",
+                                                    t("settings.skipExhaustedKey")
+                                                ))
+                                                .size(12.0)
+                                                .color(pal.text_muted),
                                             );
                                             render_step_cell(
                                                 ui,
@@ -1425,9 +1592,12 @@ impl GlobalModalsState {
                                         }
                                         if has_usage_step {
                                             ui.label(
-                                                RichText::new("用量:")
-                                                    .size(12.0)
-                                                    .color(pal.text_muted),
+                                                RichText::new(format!(
+                                                    "{}:",
+                                                    t("settings.skipExhaustedCredits")
+                                                ))
+                                                .size(12.0)
+                                                .color(pal.text_muted),
                                             );
                                             render_step_cell(
                                                 ui,
@@ -1470,7 +1640,7 @@ impl GlobalModalsState {
             modal_window(
                 ctx,
                 "global_refresh_error_detail",
-                &format!("失败详情 · {who}"),
+                &format!("{} · {who}", t("common.details")),
                 580.0,
                 &mut err_open,
                 |ui| {
@@ -1492,7 +1662,7 @@ impl GlobalModalsState {
                             if ant_button(
                                 ui,
                                 pal,
-                                "复制错误",
+                                &t("common.copy"),
                                 BtnKind::Primary,
                                 BtnSize::Middle,
                                 Some(Icon::Copy),
@@ -1500,12 +1670,19 @@ impl GlobalModalsState {
                             .clicked()
                             {
                                 match copy_to_clipboard(&err_text) {
-                                    Ok(()) => toast("success", "已复制错误信息"),
+                                    Ok(()) => toast("success", t("common.copied")),
                                     Err(e) => toast("error", e),
                                 }
                             }
-                            if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                &t("common.close"),
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
                             {
                                 self.refresh_detail_error_view = None;
                             }
@@ -1579,11 +1756,12 @@ fn hash_row(
     label: &str,
     hash: &str,
     color: Color32,
+    copied_key: &'static str,
 ) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.add_sized(
-            [52.0, 18.0],
+            [64.0, 18.0],
             egui::Label::new(RichText::new(label).size(12.0).color(pal.text_muted)),
         );
         let resp = ui
@@ -1591,13 +1769,13 @@ fn hash_row(
                 egui::Button::new(RichText::new(hash).monospace().size(11.5).color(color))
                     .frame(false),
             )
-            .on_hover_text("点击复制 SHA-256");
+            .on_hover_text(t("accountTasks.clickToCopy"));
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if resp.clicked() {
             match copy_to_clipboard(hash) {
-                Ok(()) => toast("success", format!("{label} SHA-256 已复制")),
+                Ok(()) => toast("success", t(copied_key)),
                 Err(e) => toast("error", e),
             }
         }
@@ -1613,13 +1791,13 @@ fn strip_download_section(notes: &str) -> String {
     notes.trim().to_string()
 }
 
-fn kind_label(kind: &str) -> &'static str {
+fn kind_label(kind: &str) -> String {
     match kind {
-        "key" => "刷新密钥",
-        "usage" => "刷新用量与积分",
-        "both" => "刷新密钥与用量积分",
-        "apikey" => "刷新 API Key 用量与积分",
-        _ => "刷新任务",
+        "key" => t("accountTasks.kindKey"),
+        "usage" => t("accountTasks.kindUsage"),
+        "both" => t("accountTasks.kindBoth"),
+        "apikey" => t("accountTasks.kindApiKey"),
+        _ => t("accountTasks.taskLogTitle"),
     }
 }
 
@@ -1636,19 +1814,30 @@ fn duration_label(log: &RefreshTaskLog) -> String {
     };
     let secs = ((e - log.started_at) / 1000).max(0);
     if secs < 60 {
-        format!("{secs} 秒")
+        let s = secs.to_string();
+        t_fmt("accountTasks.durationSeconds", &[("seconds", s.as_str())])
     } else if secs < 3600 {
-        format!("{} 分 {} 秒", secs / 60, secs % 60)
+        let m = (secs / 60).to_string();
+        let s = (secs % 60).to_string();
+        t_fmt(
+            "accountTasks.durationMinutes",
+            &[("minutes", m.as_str()), ("seconds", s.as_str())],
+        )
     } else {
-        format!("{} 小时 {} 分", secs / 3600, (secs % 3600) / 60)
+        let h = (secs / 3600).to_string();
+        let m = ((secs % 3600) / 60).to_string();
+        t_fmt(
+            "accountTasks.durationHours",
+            &[("hours", h.as_str()), ("minutes", m.as_str())],
+        )
     }
 }
 
 fn step_status_text(step: Option<&RefreshStepResult>) -> String {
     match step {
         None => "-".to_string(),
-        Some(s) if s.ok => "成功".to_string(),
-        Some(_) => "失败".to_string(),
+        Some(s) if s.ok => t("common.success"),
+        Some(_) => t("common.failed"),
     }
 }
 
@@ -1688,9 +1877,14 @@ fn render_step_cell(
         return;
     };
     if s.ok {
-        ui.label(RichText::new("成功").size(12.0).color(pal.success));
+        ui.label(
+            RichText::new(t("common.success"))
+                .size(12.0)
+                .color(pal.success),
+        );
     } else {
-        let err = s.error.as_deref().unwrap_or("失败");
+        let fallback = t("common.failed");
+        let err = s.error.as_deref().unwrap_or(fallback.as_str());
         let preview: String = err.chars().take(48).collect();
         let preview = if err.chars().count() > 48 {
             format!("{preview}…")
@@ -1702,7 +1896,7 @@ fn render_step_cell(
                 egui::Button::new(RichText::new(preview).size(12.0).color(pal.danger))
                     .frame(false),
             )
-            .on_hover_text(format!("{err}\n（点击查看完整内容）"))
+            .on_hover_text(format!("{err}\n({})", t("accountTasks.clickToViewFull")))
             .clicked()
         {
             *clicked_err = Some((who.to_string(), err.to_string()));

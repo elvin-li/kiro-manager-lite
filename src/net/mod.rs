@@ -1,22 +1,37 @@
+pub mod cloud;
+pub mod direct_channel;
+pub mod direct_renewal;
 pub mod event_stream;
 pub mod outbound_log;
 
 use crate::logging::log;
 use crate::net::outbound_log::record_outbound;
+use crate::store::normalize_cloud_origin;
 use reqwest::{Client, Proxy};
 use serde::de::DeserializeOwned;
 use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 const DEFAULT_KEEP_ALIVE_SECS: u64 = 60;
+
+#[derive(Debug, Clone)]
+pub struct CloudConfigSnapshot {
+    pub enabled: bool,
+    pub url: String,
+    pub custom_modes: HashMap<String, String>,
+}
 
 struct NetState {
     keep_alive_secs: u64,
     proxy_enabled: bool,
     proxy_url: String,
     proxy_configured_once: bool,
+    cloud_enabled: bool,
+    cloud_url: String,
+    cloud_custom_modes: HashMap<String, String>,
     client: Client,
 }
 
@@ -90,6 +105,9 @@ fn net_state() -> &'static RwLock<NetState> {
             proxy_enabled: false,
             proxy_url: String::new(),
             proxy_configured_once: false,
+            cloud_enabled: false,
+            cloud_url: String::new(),
+            cloud_custom_modes: HashMap::new(),
             client: build_client(DEFAULT_KEEP_ALIVE_SECS, false, ""),
         })
     })
@@ -97,6 +115,11 @@ fn net_state() -> &'static RwLock<NetState> {
 
 pub fn client() -> Client {
     net_state().read().unwrap().client.clone()
+}
+
+pub fn current_proxy_url() -> Option<String> {
+    let g = net_state().read().unwrap();
+    effective_proxy_url(g.proxy_enabled, &g.proxy_url)
 }
 
 pub fn set_keep_alive(seconds: u64) {
@@ -131,6 +154,65 @@ pub fn set_proxy_config(enabled: bool, url: &str) {
     }
 }
 
+pub fn set_cloud_config(enabled: bool, url: &str, custom_modes: &HashMap<String, String>) {
+    let normalized = if enabled {
+        normalize_cloud_origin(url)
+    } else {
+        None
+    };
+    let (next_enabled, next_url) = match normalized {
+        Some(origin) => (true, origin),
+        None => (false, String::new()),
+    };
+    let mut g = net_state().write().unwrap();
+    if g.cloud_enabled == next_enabled
+        && g.cloud_url == next_url
+        && g.cloud_custom_modes == *custom_modes
+    {
+        return;
+    }
+    g.cloud_enabled = next_enabled;
+    g.cloud_url = next_url.clone();
+    g.cloud_custom_modes = custom_modes.clone();
+    if next_enabled {
+        log("info", &format!("[Net] cloud enabled → {next_url}"));
+    } else {
+        log("info", "[Net] cloud disabled");
+    }
+}
+
+pub fn cloud_config_snapshot() -> CloudConfigSnapshot {
+    let g = net_state().read().unwrap();
+    CloudConfigSnapshot {
+        enabled: g.cloud_enabled,
+        url: g.cloud_url.clone(),
+        custom_modes: g.cloud_custom_modes.clone(),
+    }
+}
+
+pub fn direct_renewal_active() -> bool {
+    let snap = cloud_config_snapshot();
+    snap.enabled
+        && !snap.url.is_empty()
+        && cloud::active_cloud_mode(&snap.url, &snap.custom_modes) == "direct"
+}
+
+fn should_route_via_cloud(snap: &CloudConfigSnapshot, url: &str) -> bool {
+    if !snap.enabled || snap.url.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || matches!(parsed.port(), Some(p) if p != 443) {
+        return false;
+    }
+    parsed
+        .host_str()
+        .and_then(cloud::cloud_route)
+        .is_some()
+}
+
 #[derive(Debug, Clone)]
 pub struct HttpResponseData {
     pub ok: bool,
@@ -159,6 +241,25 @@ pub async fn http_request(
     timeout_ms: Option<u64>,
 ) -> Result<HttpResponseData, String> {
     record_outbound(url);
+    let snap = cloud_config_snapshot();
+    if should_route_via_cloud(&snap, url) {
+        let owned_headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        return cloud::perform_cloud_http(
+            &snap.url,
+            &snap.custom_modes,
+            url,
+            method,
+            &owned_headers,
+            body,
+            timeout_ms.unwrap_or(30_000),
+            None,
+        )
+        .await;
+    }
+
     let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
     let mut req = client()
         .request(m, url)
@@ -204,6 +305,26 @@ pub async fn http_stream(
     cancel: Option<CancellationToken>,
 ) -> Result<reqwest::Response, String> {
     record_outbound(url);
+    let snap = cloud_config_snapshot();
+    if should_route_via_cloud(&snap, url) {
+        let owned_headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        return cloud::perform_cloud_http_stream(
+            &snap.url,
+            &snap.custom_modes,
+            url,
+            method,
+            &owned_headers,
+            body,
+            connect_timeout_ms,
+            cancel,
+            None,
+        )
+        .await;
+    }
+
     let m = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
     let mut req = client().request(m, url);
     for (k, v) in headers {

@@ -57,6 +57,18 @@ const MONO_FONT_CANDIDATES: &[(&str, u32)] = &[
     ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0),
 ];
 
+const EXTRA_CJK_FALLBACK_CANDIDATES: &[(&str, u32)] = &[
+    // macOS：繁中/日文/韩文后备字库（零拷贝 mmap，排在 zh-CN 后不影响简中观感）
+    ("/System/Library/Fonts/STHeiti Light.ttc", 0),
+    ("/System/Library/Fonts/AppleSDGothicNeo.ttc", 0),
+    // Windows：韩文/日文后备
+    (r"C:\Windows\Fonts\malgun.ttf", 0),
+    (r"C:\Windows\Fonts\msgothic.ttc", 0),
+    // Linux：Noto CJK KR/JP/TC
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1),
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+];
+
 fn try_mmap_font(
     cache: &mut HashMap<&'static str, egui::epaint::text::Blob>,
     path_str: &'static str,
@@ -185,6 +197,27 @@ pub fn setup_fonts(ctx: &egui::Context) {
             "info",
             &format!("[UI] Loaded zero-copy mmap Mono font: {used_path}"),
         );
+    }
+
+    // 多语言后备字库（繁中 / 日语 / 韩语），零拷贝 mmap，不改变简中主字体
+    for (idx, &(candidate, face_idx)) in EXTRA_CJK_FALLBACK_CANDIDATES.iter().enumerate() {
+        if let Some((font_data, used_path)) = try_mmap_font(&mut blob_cache, candidate, face_idx) {
+            let key = format!("system_cjk_extra_{idx}");
+            fonts.font_data.insert(key.clone(), Arc::new(font_data));
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                family.push(key.clone());
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Name("bold".into())) {
+                family.push(key.clone());
+            }
+            if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                family.push(key);
+            }
+            log(
+                "info",
+                &format!("[UI] Loaded zero-copy mmap i18n fallback font: {used_path}"),
+            );
+        }
     }
 
     ctx.set_fonts(fonts);

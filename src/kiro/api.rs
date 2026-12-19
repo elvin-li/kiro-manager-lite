@@ -219,6 +219,7 @@ async fn cbor_request<T: serde::de::DeserializeOwned>(
     body: &Value,
     access_token: &str,
     idp: &str,
+    extra_headers: &[(&str, &str)],
 ) -> Result<T, String> {
     let encoded = encode_cbor(body)?;
     let url = format!("{KIRO_PORTAL_BASE}/{operation}");
@@ -237,6 +238,7 @@ async fn cbor_request<T: serde::de::DeserializeOwned>(
         ("cookie", cookie_header.as_str()),
     ];
     headers.extend_from_slice(AWS_SINGLE_ATTEMPT_HEADERS);
+    headers.extend_from_slice(extra_headers);
 
     let res = http_request(&url, "POST", &headers, Some(encoded), None).await?;
     log(
@@ -281,7 +283,7 @@ pub struct UserInfoResponse {
 
 pub async fn get_user_info(access_token: &str, idp: &str) -> Result<UserInfoResponse, String> {
     let body = serde_json::json!({ "origin": "KIRO_IDE" });
-    cbor_request("GetUserInfo", &body, access_token, idp).await
+    cbor_request("GetUserInfo", &body, access_token, idp, &[]).await
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -393,7 +395,19 @@ fn remember_endpoint(access_token: &str, used_fallback: bool) {
     }
 }
 
-async fn rest_get_usage_limits(
+fn is_non_fallback_403(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    lower.contains("profilearn")
+        || lower.contains("profile_arn")
+        || lower.contains("profile arn")
+        || lower.contains("suspend")
+        || lower.contains("banned")
+        || lower.contains("token expired")
+        || lower.contains("token has expired")
+        || lower.contains("expired token")
+}
+
+pub async fn rest_get_usage_limits(
     access_token: &str,
     profile_arn: Option<&str>,
     region: Option<&str>,
@@ -429,7 +443,12 @@ async fn rest_get_usage_limits(
     };
 
     let mut res = http_request(&format!("{first}{path}"), "GET", &headers, None, None).await?;
-    if res.status == 403 {
+    let mut failure = if res.ok {
+        String::new()
+    } else {
+        truncate_chars(&res.text(), 300)
+    };
+    if res.status == 403 && !is_non_fallback_403(&failure) {
         log(
             "warn",
             &format!("[KiroApi] REST getUsageLimits {first} 403，改用 {second}"),
@@ -437,18 +456,19 @@ async fn rest_get_usage_limits(
         res = http_request(&format!("{second}{path}"), "GET", &headers, None, None).await?;
         if res.ok {
             remember_endpoint(access_token, second == fallback);
+        } else {
+            failure = truncate_chars(&res.text(), 300);
         }
     } else if res.ok {
         remember_endpoint(access_token, first == fallback);
     }
 
     if !res.ok {
-        let body = truncate_chars(&res.text(), 300);
         log(
             "warn",
-            &format!("[KiroApi] REST getUsageLimits → {}: {body}", res.status),
+            &format!("[KiroApi] REST getUsageLimits → {}: {failure}", res.status),
         );
-        return Err(format!("HTTP {}: {body}", res.status));
+        return Err(format!("HTTP {}: {failure}", res.status));
     }
 
     log(
@@ -458,29 +478,58 @@ async fn rest_get_usage_limits(
     res.json::<UsageResponse>()
 }
 
+/// 门户 CBOR 用量查询不使用 profileArn；仅当启用 cbor 且非 401/403（非封禁）时返回结果
+pub async fn get_portal_usage_if_enabled(
+    access_token: &str,
+    idp: &str,
+) -> Result<Option<UsageResponse>, String> {
+    if get_usage_api_type() != "cbor" {
+        return Ok(None);
+    }
+    let body = serde_json::json!({
+        "isEmailRequired": true,
+        "origin": "KIRO_IDE"
+    });
+    match cbor_request::<UsageResponse>("GetUserUsageAndLimits", &body, access_token, idp, &[]).await
+    {
+        Ok(res) => Ok(Some(res)),
+        Err(msg) => {
+            if (msg.starts_with("HTTP 401") || msg.starts_with("HTTP 403")) && !is_banned_error(&msg)
+            {
+                Ok(None)
+            } else {
+                Err(msg)
+            }
+        }
+    }
+}
+
 pub async fn get_usage_and_limits(
     access_token: &str,
     idp: &str,
     profile_arn: Option<&str>,
     region: Option<&str>,
 ) -> Result<UsageResponse, String> {
-    if get_usage_api_type() == "rest" {
-        return rest_get_usage_limits(access_token, profile_arn, region).await;
+    if let Some(portal) = get_portal_usage_if_enabled(access_token, idp).await? {
+        return Ok(portal);
     }
+    rest_get_usage_limits(access_token, profile_arn, region).await
+}
+
+/// 用 Kiro API Key（ksk_）调用网页门户的 GetUserUsageAndLimits CBOR 接口
+pub async fn get_api_key_portal_usage(api_key: &str) -> Result<Value, String> {
     let body = serde_json::json!({
         "isEmailRequired": true,
         "origin": "KIRO_IDE"
     });
-    match cbor_request::<UsageResponse>("GetUserUsageAndLimits", &body, access_token, idp).await {
-        Ok(res) => Ok(res),
-        Err(msg) => {
-            if msg.contains("401") || msg.contains("403") {
-                rest_get_usage_limits(access_token, profile_arn, region).await
-            } else {
-                Err(msg)
-            }
-        }
-    }
+    cbor_request::<Value>(
+        "GetUserUsageAndLimits",
+        &body,
+        api_key,
+        "BuilderId",
+        &[("tokentype", "API_KEY")],
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -493,7 +542,11 @@ struct ProfileItem {
     arn: Option<String>,
 }
 
-pub async fn list_available_profiles(access_token: &str, region: Option<&str>) -> Vec<String> {
+/// 查询可用 profileArn 并保留失败原因（供 profile_arn 缓存与重试逻辑使用）
+pub async fn list_available_profiles_checked(
+    access_token: &str,
+    region: Option<&str>,
+) -> Result<Vec<String>, String> {
     let url = format!("{}/ListAvailableProfiles", code_whisperer_endpoint(region));
     let auth = format!("Bearer {access_token}");
     let ua = kiro_user_agent();
@@ -508,20 +561,23 @@ pub async fn list_available_profiles(access_token: &str, region: Option<&str>) -
     ];
     headers.extend_from_slice(AWS_SINGLE_ATTEMPT_HEADERS);
 
-    let Ok(res) = http_request(&url, "POST", &headers, Some(b"{}".to_vec()), None).await else {
-        return Vec::new();
-    };
+    let res = http_request(&url, "POST", &headers, Some(b"{}".to_vec()), None).await?;
     if !res.ok {
-        return Vec::new();
+        return Err(format!("ListAvailableProfiles HTTP {}", res.status));
     }
-    let Ok(data) = res.json::<ListProfilesResp>() else {
-        return Vec::new();
-    };
-    data.profiles
+    let data = res.json::<ListProfilesResp>()?;
+    Ok(data
+        .profiles
         .unwrap_or_default()
         .into_iter()
         .filter_map(|p| p.arn.filter(|s| !s.is_empty()))
-        .collect()
+        .collect())
+}
+
+pub async fn list_available_profiles(access_token: &str, region: Option<&str>) -> Vec<String> {
+    list_available_profiles_checked(access_token, region)
+        .await
+        .unwrap_or_default()
 }
 
 pub fn is_auth_scope_error(message: &str) -> bool {

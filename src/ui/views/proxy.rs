@@ -2,6 +2,7 @@
 use crate::desktop::browser::open_url;
 use crate::events::{emit, repaint, toast, AppEvent};
 use crate::export::reveal_exported;
+use crate::i18n::{t, tr};
 use crate::kiro::cli_env::{kiro_cli_env_status, remove_kiro_cli_env, write_kiro_cli_env};
 use crate::proxy::clients::install::{
     clear_custom_path, pick_dialog_options, reset_install_cache, save_custom_path,
@@ -11,9 +12,9 @@ use crate::proxy::clients::{
     ClientApplyInfo,
 };
 use crate::proxy::{
-    apply_proxy_config, clear_proxy_logs, clear_proxy_usage, generate_proxy_key, list_proxy_keys,
-    proxy_logs, proxy_models, proxy_status, proxy_usage, refresh_proxy_models, reset_proxy_stats,
-    start_proxy, stop_proxy,
+    apply_proxy_config, clear_proxy_logs, clear_proxy_usage, generate_proxy_key,
+    get_client_connection_map, list_proxy_keys, proxy_logs, proxy_models, proxy_status,
+    proxy_usage, refresh_proxy_models, reset_proxy_stats, start_proxy, stop_proxy,
 };
 use crate::runtime::spawn;
 use crate::store::{
@@ -21,8 +22,8 @@ use crate::store::{
 };
 use crate::types::{
     group_ids_of_account, group_ids_of_key, is_account_trashed, is_key_trashed, Account,
-    KiroCliEnvStatus, KiroModelInfo, ProxyAccountUsage, ProxyClientState, ProxyConfig,
-    ProxyLogEntry, ProxyModelCache, ProxyStatus, FALLBACK_MODEL_IDS,
+    KiroCliEnvStatus, KiroModelInfo, ProxyAccountUsage, ProxyClientConnection, ProxyClientState,
+    ProxyConfig, ProxyLogEntry, ProxyModelCache, ProxyStatus, FALLBACK_MODEL_IDS,
 };
 use crate::ui::helpers::{
     copy_to_clipboard, display_email, display_key, display_note, endpoint_name, format_bytes,
@@ -41,7 +42,7 @@ use egui::{
     RichText, Sense, Shadow, Shape, Stroke, Vec2,
 };
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -117,6 +118,14 @@ const CLIENT_METAS: &[ClientMeta] = &[
         vendor: "DeepSeek",
         site: "https://deepseek.com/harness",
         restart_hint: "桌面版会自动热重载这份配置，一般无需重启；没生效再用下面的按钮重启。",
+        is_cli: false,
+    },
+    ClientMeta {
+        target: "kiroIde",
+        name: "Kiro IDE",
+        vendor: "AWS",
+        site: "https://kiro.dev/",
+        restart_hint: "重启 Kiro IDE 后生效；模型列表将指向本地反代。",
         is_cli: false,
     },
     ClientMeta {
@@ -285,6 +294,7 @@ pub struct ProxyViewState {
     logs: Vec<ProxyLogEntry>,
     usage: Vec<ProxyAccountUsage>,
     clients: Vec<ProxyClientState>,
+    client_connections: HashMap<String, ProxyClientConnection>,
     models: Option<ProxyModelCache>,
     extra_key_count: usize,
 
@@ -354,6 +364,7 @@ impl Default for ProxyViewState {
             logs: Vec::new(),
             usage: Vec::new(),
             clients: Vec::new(),
+            client_connections: HashMap::new(),
             models: None,
             extra_key_count: 0,
             risk_open: true,
@@ -405,6 +416,7 @@ impl ProxyViewState {
                 let prev_port = self.config.port;
                 self.status = next.clone();
                 self.config = get_proxy_config();
+                self.client_connections = get_client_connection_map();
                 self.sync_numeric_buffers();
                 if self.initialized
                     && (self.config.api_key != prev_key || self.config.port != prev_port)
@@ -429,6 +441,9 @@ impl ProxyViewState {
                     }
                 }
             },
+            AppEvent::RelayStatusChanged(_) => {
+                self.client_connections = get_client_connection_map();
+            }
             AppEvent::ProxyClientProgress { target, line } => {
                 if self.progress_target.as_deref() != Some(target.as_str()) {
                     self.progress_target = Some(target.clone());
@@ -490,6 +505,7 @@ impl ProxyViewState {
         self.logs = proxy_logs();
         self.usage = proxy_usage();
         self.models = proxy_models();
+        self.client_connections = get_client_connection_map();
         self.sync_numeric_buffers();
         self.refresh_extra_key_count();
     }
@@ -567,6 +583,7 @@ impl ProxyViewState {
         if let Some(list) = clients_loaded {
             self.clients_loading = false;
             self.clients = list;
+            self.client_connections = get_client_connection_map();
         }
 
         if let Some((silent, res)) = models_refreshed {
@@ -592,6 +609,7 @@ impl ProxyViewState {
             match res {
                 Ok(list) => {
                     self.clients = list;
+                    self.client_connections = get_client_connection_map();
                     let state = self.clients.iter().find(|c| c.target == target);
                     self.client_prompt = Some(ClientPromptState {
                         target,
@@ -1978,15 +1996,37 @@ impl ProxyViewState {
                 ui.add_space(14.0);
 
                 // 11. 其它
-                form_field(ui, palette, "其它", |ui| {
+                form_field(ui, palette, &tr("proxy.otherOptions", "其它"), |ui| {
+                    let mut session_sticky = self.config.session_sticky;
+                    if ant_switch_sized(ui, palette, &mut session_sticky, BtnSize::Small).changed()
+                    {
+                        self.patch_config(json!({ "sessionSticky": session_sticky }), false);
+                    }
+                    dashed_help_label(
+                        ui,
+                        palette,
+                        &tr("proxy.sessionSticky", "会话粘连"),
+                        &tr(
+                            "proxy.sessionStickyHint",
+                            "开启时：同一会话尽量固定路由到同一个账号，提高提示词缓存命中率；账号不可用时自动重新分配",
+                        ),
+                    );
+                    ui.add_space(12.0);
                     let mut auto_start = self.config.auto_start;
-                    if ant_checkbox(ui, palette, &mut auto_start, "应用启动时自动启动反代").changed()
+                    if ant_checkbox(ui, palette, &mut auto_start, &t("proxy.autoStart")).changed()
                     {
                         self.patch_config(json!({ "autoStart": auto_start }), false);
                     }
                     ui.add_space(8.0);
                     let mut require_key = self.config.require_api_key;
-                    if ant_checkbox(ui, palette, &mut require_key, "强制校验 API Key").changed() {
+                    if ant_checkbox(
+                        ui,
+                        palette,
+                        &mut require_key,
+                        &tr("proxy.requireApiKey", "强制校验 API Key"),
+                    )
+                    .changed()
+                    {
                         self.patch_config(json!({ "requireApiKey": require_key }), false);
                     }
                 });
@@ -2497,6 +2537,7 @@ impl ProxyViewState {
                     "claudeApp",
                     "codexApp",
                     "deepseekApp",
+                    "kiroIde",
                     "cursor",
                     "vscode",
                     "workbuddy",
@@ -2562,8 +2603,11 @@ impl ProxyViewState {
                                 let state = self.clients.iter().find(|c| c.target == target);
                                 let installed = state.is_some_and(|s| s.installed);
                                 let applied = state.is_some_and(|s| s.applied);
-                                if render_client_tile(ui, palette, meta, installed, applied, tile_w)
-                                    .clicked()
+                                let conn = self.client_connections.get(target);
+                                if render_client_tile(
+                                    ui, palette, meta, installed, applied, conn, tile_w,
+                                )
+                                .clicked()
                                 {
                                     clicked_target = Some(target.to_string());
                                 }
@@ -2595,6 +2639,74 @@ impl ProxyViewState {
                 );
                 hint_job.append(" 与 API Key 即可。", 0.0, muted_fmt);
                 ui.add(egui::Label::new(hint_job).wrap());
+
+                if self.progress_target.as_deref() == Some("cursor")
+                    && !self.progress_lines.is_empty()
+                {
+                    ui.add_space(12.0);
+                    let mut clear_cursor_log = false;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            strong(
+                                tr("proxy.cursorInstallLog", "Cursor++ 安装输出日志"),
+                                12.5,
+                            )
+                            .color(palette.text_primary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ant_button(
+                                ui,
+                                palette,
+                                &tr("common.clear", "清空"),
+                                BtnKind::Text,
+                                BtnSize::Small,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                clear_cursor_log = true;
+                            }
+                            if ant_button(
+                                ui,
+                                palette,
+                                &tr("common.copy", "复制"),
+                                BtnKind::Text,
+                                BtnSize::Small,
+                                Some(Icon::Copy),
+                            )
+                            .clicked()
+                            {
+                                let _ = copy_to_clipboard(&self.progress_lines.join("\n"));
+                                toast("success", tr("common.copied", "已复制"));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(palette.bg_code)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("proxy_cursor_live_progress_scroll")
+                                .max_height(140.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for line in &self.progress_lines {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(palette.text_muted),
+                                        );
+                                    }
+                                });
+                        });
+                    if clear_cursor_log {
+                        self.progress_lines.clear();
+                        self.progress_target = None;
+                    }
+                }
             },
         );
 
@@ -2663,6 +2775,16 @@ impl ProxyViewState {
                         .unwrap_or("")
                         .to_lowercase()
                         .contains(&needle)
+                    || e.client
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&needle)
+                    || e.session_action
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&needle)
                     || e.error
                         .as_deref()
                         .unwrap_or("")
@@ -2721,21 +2843,73 @@ impl ProxyViewState {
                 }
             },
             |ui| {
-                // 6 格居中统计条 (.stat-grid / .stat-cell)
+                // 统计条（含缓存读写 token，估算值标注 ~）
+                let cache_read_sum: u64 = self
+                    .logs
+                    .iter()
+                    .filter_map(|e| e.cache_read_tokens)
+                    .sum();
+                let cache_write_sum: u64 = self
+                    .logs
+                    .iter()
+                    .filter_map(|e| e.cache_write_tokens)
+                    .sum();
+                let cache_any_est = self.logs.iter().any(|e| e.cache_estimated == Some(true));
+                let est_prefix = if cache_any_est { "~" } else { "" };
+
                 let avail_w = ui.available_width();
-                let cols_n = if avail_w < 820.0 { 3 } else { 6 };
+                let cols_n = if avail_w < 820.0 { 4 } else { 8 };
                 let gap = 10.0;
-                let cell_w = ((avail_w - gap * ((cols_n - 1) as f32)) / (cols_n as f32)).max(90.0);
-                let cells = [
-                    (self.status.requests.to_string(), None, "请求", palette.text_primary),
-                    (self.status.succeeded.to_string(), None, "成功", palette.success),
-                    (self.status.failed.to_string(), None, "失败", palette.danger),
-                    (format!("{rate:.1}"), Some("%"), "成功率", rate_color),
-                    (format_tokens(total_tokens), None, "消耗 Tokens", palette.text_primary),
+                let cell_w = ((avail_w - gap * ((cols_n - 1) as f32)) / (cols_n as f32)).max(84.0);
+                let cache_read_val = format!("{est_prefix}{}", format_tokens(cache_read_sum));
+                let cache_write_val = format!("{est_prefix}{}", format_tokens(cache_write_sum));
+                let cache_read_lbl = if cache_any_est {
+                    tr("proxy.statCacheReadEst", "缓存读 (估算)")
+                } else {
+                    tr("relay.colCacheRead", "缓存读取")
+                };
+                let cache_write_lbl = if cache_any_est {
+                    tr("proxy.statCacheWriteEst", "缓存写 (估算)")
+                } else {
+                    tr("relay.colCacheWrite", "缓存写入")
+                };
+                let cells: Vec<(String, Option<&'static str>, String, Color32)> = vec![
+                    (
+                        self.status.requests.to_string(),
+                        None,
+                        tr("proxy.statRequests", "请求"),
+                        palette.text_primary,
+                    ),
+                    (
+                        self.status.succeeded.to_string(),
+                        None,
+                        tr("proxy.statSucceeded", "成功"),
+                        palette.success,
+                    ),
+                    (
+                        self.status.failed.to_string(),
+                        None,
+                        tr("proxy.statFailed", "失败"),
+                        palette.danger,
+                    ),
+                    (
+                        format!("{rate:.1}"),
+                        Some("%"),
+                        tr("proxy.statRate", "成功率"),
+                        rate_color,
+                    ),
+                    (
+                        format_tokens(total_tokens),
+                        None,
+                        tr("proxy.statTokens", "消耗 Tokens"),
+                        palette.text_primary,
+                    ),
+                    (cache_read_val, None, cache_read_lbl, palette.primary),
+                    (cache_write_val, None, cache_write_lbl, palette.text_muted),
                     (
                         format_credits(Some(self.status.credits), true),
                         None,
-                        "消耗积分",
+                        tr("proxy.statCredits", "消耗积分"),
                         palette.text_primary,
                     ),
                 ];
@@ -3403,18 +3577,29 @@ impl ProxyViewState {
         };
         let meta = client_meta(&target);
         let state = self.clients.iter().find(|c| c.target == target).cloned();
+        let conn = self.client_connections.get(&target).cloned();
+        let owned_by_relay = matches!(conn, Some(ProxyClientConnection::Relay { .. }));
         let mut open = true;
         let mut close_now = false;
 
         modal_window(ctx, "proxy_client_detail_modal", meta.name, 640.0, &mut open, |ui| {
             ui.horizontal(|ui| {
                 paint_client_logo(ui, palette, meta.target, 22.0);
+                match conn.as_ref() {
+                    Some(ProxyClientConnection::Local) => {
+                        ant_tag(ui, palette, &t("relay.badgeOnLocal"), TagColor::Success);
+                    }
+                    Some(ProxyClientConnection::Relay { .. }) => {
+                        ant_tag(ui, palette, &t("relay.badgeOnRelayShort"), TagColor::Processing);
+                    }
+                    None => {}
+                }
                 if let Some(ref st) = state {
                     if !st.installed {
                         ant_tag(ui, palette, "未安装", TagColor::Default);
-                    } else if st.applied {
+                    } else if st.applied && !owned_by_relay {
                         ant_tag(ui, palette, "已指向本反代", TagColor::Success);
-                    } else {
+                    } else if !owned_by_relay {
                         ant_tag(ui, palette, "未配置", TagColor::Default);
                     }
                 }
@@ -3442,6 +3627,19 @@ impl ProxyViewState {
                     });
                 }
             });
+
+            if owned_by_relay {
+                ui.add_space(10.0);
+                ant_inline_alert(
+                    ui,
+                    palette,
+                    TagColor::Warning,
+                    &tr(
+                        "proxy.ownedByRelayWarn",
+                        "该客户端当前归属于 API反代；如需切回本地反代，点击下方「一键写入」将覆盖原有指向。",
+                    ),
+                );
+            }
 
             if let Some(ref st) = state {
                 if let Some(ref warn) = st.warning {
@@ -3748,6 +3946,15 @@ impl ProxyViewState {
             "修改 {} 的本地配置文件，原文会完整备份，随时可以还原。",
             meta.name
         )];
+        if matches!(
+            self.client_connections.get(target),
+            Some(ProxyClientConnection::Relay { .. })
+        ) {
+            lines.push(tr(
+                "proxy.overwriteRelayWarn",
+                "注意：该客户端当前已接入 API反代，继续写入将改为指向本地反代。",
+            ));
+        }
         let cursor_ready = self
             .clients
             .iter()
@@ -4240,6 +4447,24 @@ impl ProxyViewState {
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "-".to_string())
                     );
+                    let est_suffix = if entry.cache_estimated == Some(true) {
+                        " (估算)"
+                    } else {
+                        ""
+                    };
+                    let cache_val = format!(
+                        "读 {} / 写 {}{est_suffix}",
+                        entry
+                            .cache_read_tokens
+                            .map(|v| format!("{}{v}", if entry.cache_estimated == Some(true) { "~" } else { "" }))
+                            .unwrap_or_else(|| "-".to_string()),
+                        entry
+                            .cache_write_tokens
+                            .map(|v| format!("{}{v}", if entry.cache_estimated == Some(true) { "~" } else { "" }))
+                            .unwrap_or_else(|| "-".to_string()),
+                    );
+                    let client_val = entry.client.clone().unwrap_or_else(|| "-".to_string());
+                    let session_val = session_action_label(entry.session_action.as_deref()).to_string();
                     let credit_val = entry
                         .credits
                         .map(|c| format_credits(Some(c), true))
@@ -4250,6 +4475,8 @@ impl ProxyViewState {
                         ("状态", status_val),
                         ("协议", proto_val),
                         ("路径", entry.path.clone()),
+                        ("客户端", client_val),
+                        ("会话粘连", session_val),
                         ("客户端模型", entry.model.clone()),
                         ("实际模型", kiro_model_val),
                         ("账号", account_val),
@@ -4259,6 +4486,7 @@ impl ProxyViewState {
                         ("输入类型", input_types_label(&entry.input_types)),
                         ("输出类型", output_types_label(&entry.output_types, &entry.state)),
                         ("Token", token_val),
+                        ("缓存 Token", cache_val),
                         ("积分", credit_val),
                     ];
 
@@ -5469,13 +5697,17 @@ fn render_client_tile(
     meta: &ClientMeta,
     installed: bool,
     applied: bool,
+    connection: Option<&ProxyClientConnection>,
     width: f32,
 ) -> egui::Response {
     let id = ui.make_persistent_id(("proxy_client_tile", meta.target));
     let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
 
+    let owned_by_relay = matches!(connection, Some(ProxyClientConnection::Relay { .. }));
     let border_col = if hovered {
         palette.primary
+    } else if owned_by_relay {
+        Color32::from_rgba_unmultiplied(palette.primary.r(), palette.primary.g(), palette.primary.b(), 140)
     } else if applied {
         Color32::from_rgba_unmultiplied(0x52, 0xc4, 0x1a, 115)
     } else {
@@ -5538,12 +5770,14 @@ fn render_client_tile(
 
     let tile_rect = inner.response.rect;
     // 右上角贴边状态角标 (.tile-badge: top 0, right 0, radius 0 11 0 8)
-    let (badge_text, badge_tag) = if !installed {
-        ("未安装", TagColor::Default)
-    } else if applied {
-        ("已接入", TagColor::Success)
-    } else {
-        ("未配置", TagColor::Default)
+    let (badge_text, badge_tag): (String, TagColor) = match connection {
+        Some(ProxyClientConnection::Relay { .. }) => {
+            (t("relay.badgeOnRelayShort"), TagColor::Processing)
+        }
+        Some(ProxyClientConnection::Local) => (t("relay.badgeOnLocalShort"), TagColor::Success),
+        None if !installed => (tr("proxy.notInstalled", "未安装"), TagColor::Default),
+        None if applied => (t("relay.badgeOnLocalShort"), TagColor::Success),
+        None => (tr("proxy.notConfigured", "未配置"), TagColor::Default),
     };
     let (badge_bg, _, badge_fg) = palette.tag(badge_tag);
     let badge_bg = if badge_tag == TagColor::Default {
@@ -5563,7 +5797,7 @@ fn render_client_tile(
     let badge_font = FontId::proportional(11.0);
     let bg_galley = ui
         .painter()
-        .layout_no_wrap(badge_text.to_string(), badge_font, badge_fg);
+        .layout_no_wrap(badge_text, badge_font, badge_fg);
     let bw = bg_galley.size().x + 16.0;
     let bh = 20.0;
     let badge_rect = Rect::from_min_size(
@@ -5666,6 +5900,24 @@ fn paint_client_logo_in(
             ];
             painter.add(Shape::convex_polygon(body, col, Stroke::NONE));
             painter.circle_filled(pt(0.36, 0.48), s * 0.055, palette.bg_card);
+        }
+        "kiroIde" => {
+            // Kiro purple rounded diamond / spark emblem
+            let col = dim(Color32::from_rgb(0x8b, 0x5c, 0xf6));
+            let pts = vec![
+                pt(0.50, 0.10),
+                pt(0.86, 0.50),
+                pt(0.50, 0.90),
+                pt(0.14, 0.50),
+            ];
+            painter.add(Shape::convex_polygon(pts, col, Stroke::NONE));
+            let inner = vec![
+                pt(0.50, 0.28),
+                pt(0.68, 0.50),
+                pt(0.50, 0.72),
+                pt(0.32, 0.50),
+            ];
+            painter.add(Shape::convex_polygon(inner, palette.bg_card, Stroke::NONE));
         }
         "cursor" => {
             // Cursor 3D isometric cube
@@ -5792,9 +6044,20 @@ fn render_stat_cell(
         });
 }
 
+fn session_action_label(action: Option<&str>) -> &'static str {
+    match action {
+        Some("hit") => "命中",
+        Some("assign") => "分配",
+        Some("reassign") => "重分配",
+        Some("off") => "关闭",
+        Some(other) if !other.is_empty() => "粘连",
+        _ => "-",
+    }
+}
+
 fn compute_log_col_widths(table_w: f32) -> [f32; 9] {
-    // Base widths from ProxyView.vue: [160, 78, 132, 210, 168, 110, 110, 200, 84] = 1252
-    const BASE: [f32; 9] = [148.0, 68.0, 118.0, 190.0, 148.0, 92.0, 92.0, 170.0, 68.0];
+    // [time, status, protocol+client, model, account+session, in+cache, out, duration, credits]
+    const BASE: [f32; 9] = [132.0, 62.0, 134.0, 168.0, 166.0, 118.0, 82.0, 154.0, 64.0];
     let sum: f32 = BASE.iter().sum();
     let scale = (table_w / sum).max(0.75);
     let mut out = [0.0; 9];
@@ -5808,11 +6071,11 @@ fn render_log_table_header(ui: &mut egui::Ui, palette: &ThemePalette, cols: &[f3
     let headers = [
         ("时间", Align::LEFT),
         ("状态", Align::LEFT),
-        ("协议", Align::LEFT),
+        ("协议 / 客户端", Align::LEFT),
         ("模型", Align::LEFT),
-        ("账号", Align::LEFT),
-        ("输入 Tokens", Align::RIGHT),
-        ("输出 Tokens", Align::RIGHT),
+        ("账号 / 会话", Align::LEFT),
+        ("输入 / 缓存", Align::RIGHT),
+        ("输出", Align::RIGHT),
         ("耗时", Align::LEFT),
         ("积分", Align::RIGHT),
     ];
@@ -5910,15 +6173,26 @@ fn render_log_table_row(
         x += cw;
     }
 
-    // 2: 协议
+    // 2: 协议 / 客户端
     {
         let cw = cols[2];
-        let kind = format!(
+        let mut kind = format!(
             "{} · {}",
             protocol_label(&entry.protocol),
-            if entry.stream { "流式" } else { "非流式" }
+            if entry.stream { "流" } else { "非流" }
         );
-        let g = p.layout_no_wrap(kind, FontId::proportional(12.0), palette.text_muted);
+        if let Some(cli) = entry.client.as_deref().filter(|s| !s.is_empty()) {
+            kind.push_str(&format!(" · {cli}"));
+        }
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            kind,
+            FontId::proportional(11.5),
+            palette.text_muted,
+        );
+        job.wrap.max_width = (cw - 14.0).max(40.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let g = p.layout_job(job);
         p.galley(pos2(x + 8.0, rect.center().y - g.size().y * 0.5), g, palette.text_muted);
         x += cw;
     }
@@ -5954,11 +6228,15 @@ fn render_log_table_row(
         x += cw;
     }
 
-    // 4: 账号
+    // 4: 账号 / 会话粘连
     {
         let cw = cols[4];
+        let mut text = acc_text.to_string();
+        if let Some(act) = entry.session_action.as_deref().filter(|s| !s.is_empty() && *s != "off") {
+            text.push_str(&format!(" [{}]", session_action_label(Some(act))));
+        }
         let mut job = egui::text::LayoutJob::simple_singleline(
-            acc_text.to_string(),
+            text,
             FontId::proportional(12.0),
             palette.text_primary,
         );
@@ -5974,11 +6252,17 @@ fn render_log_table_row(
         x += cw;
     }
 
-    // 5: 输入 Tokens (right)
+    // 5: 输入 / 缓存 Tokens (right; ~ prefix if cache_estimated == Some(true))
     {
         let cw = cols[5];
-        let s = token_cell(entry.input_tokens, &entry.state);
-        let g = p.layout_no_wrap(s, FontId::proportional(12.0), palette.text_primary);
+        let mut s = token_cell(entry.input_tokens, &entry.state);
+        let cr = entry.cache_read_tokens.unwrap_or(0);
+        let cw_tok = entry.cache_write_tokens.unwrap_or(0);
+        if cr > 0 || cw_tok > 0 {
+            let est = if entry.cache_estimated == Some(true) { "~" } else { "" };
+            s.push_str(&format!(" ({est}{})", format_tokens(cr + cw_tok)));
+        }
+        let g = p.layout_no_wrap(s, FontId::proportional(11.5), palette.text_primary);
         p.galley(
             pos2(x + cw - 8.0 - g.size().x, rect.center().y - g.size().y * 0.5),
             g,

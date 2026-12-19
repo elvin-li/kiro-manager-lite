@@ -13,6 +13,7 @@ use crate::desktop::browser::open_url;
 use crate::desktop::portal::open_account_portal;
 use crate::events::{emit, toast, AppEvent};
 use crate::export::reveal_exported;
+use crate::i18n::{tr, tr_fmt};
 use crate::kiro::auth::clear_kiro_sso_cache;
 use crate::kiro::cli_auth::logout_kiro_cli;
 use crate::kiro::process::restart_kiro_ide;
@@ -102,21 +103,21 @@ pub enum SearchScope {
 }
 
 impl SearchScope {
-    fn label(self) -> &'static str {
+    fn label(self) -> String {
         match self {
-            Self::All => "智能搜索",
-            Self::Email => "邮箱",
-            Self::Nickname => "昵称",
-            Self::Note => "备注",
+            Self::All => tr("accounts.searchSmart", "智能搜索"),
+            Self::Email => tr("common.email", "邮箱"),
+            Self::Nickname => tr("accounts.searchNickname", "昵称"),
+            Self::Note => tr("common.note", "备注"),
         }
     }
 
-    fn hint(self) -> &'static str {
+    fn hint(self) -> String {
         match self {
-            Self::All => "搜索邮箱 / 昵称 / 备注",
-            Self::Email => "只搜邮箱",
-            Self::Nickname => "只搜昵称",
-            Self::Note => "只搜备注",
+            Self::All => tr("accounts.searchAllPlaceholder", "搜索邮箱 / 昵称 / 备注"),
+            Self::Email => tr("accounts.searchEmailPlaceholder", "只搜邮箱"),
+            Self::Nickname => tr("accounts.searchNicknamePlaceholder", "只搜昵称"),
+            Self::Note => tr("accounts.searchNotePlaceholder", "只搜备注"),
         }
     }
 }
@@ -2579,7 +2580,7 @@ impl AccountsViewState {
                 BtnKind::Primary
             };
             if ant_button(ui, p, "", q_kind, BtnSize::Middle, Some(Icon::FileSearch))
-                .on_hover_text("批量查询")
+                .on_hover_text(tr("accounts.batchQuery", "批量查询"))
                 .clicked()
             {
                 shared.push(UiAction::OpenAccountModal(AccountModalRequest::BatchQuery(
@@ -2593,7 +2594,9 @@ impl AccountsViewState {
                 SearchScope::Nickname,
                 SearchScope::Note,
             ];
-            let scope_labels: Vec<&str> = SCOPES.iter().map(|s| s.label()).collect();
+            let scope_label_owned: Vec<String> = SCOPES.iter().map(|s| s.label()).collect();
+            let scope_labels: Vec<&str> = scope_label_owned.iter().map(String::as_str).collect();
+            let hint_owned = self.filter.search_scope.hint();
             let mut scope_idx = SCOPES
                 .iter()
                 .position(|&s| s == self.filter.search_scope)
@@ -2606,7 +2609,7 @@ impl AccountsViewState {
                 &mut scope_idx,
                 &scope_labels,
                 &mut self.filter.search,
-                self.filter.search_scope.hint(),
+                &hint_owned,
                 search_w,
             ) {
                 self.filter.search_scope = SCOPES[scope_idx];
@@ -2634,9 +2637,9 @@ impl AccountsViewState {
                     visible_ids.to_vec()
                 };
                 let export_lbl = if self.selected_ids.is_empty() {
-                    "导出".to_string()
+                    tr("common.export", "导出")
                 } else {
-                    format!("导出 ({})", self.selected_ids.len())
+                    format!("{} ({})", tr("common.export", "导出"), self.selected_ids.len())
                 };
                 if ant_button(
                     ui,
@@ -2654,7 +2657,7 @@ impl AccountsViewState {
                 let import_resp = ant_select_btn(
                     ui,
                     p,
-                    "导入",
+                    &tr("common.import", "导入"),
                     None,
                     BtnSize::Middle,
                     Some(Icon::Download),
@@ -2664,11 +2667,11 @@ impl AccountsViewState {
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(160.0);
-                        if ui.button("从文件导入").clicked() {
+                        if ui.button(tr("accounts.importFromFile", "从文件导入")).clicked() {
                             shared.push(UiAction::OpenAccountModal(AccountModalRequest::ImportFile));
                             ui.close();
                         }
-                        if ui.button("输入 JSON 导入").clicked() {
+                        if ui.button(tr("accounts.importFromJson", "输入 JSON 导入")).clicked() {
                             shared.push(UiAction::OpenAccountModal(AccountModalRequest::ImportText));
                             ui.close();
                         }
@@ -2677,12 +2680,12 @@ impl AccountsViewState {
                 if ant_button(
                     ui,
                     p,
-                    "添加账号",
+                    &tr("accounts.addAccount", "添加账号"),
                     BtnKind::Primary,
                     BtnSize::Middle,
                     Some(Icon::Plus),
                 )
-                .on_hover_text("在线登录、OIDC 凭据或本机导入")
+                .on_hover_text(tr("accounts.addCardSub", "在线登录或粘贴凭证"))
                 .clicked()
                 {
                     shared.push(UiAction::OpenAccountModal(AccountModalRequest::Add));
@@ -2717,11 +2720,26 @@ impl AccountsViewState {
 
         let render_stats = |ui: &mut egui::Ui, filter: &mut AccountFilter| {
             let count_text = if filter.trash_view {
-                format!("回收站 {} 个", filtered.len())
+                tr_fmt(
+                    "accounts.trashCount",
+                    "回收站 {count} 个",
+                    &[("count", &filtered.len().to_string())],
+                )
             } else if filtered.len() != normal_accounts.len() {
-                format!("显示 {} / {} 个账号", filtered.len(), normal_accounts.len())
+                tr_fmt(
+                    "accounts.filteredCount",
+                    "显示 {shown} / {total} 个账号",
+                    &[
+                        ("shown", &filtered.len().to_string()),
+                        ("total", &normal_accounts.len().to_string()),
+                    ],
+                )
             } else {
-                format!("共 {} 个账号", normal_accounts.len())
+                tr_fmt(
+                    "accounts.totalCount",
+                    "共 {count} 个账号",
+                    &[("count", &normal_accounts.len().to_string())],
+                )
             };
             ui.label(RichText::new(count_text).size(13.0).color(p.text_muted));
 
@@ -2730,7 +2748,11 @@ impl AccountsViewState {
                     let _ = soft_tag(
                         ui,
                         p,
-                        &format!("正常 {active_count}"),
+                        &tr_fmt(
+                            "accounts.normalCount",
+                            "正常 {count}",
+                            &[("count", &active_count.to_string())],
+                        ),
                         TagColor::Success,
                         None,
                         false,
@@ -2740,7 +2762,11 @@ impl AccountsViewState {
                     let _ = soft_tag(
                         ui,
                         p,
-                        &format!("异常 {error_count}"),
+                        &tr_fmt(
+                            "accounts.errorCount",
+                            "异常 {count}",
+                            &[("count", &error_count.to_string())],
+                        ),
                         TagColor::Error,
                         None,
                         false,
@@ -3564,7 +3590,16 @@ impl AccountsViewState {
                                 .color(p.text_primary),
                         );
                         if let Some(lid) = &task.log_id {
-                            if ant_button(ui, p, "详情", BtnKind::Link, BtnSize::Small, None).clicked() {
+                            if ant_button(
+                                ui,
+                                p,
+                                &tr("common.details", "详情"),
+                                BtnKind::Link,
+                                BtnSize::Small,
+                                None,
+                            )
+                            .clicked()
+                            {
                                 shared.push(UiAction::OpenRefreshDetail { log_id: lid.clone() });
                             }
                         }
@@ -3572,7 +3607,11 @@ impl AccountsViewState {
                             if ant_button(
                                 ui,
                                 p,
-                                if task.aborting { "正在停止…" } else { "停止" },
+                                &if task.aborting {
+                                    tr("accountTasks.aborting", "正在终止…")
+                                } else {
+                                    tr("accountTasks.abort", "中止")
+                                },
                                 BtnKind::Danger,
                                 BtnSize::Small,
                                 None,

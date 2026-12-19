@@ -1,9 +1,10 @@
 use crate::accounts::refresh_account_token;
 use crate::events::{emit, AppEvent};
 use crate::logging::log;
+use crate::net::direct_renewal::{on_direct_renewal, DirectRenewal};
 use crate::runtime::spawn;
 use crate::store::{get_account_data, get_settings, set_account_data};
-use crate::types::ProactiveRenewalPayload;
+use crate::types::{Account, ProactiveRenewalPayload};
 use crate::utils::now_ms;
 use std::sync::{Mutex, OnceLock};
 use tokio_util::sync::CancellationToken;
@@ -14,6 +15,84 @@ static TIMER_TOKEN: OnceLock<Mutex<Option<CancellationToken>>> = OnceLock::new()
 
 fn timer_lock() -> &'static Mutex<Option<CancellationToken>> {
     TIMER_TOKEN.get_or_init(|| Mutex::new(None))
+}
+
+pub fn init_proactive_renewal() {
+    on_direct_renewal(apply_direct_renewal);
+}
+
+async fn apply_direct_renewal(
+    account: Account,
+    previous_refresh_token: String,
+    renewal: DirectRenewal,
+) -> Result<(), String> {
+    let expires_at = now_ms() + renewal.expires_in * 1000;
+    let outdated = |latest: &Account| -> bool {
+        latest.credentials.refresh_token != previous_refresh_token
+            || (!latest.credentials.access_token.is_empty()
+                && latest.credentials.expires_at >= expires_at)
+    };
+
+    let current = {
+        let data = get_account_data();
+        match data.accounts.iter().find(|a| a.id == account.id) {
+            Some(acc) if !outdated(acc) => acc.clone(),
+            _ => return Ok(()),
+        }
+    };
+
+    let sync = crate::accounts::sync_credentials_to_ide(
+        &current,
+        &renewal.access_token,
+        &renewal.refresh_token,
+        renewal.expires_in,
+        &previous_refresh_token,
+    )
+    .await;
+
+    let mut data = get_account_data();
+    let Some(index) = data.accounts.iter().position(|a| a.id == account.id) else {
+        return Ok(());
+    };
+    if outdated(&data.accounts[index]) {
+        return Ok(());
+    }
+
+    let label = if data.accounts[index].email.is_empty() {
+        account.id.clone()
+    } else {
+        data.accounts[index].email.clone()
+    };
+
+    data.accounts[index].credentials.access_token = renewal.access_token.clone();
+    data.accounts[index].credentials.refresh_token = renewal.refresh_token.clone();
+    data.accounts[index].credentials.expires_at = expires_at;
+    data.accounts[index].is_active = if sync.synced_to_ide {
+        data.accounts[index].is_active
+    } else {
+        false
+    };
+    data.accounts[index].status = "active".to_string();
+    data.accounts[index].last_error = None;
+    set_account_data(data);
+
+    emit(AppEvent::ProactiveRenewalDone(ProactiveRenewalPayload {
+        account_id: account.id.clone(),
+        access_token: renewal.access_token,
+        refresh_token: renewal.refresh_token,
+        expires_in: renewal.expires_in,
+        synced_to_ide: sync.synced_to_ide,
+    }));
+    emit(AppEvent::AccountsChanged);
+
+    if sync.synced_to_ide {
+        schedule_proactive_renewal(&account.id, expires_at);
+    }
+    log(
+        "info",
+        &format!("[DirectRenewal] Saved credentials renewed by the direct backend for {label}"),
+    );
+    Ok(())
 }
 
 pub fn clear_proactive_renewal(reason: Option<&str>) {

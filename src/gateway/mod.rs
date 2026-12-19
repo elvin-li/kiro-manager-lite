@@ -14,8 +14,9 @@ pub use history::{
 pub use local_ports::release_ports;
 pub use server::{
     fetch_account_info, fetch_models, gateway_running, get_gateway_observation,
-    set_gateway_retry_policy, start_gateway, stop_gateway, AccountInfo, FetchedModels,
-    KeyCredential, KeyGatewayObservation, KeyProvider, ObservationCallback, RegionProvider,
+    get_key_usage_api_type, set_gateway_retry_policy, set_key_usage_api_type, start_gateway,
+    stop_gateway, AccountInfo, FetchedModels, KeyCredential, KeyGatewayObservation, KeyProvider,
+    ObservationCallback, RegionProvider,
 };
 pub use service::{
     add_key, configure_gateway, delete_key, disable_gateway, enable_gateway, get_gateway_status,

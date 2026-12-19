@@ -5,5 +5,6 @@ pub mod home;
 pub mod keys;
 pub mod logs;
 pub mod proxy;
+pub mod relay;
 pub mod settings;
 pub mod tools;

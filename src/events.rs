@@ -1,6 +1,7 @@
 use crate::types::{
     BackupScheduleStatus, ChatTestChunk, KeyGatewayStatus, ProactiveRenewalPayload, ProxyLogEntry,
-    ProxyStatus, RefreshTaskLog, SocialCallbackPayload, UpdateProgress,
+    ProxyStatus, RefreshTaskLog, RelayLogEntry, RelayServerStatus, SocialCallbackPayload,
+    UpdateProgress,
 };
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,6 +19,9 @@ pub enum AppEvent {
     ProxyStatusChanged(ProxyStatus),
     ProxyLogUpdated(Option<ProxyLogEntry>),
     ProxyClientProgress { target: String, line: String },
+    RelayStatusChanged(RelayServerStatus),
+    RelayLogUpdated(Option<RelayLogEntry>),
+    LanguageChanged(String),
     BackupStatusChanged(BackupScheduleStatus),
     UpdateProgress(UpdateProgress),
     SocialCallback(SocialCallbackPayload),

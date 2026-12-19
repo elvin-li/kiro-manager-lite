@@ -15,9 +15,14 @@ pub use codex::{build_codex_catalog, read_codex_template, sync_codex_catalog_fil
 
 use crate::logging::log;
 use crate::store::{
-    get_proxy_client_backup, set_proxy_client_backup, ProxyClientBackup, ProxyClientBackupFile,
+    get_proxy_client_backup, get_proxy_client_connection, relay_client_key,
+    set_proxy_client_backup, set_proxy_client_connection, ProxyClientBackup,
+    ProxyClientBackupFile,
 };
-use crate::types::{KiroModelInfo, ProxyClientState};
+use crate::types::{
+    KiroModelInfo, ModelEffort, ProxyClientConnection, ProxyClientState, RelayCloseResult,
+    RelayProvider,
+};
 use crate::util_child_env::{apply_clean_env, apply_clean_env_tokio};
 use crate::utils::{now_ms, read_text_if_exists, write_file_atomic};
 use base64::Engine as _;
@@ -36,7 +41,7 @@ pub(crate) const FALLBACK_INPUT_TOKENS: u64 = 200_000;
 pub(crate) const FALLBACK_OUTPUT_TOKENS: u64 = 64_000;
 pub(crate) const CLIENT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-const TARGETS: &[&str] = &[
+pub const CLIENT_TARGETS: &[&str] = &[
     "claudeCode",
     "codex",
     "claudeApp",
@@ -44,12 +49,136 @@ const TARGETS: &[&str] = &[
     "cursor",
     "deepseek",
     "deepseekApp",
+    "kiroIde",
     "vscode",
     "workbuddy",
     "qoder",
     "zcode",
     "kimi",
 ];
+
+const TARGETS: &[&str] = CLIENT_TARGETS;
+
+pub fn target_protocols(target: &str) -> &'static [&'static str] {
+    match target {
+        "claudeCode" | "claudeApp" | "zcode" => &["anthropic"],
+        "codex" | "codexApp" => &["responses"],
+        "kiroIde" => &["anthropic", "responses", "openai"],
+        "vscode" | "workbuddy" | "deepseek" | "deepseekApp" => &["openai"],
+        "qoder" => &["anthropic", "openai"],
+        "kimi" => &["anthropic", "responses", "openai"],
+        "cursor" => &["openai", "anthropic", "responses"],
+        _ => &[],
+    }
+}
+
+pub fn pick_relay_protocol(target: &str, provider: &RelayProvider) -> Option<&'static str> {
+    let supported = target_protocols(target);
+    for &proto in supported {
+        if provider
+            .protocols
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(proto))
+        {
+            return Some(proto);
+        }
+    }
+    None
+}
+
+fn kiro_ide_settings_path() -> PathBuf {
+    if cfg!(target_os = "windows") {
+        let roaming = std::env::var("APPDATA")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"));
+        return roaming.join("Kiro").join("User").join("settings.json");
+    }
+    if cfg!(target_os = "macos") {
+        return home_dir()
+            .join("Library")
+            .join("Application Support")
+            .join("Kiro")
+            .join("User")
+            .join("settings.json");
+    }
+    let config_home = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"));
+    config_home.join("Kiro").join("User").join("settings.json")
+}
+
+fn kiro_ide_files() -> Vec<String> {
+    vec![kiro_ide_settings_path().to_string_lossy().into_owned()]
+}
+
+pub fn get_client_connection_map() -> HashMap<String, ProxyClientConnection> {
+    let mut map = HashMap::new();
+    for &target in TARGETS {
+        if let Some(conn) = get_proxy_client_connection(target) {
+            map.insert(target.to_string(), conn);
+        }
+    }
+    map
+}
+
+fn relay_apply_info(target: &str, provider: &RelayProvider, relay_port: u16) -> Result<ClientApplyInfo, String> {
+    if provider.models.is_empty() {
+        return Err(format!("供应商「{}」还没有配置模型", provider.name));
+    }
+    let models: Vec<KiroModelInfo> = provider
+        .models
+        .iter()
+        .map(|m| {
+            let input_types = match m.images {
+                Some(true) => Some(vec!["TEXT".to_string(), "IMAGE".to_string()]),
+                Some(false) => Some(vec!["TEXT".to_string()]),
+                None => None,
+            };
+            let effort = m.efforts.as_ref().filter(|e| !e.is_empty()).map(|opts| {
+                let default = if opts.iter().any(|o| o == "medium") {
+                    Some("medium".to_string())
+                } else {
+                    opts.first().cloned()
+                };
+                ModelEffort {
+                    path: Vec::new(),
+                    default,
+                    options: opts.clone(),
+                }
+            });
+            KiroModelInfo {
+                model_id: m.id.clone(),
+                model_name: m.name.clone().or_else(|| Some(m.id.clone())),
+                max_input_tokens: m.context_window,
+                max_output_tokens: m.max_output_tokens,
+                input_types,
+                effort,
+                ..Default::default()
+            }
+        })
+        .collect();
+
+    let model = provider
+        .default_model
+        .as_deref()
+        .filter(|d| !d.is_empty() && models.iter().any(|m| m.model_id == *d))
+        .map(str::to_string)
+        .unwrap_or_else(|| models[0].model_id.clone());
+
+    let api_key = relay_client_key(target);
+    let base_url = format!("http://127.0.0.1:{relay_port}");
+    Ok(ClientApplyInfo {
+        base_url,
+        api_key,
+        model,
+        effort: String::new(),
+        models,
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct ClientApplyInfo {
@@ -700,6 +829,7 @@ fn client_files(target: &str) -> Vec<String> {
         "cursor" => cursor::cursor_files(),
         "deepseek" => deepseek::deepseek_files(),
         "deepseekApp" => deepseek::deepseek_app_files(),
+        "kiroIde" => kiro_ide_files(),
         "vscode" => vscode::vscode_files(),
         "workbuddy" => chinese_ides::workbuddy_files(),
         "qoder" => chinese_ides::qoder_files(),
@@ -718,6 +848,7 @@ pub fn display_files(target: &str) -> Vec<String> {
         "cursor" => cursor::cursor_files(),
         "deepseek" => deepseek::deepseek_display_files(),
         "deepseekApp" => deepseek::deepseek_app_files(),
+        "kiroIde" => kiro_ide_files(),
         "vscode" => vscode::vscode_files(),
         "workbuddy" => chinese_ides::workbuddy_files(),
         "qoder" => chinese_ides::qoder_files(),
@@ -768,6 +899,7 @@ fn install_hint(target: &str) -> &'static str {
         "claudeApp" => "没有找到 Claude 桌面版，可点击上方链接快捷安装。",
         "codexApp" => "没有找到 Codex 桌面版（ChatGPT），可点击上方链接快捷安装。",
         "cursor" => "没有找到 Cursor，可点击上方链接快捷安装。",
+        "kiroIde" => "没有找到 Kiro IDE，请先安装 Kiro IDE。",
         "vscode" => "没有找到 VS Code，可点击上方链接快捷安装。",
         "workbuddy" => "没有找到 WorkBuddy，可点击上方链接快捷安装。",
         "qoder" => "没有找到 Qoder CN，可点击上方链接快捷安装。",
@@ -845,6 +977,7 @@ async fn target_applied(target: &str, info: &ClientApplyInfo) -> bool {
         "cursor" => cursor::cursor_applied(info).await,
         "deepseek" => deepseek::deepseek_applied(info).await,
         "deepseekApp" => deepseek::deepseek_app_applied(info).await,
+        "kiroIde" => crate::kiro::ide::is_ide_applied(),
         "vscode" => vscode::vscode_applied(info).await,
         "workbuddy" => chinese_ides::workbuddy_applied(info).await,
         "qoder" => chinese_ides::qoder_applied(info).await,
@@ -860,6 +993,7 @@ async fn target_running(target: &str) -> Option<bool> {
         "codexApp" => Some(codex::codex_app_running().await),
         "cursor" => Some(cursor::cursor_running().await),
         "deepseekApp" => Some(deepseek::deepseek_app_running().await),
+        "kiroIde" => Some(app_running("kiroIde", &["-x", "Kiro"]).await),
         "vscode" => Some(vscode::vscode_running().await),
         "workbuddy" => Some(chinese_ides::workbuddy_running().await),
         "qoder" => Some(chinese_ides::qoder_running().await),
@@ -935,6 +1069,10 @@ async fn build_client_state(
     }
 }
 
+pub async fn list_proxy_clients(info: &ClientApplyInfo) -> Vec<ProxyClientState> {
+    proxy_client_states(info).await
+}
+
 pub async fn proxy_client_states(info: &ClientApplyInfo) -> Vec<ProxyClientState> {
     let proxy_issue = proxy_loopback_warning(&info.base_url).await;
 
@@ -972,6 +1110,13 @@ pub async fn apply_proxy_client(
         return Err(format!("未知的客户端目标：{target}"));
     }
 
+    if target == "kiroIde" {
+        crate::kiro::ide::apply_ide("local", false)?;
+        set_proxy_client_connection(target, Some(ProxyClientConnection::Local));
+        log("info", "[Proxy] 已将 Kiro IDE 接入本地反代");
+        return Ok(proxy_client_states(info).await);
+    }
+
     ensure_client_installed(target).await?;
 
     if target == "codexApp" {
@@ -996,6 +1141,8 @@ pub async fn apply_proxy_client(
         _ => return Err(format!("未知的客户端目标：{target}")),
     }
 
+    set_proxy_client_connection(target, Some(ProxyClientConnection::Local));
+
     log(
         "info",
         &format!(
@@ -1007,19 +1154,27 @@ pub async fn apply_proxy_client(
     Ok(proxy_client_states(info).await)
 }
 
-pub async fn restore_proxy_client(
+async fn restore_client_files_inner(
     target: &str,
-    info: &ClientApplyInfo,
     progress: &(dyn Fn(&str) + Send + Sync),
-) -> Result<Vec<ProxyClientState>, String> {
+) -> Result<(), String> {
+    if target == "kiroIde" {
+        crate::kiro::ide::restore_ide()?;
+        set_proxy_client_backup(target, None);
+        set_proxy_client_connection(target, None);
+        log("info", "[Proxy] 已还原 Kiro IDE 配置");
+        return Ok(());
+    }
+
     let backup = get_proxy_client_backup(target)
         .ok_or_else(|| "没有备份，无法还原".to_string())?;
 
     if target == "cursor" {
         cursor::restore_cursor(&backup.files, progress).await?;
         set_proxy_client_backup(target, None);
+        set_proxy_client_connection(target, None);
         log("info", "[Proxy] 已还原 cursor 写入前的配置");
-        return Ok(proxy_client_states(info).await);
+        return Ok(());
     }
 
     if target == "codexApp" {
@@ -1089,9 +1244,133 @@ pub async fn restore_proxy_client(
         deepseek::release_dsh_search_key(target).await?;
     }
     set_proxy_client_backup(target, None);
+    set_proxy_client_connection(target, None);
     log("info", &format!("[Proxy] 已还原 {target} 写入前的配置"));
+    Ok(())
+}
 
+pub async fn restore_proxy_client(
+    target: &str,
+    info: &ClientApplyInfo,
+    progress: &(dyn Fn(&str) + Send + Sync),
+) -> Result<Vec<ProxyClientState>, String> {
+    restore_client_files_inner(target, progress).await?;
     Ok(proxy_client_states(info).await)
+}
+
+/// 将指定客户端接入 API 中转（mode = "relay"），并记录所有权为 `ProxyClientConnection::Relay`。
+pub async fn apply_relay_client(
+    target: &str,
+    provider: &RelayProvider,
+    relay_port: u16,
+) -> Result<ClientApplyInfo, String> {
+    if !TARGETS.contains(&target) {
+        return Err(format!("未知的客户端目标：{target}"));
+    }
+    let protocol = pick_relay_protocol(target, provider).ok_or_else(|| {
+        format!(
+            "供应商「{}」不支持 {} 所需的协议（{}）",
+            provider.name,
+            install::install_label(target),
+            target_protocols(target).join(" / ")
+        )
+    })?;
+    let info = relay_apply_info(target, provider, relay_port)?;
+
+    if target == "kiroIde" {
+        crate::kiro::ide::apply_ide("relay", false)?;
+        set_proxy_client_connection(
+            target,
+            Some(ProxyClientConnection::Relay {
+                provider_id: provider.id.clone(),
+            }),
+        );
+        log(
+            "info",
+            &format!("[Relay] 已将 Kiro IDE 接到供应商「{}」", provider.name),
+        );
+        return Ok(info);
+    }
+
+    ensure_client_installed(target).await?;
+    if target == "codexApp" {
+        codex::quit_codex_app().await?;
+    }
+    snapshot(target).await?;
+
+    let noop = |_line: &str| {};
+    match target {
+        "claudeCode" => claude::apply_claude_code(&info).await?,
+        "claudeApp" => claude::apply_claude_app(&info).await?,
+        "codexApp" => codex::apply_codex_app(&info).await?,
+        "codex" => codex::apply_codex(&info).await?,
+        "deepseek" => deepseek::apply_deepseek(&info).await?,
+        "deepseekApp" => deepseek::apply_deepseek_app(&info).await?,
+        "vscode" => vscode::apply_vscode(&info).await?,
+        "workbuddy" => chinese_ides::apply_workbuddy(&info).await?,
+        "qoder" => chinese_ides::apply_qoder(&info).await?,
+        "zcode" => chinese_ides::apply_zcode(&info).await?,
+        "kimi" => chinese_ides::apply_kimi(&info).await?,
+        "cursor" => {
+            cursor::apply_cursor_with(&info, Some(protocol), Some(&provider.name), &noop).await?
+        }
+        _ => return Err(format!("未知的客户端目标：{target}")),
+    }
+
+    set_proxy_client_connection(
+        target,
+        Some(ProxyClientConnection::Relay {
+            provider_id: provider.id.clone(),
+        }),
+    );
+    if target == "deepseek" || target == "deepseekApp" {
+        let _ = deepseek::release_dsh_search_key(target).await;
+    }
+    log(
+        "info",
+        &format!(
+            "[Relay] 已把 {target} 接到 {}：{}",
+            provider.name,
+            client_files(target).join("、")
+        ),
+    );
+    Ok(info)
+}
+
+/// 还原指定 API 中转客户端，返回空/占位 `ClientApplyInfo` 供调用方刷新状态。
+pub async fn restore_relay_client(target: &str) -> Result<ClientApplyInfo, String> {
+    let noop = |_line: &str| {};
+    restore_client_files_inner(target, &noop).await?;
+    let relay_cfg = crate::store::get_relay_server_config();
+    Ok(ClientApplyInfo {
+        base_url: format!("http://127.0.0.1:{}", relay_cfg.port),
+        api_key: String::new(),
+        model: String::new(),
+        effort: String::new(),
+        models: Vec::new(),
+    })
+}
+
+/// 关闭 API 中转时还原所有归属于 `ProxyClientConnection::Relay` 的客户端。
+pub async fn close_relay_and_restore_all() -> RelayCloseResult {
+    let mut restored = Vec::new();
+    let mut failures = Vec::new();
+    let noop = |_line: &str| {};
+
+    for &target in TARGETS {
+        if !matches!(
+            get_proxy_client_connection(target),
+            Some(ProxyClientConnection::Relay { .. })
+        ) {
+            continue;
+        }
+        match restore_client_files_inner(target, &noop).await {
+            Ok(()) => restored.push(target.to_string()),
+            Err(err) => failures.push(format!("{} · {err}", install::install_label(target))),
+        }
+    }
+
+    RelayCloseResult { restored, failures }
 }
 
 pub async fn open_proxy_client(target: &str) -> Result<(), String> {
@@ -1100,6 +1379,18 @@ pub async fn open_proxy_client(target: &str) -> Result<(), String> {
         "codexApp" => codex::launch_codex_app().await,
         "cursor" => cursor::open_cursor().await,
         "deepseekApp" => deepseek::open_deepseek_app().await,
+        "kiroIde" => {
+            restart_mac_app(
+                "Kiro IDE",
+                "kiroIde",
+                AppRef::Name("Kiro"),
+                &["-x", "Kiro"],
+                Some("代为重启目前只支持 macOS 和 Windows，请手动退出 Kiro IDE 后重新打开"),
+                Some("Kiro IDE 没能自动退出，请手动退出后再打开"),
+                None,
+            )
+            .await
+        }
         "vscode" => vscode::open_vscode().await,
         "workbuddy" => chinese_ides::open_workbuddy().await,
         "qoder" => chinese_ides::open_qoder().await,

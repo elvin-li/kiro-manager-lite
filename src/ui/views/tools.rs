@@ -1,5 +1,6 @@
 use crate::events::{repaint, toast, AppEvent};
 use crate::export::{export_to_xlsx, reveal_exported};
+use crate::i18n::{t, t_fmt};
 use crate::kiro::machine_id::{
     get_machine_id_status, machine_id_location_file, reset_machine_id, restore_machine_id,
 };
@@ -10,11 +11,16 @@ use crate::kiro::permissions::{
 use crate::net::outbound_log::{clear_outbound_domains, list_outbound_domains, list_outbound_events};
 use crate::runtime::spawn;
 use crate::store::{get_settings, set_settings};
+use crate::tools::credits_calc::{
+    calc_kiro_credits_with_rate, format_cny, format_credit, format_usd, left_text, utc_month_range,
+    utc_text, DEFAULT_USD_CNY_RATE, FIRST_UPGRADE_DISCOUNT, KIRO_PLANS, RULES_EFFECTIVE_MS,
+    TRIAL_CREDITS, TRIAL_VALID_MONTHS,
+};
 use crate::tools::network_check::{get_ip_info, test_site};
 use crate::types::{
-    normalize_retry_statuses, IpInfo, MachineIdActionResult, MachineIdSnapshot, MachineIdStatus,
-    OutboundDomainEntry, OutboundRequestEvent, ShellAutoApproveStatus, SiteTestResult, XlsxColumn,
-    XlsxSheet, DEFAULT_AWS_SDK_VERSION, DEFAULT_KIRO_IDE_VERSION, KIRO_SDK_VERSIONS_JSON,
+    IpInfo, MachineIdActionResult, MachineIdSnapshot, MachineIdStatus, OutboundDomainEntry,
+    OutboundRequestEvent, ShellAutoApproveStatus, SiteTestResult, XlsxColumn, XlsxSheet,
+    DEFAULT_AWS_SDK_VERSION, DEFAULT_KIRO_IDE_VERSION, KIRO_SDK_VERSIONS_JSON,
 };
 use crate::ui::helpers::{copy_to_clipboard, format_full_datetime};
 use crate::ui::icons::{paint_icon, Icon};
@@ -25,6 +31,8 @@ use crate::ui::widgets::{
     ant_button, ant_checkbox, ant_select_btn, ant_switch, ant_tag, modal_window, section_card,
     strong, BtnKind, BtnSize,
 };
+use crate::utils::now_ms;
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Timelike, Utc};
 use egui::{
     pos2, vec2, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense,
     Shape, Stroke, Vec2,
@@ -200,8 +208,84 @@ enum ToolsMsg {
     SiteTested(String, SiteTestResult),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolPage {
+    AutoApprove,
+    MachineId,
+    KiroVersion,
+    OutboundDomains,
+    NetworkCheck,
+    KiroCredits,
+}
+
+impl ToolPage {
+    const ALL: [Self; 6] = [
+        Self::AutoApprove,
+        Self::MachineId,
+        Self::KiroVersion,
+        Self::OutboundDomains,
+        Self::NetworkCheck,
+        Self::KiroCredits,
+    ];
+
+    fn title(self) -> String {
+        match self {
+            Self::AutoApprove => t("tools.autoApproveTitle"),
+            Self::MachineId => t("tools.machineIdTitle"),
+            Self::KiroVersion => t("tools.kiroVersionTitle"),
+            Self::OutboundDomains => t("tools.outboundTitle"),
+            Self::NetworkCheck => t("tools.networkTitle"),
+            Self::KiroCredits => t("tools.creditsTitle"),
+        }
+    }
+
+    fn desc(self) -> String {
+        match self {
+            Self::AutoApprove => t("tools.autoApproveDesc"),
+            Self::MachineId => t("tools.machineIdDesc"),
+            Self::KiroVersion => t("tools.kiroVersionDesc"),
+            Self::OutboundDomains => t("tools.outboundDesc"),
+            Self::NetworkCheck => t("tools.networkDesc"),
+            Self::KiroCredits => t("tools.creditsDesc"),
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::AutoApprove => Icon::Zap,
+            Self::MachineId => Icon::Sliders,
+            Self::KiroVersion => Icon::Shield,
+            Self::OutboundDomains => Icon::Globe,
+            Self::NetworkCheck => Icon::Activity,
+            Self::KiroCredits => Icon::BarChart,
+        }
+    }
+
+    fn accent(self) -> Color32 {
+        match self {
+            Self::AutoApprove => Color32::from_rgb(0xfa, 0x8c, 0x16),
+            Self::MachineId => Color32::from_rgb(0x16, 0x77, 0xff),
+            Self::KiroVersion => Color32::from_rgb(0x72, 0x2e, 0xd1),
+            Self::OutboundDomains => Color32::from_rgb(0x13, 0xc2, 0xc2),
+            Self::NetworkCheck => Color32::from_rgb(0x52, 0xc4, 0x1a),
+            Self::KiroCredits => Color32::from_rgb(0xeb, 0x2f, 0x96),
+        }
+    }
+}
+
+const CREDITS_SOURCES: [(&str, &str); 2] = [
+    ("tools.creditsSourceBilling", "https://kiro.dev/docs/billing/"),
+    (
+        "tools.creditsSourceTrial",
+        "https://kiro.dev/blog/kiros-new-free-trial-gives-you-500-extra-credits/",
+    ),
+];
+
 pub struct ToolsViewState {
-    initialized: bool,
+    active_tool: Option<ToolPage>,
+    shell_init: bool,
+    machine_init: bool,
+    network_init: bool,
     tx: Sender<ToolsMsg>,
     rx: Receiver<ToolsMsg>,
 
@@ -210,12 +294,6 @@ pub struct ToolsViewState {
     shell_loading: bool,
     shell_busy: bool,
     shell_confirm_open: bool,
-
-    // Gateway retry drafts
-    max_attempts_draft: u32,
-    retry_delay_draft: u64,
-    last_synced_attempts: u32,
-    last_synced_delay: u64,
 
     // Machine ID
     machine_status: Option<MachineIdStatus>,
@@ -245,24 +323,44 @@ pub struct ToolsViewState {
     ip_loading: bool,
     site_results: HashMap<String, SiteTestResult>,
     site_testing: HashMap<String, bool>,
+
+    // Credits calculator
+    credits_mode_custom: bool,
+    credits_first_upgrade: bool,
+    credits_currency_cny: bool,
+    credits_cny_rate: f64,
+    credits_cny_rate_draft: String,
+    credits_rate_modal_open: bool,
+    credits_selected_plan: usize,
+    credits_custom_year: i32,
+    credits_custom_month: u32,
+    credits_custom_day: u32,
+    credits_custom_hour: u32,
+    credits_custom_min: u32,
+    credits_custom_sec: u32,
+    credits_custom_ts_input: String,
 }
 
 impl Default for ToolsViewState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         let settings = get_settings();
+        let init_ms = now_ms().max(RULES_EFFECTIVE_MS);
+        let init_dt: DateTime<Utc> = Utc
+            .timestamp_millis_opt(init_ms)
+            .single()
+            .unwrap_or_else(Utc::now);
         Self {
-            initialized: false,
+            active_tool: None,
+            shell_init: false,
+            machine_init: false,
+            network_init: false,
             tx,
             rx,
             shell_status: None,
             shell_loading: false,
             shell_busy: false,
             shell_confirm_open: false,
-            max_attempts_draft: settings.gateway_retry_max_attempts,
-            retry_delay_draft: settings.gateway_retry_delay_ms,
-            last_synced_attempts: settings.gateway_retry_max_attempts,
-            last_synced_delay: settings.gateway_retry_delay_ms,
             machine_status: None,
             machine_loading: false,
             machine_busy: None,
@@ -284,6 +382,20 @@ impl Default for ToolsViewState {
             ip_loading: false,
             site_results: HashMap::new(),
             site_testing: HashMap::new(),
+            credits_mode_custom: false,
+            credits_first_upgrade: true,
+            credits_currency_cny: false,
+            credits_cny_rate: DEFAULT_USD_CNY_RATE,
+            credits_cny_rate_draft: format!("{DEFAULT_USD_CNY_RATE}"),
+            credits_rate_modal_open: false,
+            credits_selected_plan: 1,
+            credits_custom_year: init_dt.year(),
+            credits_custom_month: init_dt.month(),
+            credits_custom_day: init_dt.day(),
+            credits_custom_hour: init_dt.hour(),
+            credits_custom_min: init_dt.minute(),
+            credits_custom_sec: init_dt.second(),
+            credits_custom_ts_input: utc_text(init_ms),
         }
     }
 }
@@ -291,15 +403,27 @@ impl Default for ToolsViewState {
 impl ToolsViewState {
     pub fn on_event(&mut self, _event: &AppEvent) {}
 
-    fn ensure_init(&mut self) {
-        if self.initialized {
-            return;
+    fn ensure_tool_init(&mut self, page: ToolPage) {
+        match page {
+            ToolPage::AutoApprove if !self.shell_init => {
+                self.shell_init = true;
+                self.refresh_shell(false);
+            }
+            ToolPage::MachineId if !self.machine_init => {
+                self.machine_init = true;
+                self.refresh_machine_id(false);
+            }
+            ToolPage::OutboundDomains => {
+                if self.outbound_last_poll.elapsed() >= Duration::from_secs(2) {
+                    self.refresh_outbound();
+                }
+            }
+            ToolPage::NetworkCheck if !self.network_init => {
+                self.network_init = true;
+                self.refresh_network_all();
+            }
+            _ => {}
         }
-        self.initialized = true;
-        self.refresh_shell(false);
-        self.refresh_machine_id(false);
-        self.refresh_outbound();
-        self.refresh_network_all();
     }
 
     fn drain_messages(&mut self) {
@@ -311,7 +435,7 @@ impl ToolsViewState {
                         Ok(s) => {
                             self.shell_status = Some(s);
                             if notify {
-                                toast("success", "已重新检测权限配置");
+                                toast("success", t("tools.autoApproveRechecked"));
                             }
                         }
                         Err(e) => toast("error", e),
@@ -328,21 +452,31 @@ impl ToolsViewState {
                             self.shell_status = Some(s);
                             self.shell_confirm_open = false;
                             if enabled {
-                                toast("success", "已开启，Kiro 会立即生效，无需重启");
+                                toast("success", t("tools.autoApproveEnabled"));
                             } else if had_backup {
-                                toast("success", "已关闭并还原开启前的配置");
+                                toast("success", t("tools.autoApproveDisabledRestored"));
                             } else {
-                                toast("success", "已关闭，已移除本应用写入的放行项");
+                                toast("success", t("tools.autoApproveDisabledRemoved"));
                             }
                         }
-                        Err(e) => toast("error", format!("操作失败：{e}")),
+                        Err(e) => toast(
+                            "error",
+                            format!(
+                                "{}: {e}",
+                                if enabled {
+                                    t("tools.autoApproveEnableFailed")
+                                } else {
+                                    t("tools.autoApproveDisableFailed")
+                                }
+                            ),
+                        ),
                     }
                 }
                 ToolsMsg::MachineStatus { status, notify } => {
                     self.machine_loading = false;
                     self.machine_status = Some(status);
                     if notify {
-                        toast("success", "已重新读取机器码");
+                        toast("success", t("tools.machineIdReread"));
                     }
                 }
                 ToolsMsg::MachineAction { res, done_label } => {
@@ -350,23 +484,35 @@ impl ToolsViewState {
                     match res {
                         Ok(action_res) => {
                             self.machine_status = Some(action_res.status);
-                            let ide = if action_res.ide_closed {
+                            let done_str = t(done_label);
+                            let msg = if action_res.ide_closed {
                                 if action_res.ide_restarted {
-                                    "，Kiro IDE 已重启"
+                                    t_fmt(
+                                        "tools.machineIdIdeRestarted",
+                                        &[("done", done_str.as_str())],
+                                    )
                                 } else {
-                                    "，Kiro IDE 已关闭，请手动打开"
+                                    t_fmt(
+                                        "tools.machineIdIdeClosed",
+                                        &[("done", done_str.as_str())],
+                                    )
                                 }
                             } else {
-                                "，下次启动 Kiro IDE 时生效"
+                                t_fmt(
+                                    "tools.machineIdIdeNextStart",
+                                    &[("done", done_str.as_str())],
+                                )
                             };
                             if action_res.warnings.is_empty() {
-                                toast("success", format!("{done_label}{ide}"));
+                                toast("success", msg);
                             } else {
+                                let sep = t("tools.machineIdWarningSep");
+                                let warnings = action_res.warnings.join(&sep);
                                 toast(
                                     "warn",
-                                    format!(
-                                        "{done_label}{ide}；部分位置未写入：{}",
-                                        action_res.warnings.join("；")
+                                    t_fmt(
+                                        "tools.machineIdPartialWritten",
+                                        &[("result", msg.as_str()), ("warnings", warnings.as_str())],
                                     ),
                                 );
                             }
@@ -472,7 +618,7 @@ impl ToolsViewState {
             let res = reset_machine_id().await;
             let _ = tx.send(ToolsMsg::MachineAction {
                 res,
-                done_label: "机器码已重置",
+                done_label: "tools.machineIdResetDone",
             });
             repaint();
         });
@@ -488,7 +634,7 @@ impl ToolsViewState {
             let res = restore_machine_id().await;
             let _ = tx.send(ToolsMsg::MachineAction {
                 res,
-                done_label: "已恢复原始机器码",
+                done_label: "tools.machineIdRestoreDone",
             });
             repaint();
         });
@@ -550,30 +696,176 @@ impl ToolsViewState {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, shared: &mut UiShared<'_>) {
-        self.ensure_init();
         self.drain_messages();
 
-        if self.outbound_last_poll.elapsed() >= Duration::from_secs(2) {
-            self.refresh_outbound();
+        let Some(page) = self.active_tool else {
+            self.show_tool_grid(ui, shared);
+            return;
+        };
+
+        self.ensure_tool_init(page);
+        match page {
+            ToolPage::OutboundDomains => {
+                ui.ctx().request_repaint_after(Duration::from_secs(2));
+            }
+            ToolPage::KiroCredits if !self.credits_mode_custom => {
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+            _ => {}
         }
-        ui.ctx().request_repaint_after(Duration::from_secs(2));
 
-        self.show_shell_auto_approve_card(ui, shared);
-        ui.add_space(16.0);
-        self.show_gateway_retry_card(ui, shared);
-        ui.add_space(16.0);
-        self.show_machine_id_card(ui, shared);
-        ui.add_space(16.0);
-        self.show_kiro_version_card(ui, shared);
-        ui.add_space(16.0);
-        self.show_outbound_domains_card(ui, shared);
-        ui.add_space(16.0);
-        self.show_network_check_card(ui, shared);
+        let pal = shared.palette;
+        let back_clicked = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                let back_label = format!("← {}", t("tools.backToTools"));
+                let clicked = ant_button(
+                    ui,
+                    pal,
+                    &back_label,
+                    BtnKind::Default,
+                    BtnSize::Middle,
+                    None,
+                )
+                .clicked();
+                let (sep_r, _) = ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                ui.painter().line_segment(
+                    [sep_r.center_top(), sep_r.center_bottom()],
+                    Stroke::new(1.0, pal.border),
+                );
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                paint_icon(ui.painter(), ir, page.icon(), page.accent());
+                ui.label(strong(page.title(), 16.0).color(pal.text_primary));
+                clicked
+            })
+            .inner;
 
-        self.show_shell_confirm_modal(ui.ctx(), shared);
-        self.show_machine_confirm_modals(ui.ctx(), shared);
-        self.show_kiro_version_modals(ui.ctx(), shared);
-        self.show_outbound_detail_modal(ui.ctx(), shared);
+        if back_clicked {
+            self.active_tool = None;
+            return;
+        }
+        ui.add_space(14.0);
+
+        match page {
+            ToolPage::AutoApprove => {
+                self.show_shell_auto_approve_card(ui, shared);
+                self.show_shell_confirm_modal(ui.ctx(), shared);
+            }
+            ToolPage::MachineId => {
+                self.show_machine_id_card(ui, shared);
+                self.show_machine_confirm_modals(ui.ctx(), shared);
+            }
+            ToolPage::KiroVersion => {
+                self.show_kiro_version_card(ui, shared);
+                self.show_kiro_version_modals(ui.ctx(), shared);
+            }
+            ToolPage::OutboundDomains => {
+                self.show_outbound_domains_card(ui, shared);
+                self.show_outbound_detail_modal(ui.ctx(), shared);
+            }
+            ToolPage::NetworkCheck => {
+                self.show_network_check_card(ui, shared);
+            }
+            ToolPage::KiroCredits => {
+                self.show_credits_calc_card(ui, shared);
+                self.show_credits_rate_modal(ui.ctx(), shared);
+            }
+        }
+    }
+
+    fn show_tool_grid(&mut self, ui: &mut egui::Ui, shared: &mut UiShared<'_>) {
+        let pal = shared.palette;
+        let avail_w = ui.available_width().max(240.0);
+        let cols = if avail_w >= 820.0 {
+            3usize
+        } else if avail_w >= 520.0 {
+            2usize
+        } else {
+            1usize
+        };
+        let gap = 16.0;
+        let tile_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(200.0);
+        let tile_h = 156.0;
+        let mut opened: Option<ToolPage> = None;
+
+        for row in ToolPage::ALL.chunks(cols) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for &page in row {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(tile_w, tile_h), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if ui.is_rect_visible(rect) {
+                        let accent = page.accent();
+                        let fill = if resp.hovered() {
+                            pal.fill_hover
+                        } else {
+                            pal.bg_card
+                        };
+                        let border = if resp.hovered() { accent } else { pal.border };
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(12),
+                            fill,
+                            Stroke::new(if resp.hovered() { 1.4 } else { 1.0 }, border),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        // Colored circular icon badge matching upstream .tile-icon
+                        let cx = rect.center().x;
+                        let icon_center = pos2(cx, rect.min.y + 42.0);
+                        ui.painter().circle_filled(icon_center, 22.0, accent);
+                        let icon_rect = Rect::from_center_size(icon_center, Vec2::splat(20.0));
+                        paint_icon(ui.painter(), icon_rect, page.icon(), Color32::WHITE);
+
+                        // Title
+                        let title = page.title();
+                        let title_g = ui.painter().layout_no_wrap(
+                            title,
+                            FontId::new(15.0, egui::FontFamily::Name("bold".into())),
+                            pal.text_primary,
+                        );
+                        ui.painter().galley(
+                            pos2(cx - title_g.size().x * 0.5, rect.min.y + 76.0),
+                            title_g,
+                            pal.text_primary,
+                        );
+
+                        // Description (wrapped inside tile padding, max 2 lines visually)
+                        let desc = page.desc();
+                        let desc_w = (tile_w - 32.0).max(120.0);
+                        let desc_g = ui.painter().layout(
+                            desc,
+                            FontId::proportional(12.5),
+                            pal.text_muted,
+                            desc_w,
+                        );
+                        let desc_y = rect.min.y + 102.0;
+                        let clip = Rect::from_min_max(
+                            pos2(rect.min.x + 14.0, desc_y),
+                            pos2(rect.max.x - 14.0, rect.max.y - 12.0),
+                        );
+                        let clipped = ui.painter().with_clip_rect(clip);
+                        clipped.galley(
+                            pos2(cx - desc_g.size().x * 0.5, desc_y),
+                            desc_g,
+                            pal.text_muted,
+                        );
+                    }
+                    if resp.on_hover_text(page.desc()).clicked() {
+                        opened = Some(page);
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        if let Some(p) = opened {
+            self.active_tool = Some(p);
+            self.ensure_tool_init(p);
+        }
     }
 
     fn show_shell_auto_approve_card(&mut self, ui: &mut egui::Ui, shared: &mut UiShared<'_>) {
@@ -600,31 +892,36 @@ impl ToolsViewState {
                         ui,
                         pal,
                         Icon::Zap,
-                        "自动同意 AI 操作（命令 / 文件 / 网络）",
+                        &t("tools.autoApproveCardTitle"),
                         |ui| {
                             let (lbl, tc) = if enabled {
-                                ("已开启", TagColor::Success)
+                                (t("common.enabled"), TagColor::Success)
                             } else if partial {
-                                ("部分生效", TagColor::Warning)
+                                (t("tools.autoApprovePartial"), TagColor::Warning)
                             } else {
-                                ("未开启", TagColor::Default)
+                                (t("common.disabled"), TagColor::Default)
                             };
-                            ant_tag(ui, pal, lbl, tc);
+                            ant_tag(ui, pal, &lbl, tc);
                         },
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(
-                            "开启后 Kiro 执行终端命令、读写文件、发起网络请求与网络搜索都不再逐条弹出确认框，直接放行。",
-                        )
-                        .size(13.5)
-                        .color(pal.text_primary),
+                        RichText::new(t("tools.autoApproveCardDesc"))
+                            .size(13.5)
+                            .color(pal.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(
-                            "Kiro 不同版本用了两套机制，本工具同时写入以覆盖两者：0.x 走 IDE 设置 kiroAgent.trustedCommands（加入通配项 *，并临时清空优先级更高的 commandDenylist，仅对终端命令生效）；1.0+ 走 permissions.yaml（追加不带 match 的 shell / fs_read / fs_write / web_fetch / web_search allow 规则）。你原有的配置会被完整备份，关闭开关即还原。",
-                        )
+                        RichText::new(t_fmt(
+                            "tools.autoApproveHint",
+                            &[
+                                ("trusted", "kiroAgent.trustedCommands"),
+                                ("wildcard", "*"),
+                                ("denylist", "commandDenylist"),
+                                ("permissions", "permissions.yaml"),
+                                ("tools", "shell / fs_read / fs_write / web_fetch / web_search"),
+                            ],
+                        ))
                         .size(12.0)
                         .color(pal.text_muted),
                     );
@@ -663,7 +960,7 @@ impl ToolsViewState {
                     pal,
                     pal.warning,
                     Icon::AlertTriangle,
-                    "存在优先级更高的拒绝规则，命令仍可能被拦下",
+                    &t("tools.autoApproveDenyConflict"),
                     detail,
                 );
             } else if external_allow {
@@ -673,7 +970,7 @@ impl ToolsViewState {
                     pal,
                     pal.info,
                     Icon::Info,
-                    "检测到你自己已配置了放行规则（shell、文件读写、网络请求与搜索均为不带 match 的 allow），这些操作本来就不会弹窗。这些规则不属于本应用，关闭开关时不会改动它们。",
+                    &t("tools.autoApproveExternalAllow"),
                     None,
                 );
             }
@@ -704,11 +1001,26 @@ impl ToolsViewState {
                                             .color(pal.text_primary),
                                     );
                                     if !target.writable {
-                                        ant_tag(ui, pal, "不可用", TagColor::Default);
+                                        ant_tag(
+                                            ui,
+                                            pal,
+                                            &t("tools.autoApproveUnavailable"),
+                                            TagColor::Default,
+                                        );
                                     } else if target.applied {
-                                        ant_tag(ui, pal, "已生效", TagColor::Success);
+                                        ant_tag(
+                                            ui,
+                                            pal,
+                                            &t("tools.autoApproveApplied"),
+                                            TagColor::Success,
+                                        );
                                     } else {
-                                        ant_tag(ui, pal, "未写入", TagColor::Default);
+                                        ant_tag(
+                                            ui,
+                                            pal,
+                                            &t("tools.autoApproveNotWritten"),
+                                            TagColor::Default,
+                                        );
                                     }
                                 });
 
@@ -768,7 +1080,7 @@ impl ToolsViewState {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("修改后 Kiro 立即生效，无需重启")
+                    RichText::new(t("tools.autoApproveNoRestartTip"))
                         .size(12.0)
                         .color(pal.text_muted),
                 );
@@ -777,7 +1089,7 @@ impl ToolsViewState {
                         if ant_button(
                             ui,
                             pal,
-                            "重新检测",
+                            &t("tools.autoApproveRecheck"),
                             BtnKind::Default,
                             BtnSize::Small,
                             Some(Icon::Refresh),
@@ -801,48 +1113,55 @@ impl ToolsViewState {
         modal_window(
             ctx,
             "tools_shell_confirm",
-            "开启前请确认风险",
+            &t("tools.autoApproveConfirmTitle"),
             560.0,
             &mut open,
             |ui| {
-                ui.label(
-                    RichText::new(
-                        "开启后，Kiro 执行终端命令、读写文件、发起网络请求与网络搜索都不再需要你逐条确认。",
-                    )
-                    .size(13.5),
-                );
+                ui.label(RichText::new(t("tools.autoApproveConfirmLead")).size(13.5));
                 ui.add_space(10.0);
                 ant_alert(
                     ui,
                     pal,
                     pal.danger,
                     Icon::AlertTriangle,
-                    "这等于把终端、文件系统和网络访问都交给 AI",
-                    Some(
-                        "包括 rm -rf、del、Remove-Item 等破坏性命令，以及任意文件的读写、任意网址的请求都会直接执行，并且开启期间会临时清空你的命令拒绝名单。若 AI 被网页等外部内容里的指令误导，也没有人工关卡。",
-                    ),
+                    &t("tools.autoApproveRiskTitle"),
+                    Some(t("tools.autoApproveRiskDesc").as_str()),
                 );
                 ui.add_space(10.0);
-                for line in [
-                    "• 写入 Kiro IDE 设置的 kiroAgent.trustedCommands 与 ~/.kiro/settings/permissions.yaml（放行 shell、文件读写、网络请求与搜索），均为追加方式，你原有条目保持不变。",
-                    "• 开启前的原值会被完整备份，关闭开关时原样还原（原本没有的键或文件会被删除）。",
-                    "• Kiro 实时读取设置并监听权限文件，无需重启。",
-                    "• 建议只在自己信任的项目里临时开启，用完及时关闭。",
-                ] {
-                    ui.label(RichText::new(line).size(12.5).color(pal.text_muted));
+                let p_write = t_fmt(
+                    "tools.autoApprovePointWrite",
+                    &[
+                        ("trusted", "kiroAgent.trustedCommands"),
+                        ("permissions", "~/.kiro/settings/permissions.yaml"),
+                    ],
+                );
+                let p_backup = t("tools.autoApprovePointBackup");
+                let no_restart = t("tools.autoApproveNoRestart");
+                let p_hot = t_fmt(
+                    "tools.autoApprovePointHotReload",
+                    &[("noRestart", no_restart.as_str())],
+                );
+                let p_trust = t("tools.autoApprovePointTrust");
+                for line in [p_write, p_backup, p_hot, p_trust] {
+                    ui.label(
+                        RichText::new(format!("• {line}"))
+                            .size(12.5)
+                            .color(pal.text_muted),
+                    );
                     ui.add_space(2.0);
                 }
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ok_lbl = if self.shell_busy {
+                            t("common.loading")
+                        } else {
+                            t("tools.autoApproveConfirmOk")
+                        };
                         if solid_danger_button(
                             ui,
                             pal,
-                            if self.shell_busy {
-                                "开启中…"
-                            } else {
-                                "我已了解风险，仍要开启"
-                            },
+                            &ok_lbl,
                             BtnSize::Middle,
                             Some(Icon::Check),
                             !self.shell_busy,
@@ -852,8 +1171,15 @@ impl ToolsViewState {
                             confirm_req = true;
                         }
                         ui.add_enabled_ui(!self.shell_busy, |ui| {
-                            if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
-                                .clicked()
+                            if ant_button(
+                                ui,
+                                pal,
+                                &t("common.cancel"),
+                                BtnKind::Default,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
                             {
                                 close_req = true;
                             }
@@ -868,190 +1194,869 @@ impl ToolsViewState {
         }
     }
 
-    fn show_gateway_retry_card(&mut self, ui: &mut egui::Ui, shared: &mut UiShared<'_>) {
+    fn credits_custom_ms(&self) -> i64 {
+        let max_day = days_in_month(self.credits_custom_year, self.credits_custom_month);
+        let d = self.credits_custom_day.clamp(1, max_day);
+        let h = self.credits_custom_hour.min(23);
+        let min = self.credits_custom_min.min(59);
+        let s = self.credits_custom_sec.min(59);
+        let raw = NaiveDate::from_ymd_opt(self.credits_custom_year, self.credits_custom_month, d)
+            .and_then(|nd| nd.and_hms_opt(h, min, s))
+            .map(|ndt| ndt.and_utc().timestamp_millis())
+            .unwrap_or(RULES_EFFECTIVE_MS);
+        raw.max(RULES_EFFECTIVE_MS)
+    }
+
+    fn set_credits_custom_ms(&mut self, ms: i64) {
+        let clamped = if ms < RULES_EFFECTIVE_MS {
+            toast("warn", t("tools.creditsBeforeEffective"));
+            RULES_EFFECTIVE_MS
+        } else {
+            ms
+        };
+        let dt: DateTime<Utc> = Utc
+            .timestamp_millis_opt(clamped)
+            .single()
+            .unwrap_or_else(Utc::now);
+        self.credits_custom_year = dt.year();
+        self.credits_custom_month = dt.month();
+        self.credits_custom_day = dt.day();
+        self.credits_custom_hour = dt.hour();
+        self.credits_custom_min = dt.minute();
+        self.credits_custom_sec = dt.second();
+        self.credits_custom_ts_input = utc_text(clamped);
+    }
+
+    fn show_credits_calc_card(&mut self, ui: &mut egui::Ui, shared: &mut UiShared<'_>) {
         let pal = shared.palette;
-        let settings = get_settings();
-        if settings.gateway_retry_max_attempts != self.last_synced_attempts {
-            self.max_attempts_draft = settings.gateway_retry_max_attempts;
-            self.last_synced_attempts = settings.gateway_retry_max_attempts;
-        }
-        if settings.gateway_retry_delay_ms != self.last_synced_delay {
-            self.retry_delay_draft = settings.gateway_retry_delay_ms;
-            self.last_synced_delay = settings.gateway_retry_delay_ms;
-        }
+        let calc_at = if self.credits_mode_custom {
+            self.credits_custom_ms()
+        } else {
+            now_ms().max(RULES_EFFECTIVE_MS)
+        };
+        let rate = if self.credits_cny_rate.is_finite() && self.credits_cny_rate > 0.0 {
+            self.credits_cny_rate
+        } else {
+            DEFAULT_USD_CNY_RATE
+        };
+        let res = calc_kiro_credits_with_rate(calc_at, self.credits_first_upgrade, rate);
+        let renew_date: String = utc_text(res.end).chars().take(10).collect();
+        let use_cny = self.credits_currency_cny;
+        let fmt_money = |usd_val: f64, places: usize| -> String {
+            if use_cny {
+                format_cny(usd_val * rate, places)
+            } else {
+                format_usd(usd_val, places)
+            }
+        };
 
-        let auto_retry = settings.gateway_auto_retry_throttle;
-        let selected = normalize_retry_statuses(&settings.gateway_retry_statuses);
-
+        // Card 1: Overview & Time Controls
         section_card(ui, pal, |ui| {
-            let mut next = auto_retry;
-            let mut switch_changed = false;
-
-            tool_row_header(
-                ui,
-                56.0,
-                |ui| {
-                    tool_title_bar(ui, pal, Icon::Zap, "网关错误自动续接", |ui| {
-                        let (lbl, tc) = if auto_retry {
-                            ("已开启", TagColor::Success)
-                        } else {
-                            ("未开启", TagColor::Default)
-                        };
-                        ant_tag(ui, pal, lbl, tc);
-                    });
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(
-                            "开启后 API Key 网关遇到 Kiro 限流会自己等待并重发，对话不会中断，无需手动点继续。",
-                        )
-                        .size(13.5)
-                        .color(pal.text_primary),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Kiro 风控限流时会返回 Too many requests, please wait before trying again，IDE 收到后就中断当前回答。网关在把响应交给 IDE 之前拦下这类错误，用同一个 API Key 重发，不会替换成别的 Key，额度消耗仍然记在当前 Key 上。本周期额度已用尽的情况不会重试，会直接透传让你及时发现。",
-                        )
-                        .size(12.0)
-                        .color(pal.text_muted),
-                    );
-                },
-                |ui| {
-                    if ant_switch(ui, pal, &mut next).changed() {
-                        switch_changed = true;
-                    }
-                },
+            tool_title_bar(ui, pal, Icon::BarChart, &t("tools.creditsOverviewTitle"), |_| {});
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(t("tools.creditsOverviewDesc"))
+                    .size(13.0)
+                    .color(pal.text_muted),
             );
+            ui.add_space(12.0);
 
-            if switch_changed {
-                let mut patch = serde_json::Map::new();
-                patch.insert("gatewayAutoRetryThrottle".into(), Value::Bool(next));
-                if next && selected.is_empty() {
-                    patch.insert(
-                        "gatewayRetryStatuses".into(),
-                        json!(RECOMMENDED_RETRY_STATUSES),
-                    );
-                }
-                set_settings(Value::Object(patch));
-                shared.push(UiAction::ApplyThemeSettings);
-                toast(
-                    "success",
-                    if next {
-                        "已开启：命中所选错误时网关会自动重试，不会更换 Key"
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                if ant_button(
+                    ui,
+                    pal,
+                    &t("tools.creditsModeLive"),
+                    if !self.credits_mode_custom {
+                        BtnKind::Primary
                     } else {
-                        "已关闭：错误会直接透传给 Kiro IDE"
+                        BtnKind::Default
                     },
-                );
+                    BtnSize::Middle,
+                    Some(Icon::Clock),
+                )
+                .clicked()
+                {
+                    self.credits_mode_custom = false;
+                }
+                if ant_button(
+                    ui,
+                    pal,
+                    &t("tools.creditsModeCustom"),
+                    if self.credits_mode_custom {
+                        BtnKind::Primary
+                    } else {
+                        BtnKind::Default
+                    },
+                    BtnSize::Middle,
+                    Some(Icon::Calendar),
+                )
+                .clicked()
+                    && !self.credits_mode_custom
+                {
+                    self.credits_mode_custom = true;
+                    let cur = (now_ms() / 1000) * 1000;
+                    self.set_credits_custom_ms(cur);
+                }
+            });
+
+            if self.credits_mode_custom {
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(pal.bg_block)
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        let (m_start, m_end) = utc_month_range(calc_at);
+                        let max_day = days_in_month(self.credits_custom_year, self.credits_custom_month);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                            ui.label(RichText::new("UTC").size(12.5).color(pal.text_muted));
+                            let mut changed = false;
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.credits_custom_year)
+                                        .range(2026..=2035)
+                                        .suffix(" -"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.credits_custom_month)
+                                        .range(1..=12)
+                                        .suffix(" -"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.credits_custom_day)
+                                        .range(1..=max_day),
+                                )
+                                .changed();
+                            ui.add_space(6.0);
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.credits_custom_hour)
+                                        .range(0..=23)
+                                        .suffix(" :"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.credits_custom_min)
+                                        .range(0..=59)
+                                        .suffix(" :"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut self.credits_custom_sec)
+                                        .range(0..=59),
+                                )
+                                .changed();
+                            if changed {
+                                let clamped = self.credits_custom_ms();
+                                self.set_credits_custom_ms(clamped);
+                            }
+
+                            ui.add_space(8.0);
+                            if ant_button(ui, pal, "月初", BtnKind::Default, BtnSize::Small, None)
+                                .clicked()
+                            {
+                                self.set_credits_custom_ms(m_start);
+                            }
+                            if ant_button(ui, pal, "月中", BtnKind::Default, BtnSize::Small, None)
+                                .clicked()
+                            {
+                                let mid = m_start + (m_end - m_start) / 2;
+                                self.set_credits_custom_ms(mid);
+                            }
+                            if ant_button(ui, pal, "月末", BtnKind::Default, BtnSize::Small, None)
+                                .clicked()
+                            {
+                                self.set_credits_custom_ms(m_end - 3_600_000);
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let mut day_f = self.credits_custom_day.clamp(1, max_day) as f32;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut day_f, 1.0..=(max_day as f32))
+                                        .step_by(1.0)
+                                        .text("UTC 日"),
+                                )
+                                .changed()
+                            {
+                                self.credits_custom_day = day_f.round() as u32;
+                                let clamped = self.credits_custom_ms();
+                                self.set_credits_custom_ms(clamped);
+                            }
+                            ui.add_space(8.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.credits_custom_ts_input)
+                                    .hint_text("YYYY-MM-DD HH:MM:SS")
+                                    .desired_width(165.0),
+                            );
+                            let apply_clicked = ant_button(
+                                ui,
+                                pal,
+                                &t("common.apply"),
+                                BtnKind::Default,
+                                BtnSize::Small,
+                                None,
+                            )
+                            .clicked();
+                            if apply_clicked
+                                || (resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                let s = self.credits_custom_ts_input.trim();
+                                if let Ok(ndt) =
+                                    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
+                                {
+                                    self.set_credits_custom_ms(ndt.and_utc().timestamp_millis());
+                                } else if let Ok(ms) = s.parse::<i64>() {
+                                    self.set_credits_custom_ms(ms);
+                                } else {
+                                    toast("warn", "请输入 YYYY-MM-DD HH:MM:SS 或毫秒时间戳");
+                                }
+                            }
+                        });
+                    });
             }
 
             ui.add_space(14.0);
-            subtle_divider(ui, pal);
-            ui.add_space(12.0);
+            ui.columns(4, |cols| {
+                credits_stat_box(
+                    &mut cols[0],
+                    pal,
+                    &if self.credits_mode_custom {
+                        t("tools.creditsPickedTime")
+                    } else {
+                        t("tools.creditsNowTime")
+                    },
+                    &utc_text(calc_at),
+                    pal.text_primary,
+                );
+                credits_stat_box(
+                    &mut cols[1],
+                    pal,
+                    &t("tools.creditsMonthLeft"),
+                    &left_text(res.left_sec),
+                    pal.text_primary,
+                );
+                credits_stat_box(
+                    &mut cols[2],
+                    pal,
+                    &t("tools.creditsLeftRatio"),
+                    &format!("{:.6}%", res.fraction * 100.0),
+                    pal.primary,
+                );
+                credits_stat_box(
+                    &mut cols[3],
+                    pal,
+                    &t("tools.creditsNextRenew"),
+                    &renew_date,
+                    pal.text_primary,
+                );
+            });
+        });
 
-            ui.add_enabled_ui(auto_retry, |ui| {
+        ui.add_space(16.0);
+
+        // Card 2: Selected Plan Summary & Comparison Table
+        section_card(ui, pal, |ui| {
+            let status_base = if self.credits_mode_custom {
+                let ut = utc_text(calc_at);
+                t_fmt("tools.creditsStatusCustom", &[("time", ut.as_str())])
+            } else {
+                t("tools.creditsStatusLive")
+            };
+            let status_text = if use_cny {
+                let rate_s = format!("{rate}");
+                t_fmt(
+                    "tools.creditsStatusWithRate",
+                    &[("status", status_base.as_str()), ("rate", rate_s.as_str())],
+                )
+            } else {
+                status_base
+            };
+
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
+                    tool_title_bar(
+                        ui,
+                        pal,
+                        Icon::Activity,
+                        &if self.credits_mode_custom {
+                            t("tools.creditsTableTitleCustom")
+                        } else {
+                            t("tools.creditsTableTitleLive")
+                        },
+                        |_| {},
+                    );
+                    ui.label(RichText::new(status_text).size(12.0).color(pal.text_muted));
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let cur_label = if use_cny {
+                        let rs = format!("{rate}");
+                        t_fmt("tools.creditsCurrencyCny", &[("rate", rs.as_str())])
+                    } else {
+                        t("tools.creditsCurrencyUsd")
+                    };
+                    let cur_resp = ant_select_btn(
+                        ui,
+                        pal,
+                        &cur_label,
+                        Some(170.0),
+                        BtnSize::Middle,
+                        None,
+                        false,
+                    );
+                    egui::Popup::menu(&cur_resp)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(160.0);
+                            if ui
+                                .selectable_label(!use_cny, t("tools.creditsMenuUsd"))
+                                .clicked()
+                            {
+                                self.credits_currency_cny = false;
+                                ui.close();
+                            }
+                            if ui
+                                .selectable_label(use_cny, t("tools.creditsMenuCny"))
+                                .clicked()
+                            {
+                                self.credits_cny_rate_draft = format!("{rate}");
+                                self.credits_rate_modal_open = true;
+                                ui.close();
+                            }
+                        });
+
+                    if ant_button(
+                        ui,
+                        pal,
+                        &t("tools.creditsNotFirstUpgrade"),
+                        if !self.credits_first_upgrade {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Default
+                        },
+                        BtnSize::Middle,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.credits_first_upgrade = false;
+                    }
+                    if ant_button(
+                        ui,
+                        pal,
+                        &t("tools.creditsFirstUpgrade"),
+                        if self.credits_first_upgrade {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Default
+                        },
+                        BtnSize::Middle,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.credits_first_upgrade = true;
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            let note_text = if self.credits_first_upgrade {
+                let trial_s = format!("{TRIAL_CREDITS:.0}");
+                format!(
+                    "{}: {}",
+                    t("tools.creditsNoteFirstTitle"),
+                    t_fmt(
+                        "tools.creditsNoteFirst",
+                        &[("title", ""), ("trial", trial_s.as_str())],
+                    )
+                    .trim_start_matches('：')
+                    .trim_start_matches(':')
+                    .trim()
+                )
+            } else {
+                t_fmt(
+                    "tools.creditsNoteNotFirst",
+                    &[("title", t("tools.creditsNotFirstUpgrade").as_str())],
+                )
+            };
+            ant_alert(ui, pal, pal.primary, Icon::Info, &note_text, None);
+
+            // Interactive Plan Selector Chips + Highlighted Detail Card
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                for (idx, plan) in KIRO_PLANS.iter().enumerate() {
+                    let selected = self.credits_selected_plan == idx;
+                    let lbl = if plan.price == 0.0 {
+                        format!("{} ({})", plan.name, t("tools.creditsFree"))
+                    } else {
+                        format!("{} (${:.0})", plan.name, plan.price)
+                    };
+                    if ant_button(
+                        ui,
+                        pal,
+                        &lbl,
+                        if selected {
+                            BtnKind::Primary
+                        } else {
+                            BtnKind::Default
+                        },
+                        BtnSize::Small,
+                        None,
+                    )
+                    .clicked()
+                    {
+                        self.credits_selected_plan = idx;
+                    }
+                }
+            });
+
+            if let Some(sel) = res.rows.get(self.credits_selected_plan) {
+                ui.add_space(10.0);
+                Frame::new()
+                    .fill(pal.bg_block)
+                    .stroke(Stroke::new(1.0, pal.primary_border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(strong(&sel.name, 15.0).color(pal.text_primary));
+                            ant_tag(
+                                ui,
+                                pal,
+                                &format!("{} / mo", fmt_money(sel.price, 2)),
+                                TagColor::Default,
+                            );
+                            if sel.free {
+                                ant_tag(ui, pal, &t("tools.creditsFree"), TagColor::Success);
+                            } else {
+                                ant_tag(
+                                    ui,
+                                    pal,
+                                    &format!(
+                                        "{}: {}",
+                                        t("tools.creditsColDue"),
+                                        if use_cny {
+                                            format_cny(sel.due_cny, 4)
+                                        } else {
+                                            format_usd(sel.due, 6)
+                                        }
+                                    ),
+                                    TagColor::Purple,
+                                );
+                            }
+                        });
+                        ui.add_space(10.0);
+                        ui.columns(4, |cols| {
+                            credits_stat_box(
+                                &mut cols[0],
+                                pal,
+                                &t("tools.creditsColDue"),
+                                &format!(
+                                    "{} / {}",
+                                    format_usd(sel.due, 4),
+                                    format_cny(sel.due_cny, 2)
+                                ),
+                                pal.primary,
+                            );
+                            credits_stat_box(
+                                &mut cols[1],
+                                pal,
+                                &t("tools.creditsColMonthCredits"),
+                                &format!(
+                                    "{}{}",
+                                    format_credit(sel.month_credits, 2),
+                                    if sel.trial > 0.0 {
+                                        format!(" (+{:.0})", sel.trial)
+                                    } else {
+                                        String::new()
+                                    }
+                                ),
+                                pal.success,
+                            );
+                            credits_stat_box(
+                                &mut cols[2],
+                                pal,
+                                &t("tools.creditsColTotal"),
+                                &format_credit(sel.total_credits, 4),
+                                pal.text_primary,
+                            );
+                            credits_stat_box(
+                                &mut cols[3],
+                                pal,
+                                &t("tools.creditsColHourlyDrop"),
+                                &format!(
+                                    "-{} / -{}",
+                                    format_credit(sel.credit_drop_per_hour, 2),
+                                    fmt_money(sel.fee_drop_per_hour, 4)
+                                ),
+                                pal.text_secondary,
+                            );
+                        });
+                    });
+            }
+
+            // Full Comparison Table across all 5 plans
+            ui.add_space(14.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("tools_credits_table_scroll")
+                .show(ui, |ui| {
+                    egui::Grid::new("tools_credits_table")
+                        .num_columns(if self.credits_first_upgrade { 11 } else { 9 })
+                        .spacing(vec2(16.0, 8.0))
+                        .striped(true)
+                        .show(ui, |ui| {
+                            ui.label(strong(t("tools.creditsColPlan"), 12.5).color(pal.text_muted));
+                            ui.label(strong(t("tools.creditsColPrice"), 12.5).color(pal.text_muted));
+                            ui.label(
+                                strong(t("tools.creditsColPlanCredits"), 12.5)
+                                    .color(pal.text_muted),
+                            );
+                            ui.label(strong(t("tools.creditsColFee"), 12.5).color(pal.text_muted));
+                            if self.credits_first_upgrade {
+                                ui.label(
+                                    strong(t("tools.creditsColDiscount"), 12.5)
+                                        .color(pal.text_muted),
+                                );
+                            }
+                            ui.label(strong(t("tools.creditsColDue"), 12.5).color(pal.text_muted));
+                            ui.label(
+                                strong(t("tools.creditsColMonthCredits"), 12.5)
+                                    .color(pal.text_muted),
+                            );
+                            if self.credits_first_upgrade {
+                                ui.label(
+                                    strong(t("tools.creditsColTrial"), 12.5)
+                                        .color(pal.text_muted),
+                                );
+                            }
+                            ui.label(strong(t("tools.creditsColTotal"), 12.5).color(pal.text_muted));
+                            ui.label(
+                                strong(
+                                    format!(
+                                        "{} ({})",
+                                        t("tools.creditsColHourlyDrop"),
+                                        t("tools.creditsColCredits")
+                                    ),
+                                    12.5,
+                                )
+                                .color(pal.text_muted),
+                            );
+                            ui.label(strong(t("tools.creditsColRenew"), 12.5).color(pal.text_muted));
+                            ui.end_row();
+
+                            for (idx, r) in res.rows.iter().enumerate() {
+                                let is_sel = idx == self.credits_selected_plan;
+                                let name_col = if is_sel { pal.primary } else { pal.text_primary };
+                                let btn = ui.add(
+                                    egui::Button::new(strong(&r.name, 13.0).color(name_col))
+                                        .frame(false),
+                                );
+                                if btn.hovered() {
+                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if btn.clicked() {
+                                    self.credits_selected_plan = idx;
+                                }
+
+                                ui.label(
+                                    RichText::new(fmt_money(r.price, 2)).monospace().size(12.5),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:.0}", r.credits))
+                                        .monospace()
+                                        .size(12.5),
+                                );
+                                if r.free {
+                                    ui.label(
+                                        RichText::new(t("tools.creditsFree"))
+                                            .size(12.5)
+                                            .color(pal.text_muted),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(fmt_money(r.fee, 6)).monospace().size(12.5),
+                                    );
+                                }
+                                if self.credits_first_upgrade {
+                                    if r.discount > 0.0 {
+                                        ui.label(
+                                            RichText::new(format!("-{}", fmt_money(r.discount, 6)))
+                                                .monospace()
+                                                .size(12.5)
+                                                .color(pal.success),
+                                        );
+                                    } else {
+                                        ui.label(RichText::new("—").color(pal.text_muted));
+                                    }
+                                }
+                                if r.free {
+                                    ui.label(
+                                        strong(t("tools.creditsFree"), 12.5).color(pal.success),
+                                    );
+                                } else {
+                                    ui.label(
+                                        strong(fmt_money(r.due, 6), 12.5)
+                                            .monospace()
+                                            .color(pal.primary),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(format_credit(r.month_credits, 4))
+                                        .monospace()
+                                        .size(12.5),
+                                );
+                                if self.credits_first_upgrade {
+                                    if r.trial > 0.0 {
+                                        ui.label(
+                                            RichText::new(format!("+{:.0}", r.trial))
+                                                .monospace()
+                                                .size(12.5)
+                                                .color(pal.success),
+                                        );
+                                    } else {
+                                        ui.label(RichText::new("—").color(pal.text_muted));
+                                    }
+                                }
+                                ui.label(
+                                    strong(format_credit(r.total_credits, 4), 12.5)
+                                        .monospace()
+                                        .color(pal.primary),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        format_credit(r.credit_drop_per_hour, 4),
+                                        fmt_money(r.fee_drop_per_hour, 6)
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(pal.text_secondary),
+                                );
+                                if r.free {
+                                    ui.label(
+                                        RichText::new(t("tools.creditsFree"))
+                                            .size(12.5)
+                                            .color(pal.text_muted),
+                                    );
+                                } else {
+                                    ui.label(
+                                        RichText::new(fmt_money(r.price, 2))
+                                            .monospace()
+                                            .size(12.5),
+                                    );
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+
+            // Quick inline rate control
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(t("tools.creditsRateUsd"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+                let mut r_val = rate;
+                let r_resp = ui.add(
+                    egui::DragValue::new(&mut r_val)
+                        .range(0.0001..=1000.0)
+                        .speed(0.01)
+                        .fixed_decimals(3),
+                );
+                if r_resp.changed() && r_val.is_finite() && r_val > 0.0 {
+                    self.credits_cny_rate = r_val;
+                    self.credits_cny_rate_draft = format!("{r_val:.3}");
+                }
+                ui.label(
+                    RichText::new(t("tools.creditsCny"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+                if ant_button(
+                    ui,
+                    pal,
+                    &t("tools.creditsFillDefault"),
+                    BtnKind::Link,
+                    BtnSize::Small,
+                    None,
+                )
+                .clicked()
+                {
+                    self.credits_cny_rate = DEFAULT_USD_CNY_RATE;
+                    self.credits_cny_rate_draft = format!("{DEFAULT_USD_CNY_RATE}");
+                }
+            });
+        });
+
+        ui.add_space(16.0);
+
+        // Card 3: Rules & Sources
+        section_card(ui, pal, |ui| {
+            tool_title_bar(ui, pal, Icon::Info, &t("tools.creditsRulesTitle"), |_| {});
+            ui.add_space(8.0);
+            let price_s = format!("${FIRST_UPGRADE_DISCOUNT:.0}");
+            let trial_s = format!("{TRIAL_CREDITS:.0}");
+            let months_s = format!("{TRIAL_VALID_MONTHS}");
+            let rules = [
+                t_fmt("tools.creditsRuleProrate", &[("price", price_s.as_str())]),
+                t_fmt(
+                    "tools.creditsRuleTrial",
+                    &[("trial", trial_s.as_str()), ("months", months_s.as_str())],
+                ),
+                t("tools.creditsRuleHourly"),
+                t("tools.creditsRuleLegacy"),
+                t("tools.creditsRuleEstimate"),
+            ];
+            for rule in rules {
+                ui.label(
+                    RichText::new(format!("• {rule}"))
+                        .size(12.5)
+                        .color(pal.text_muted),
+                );
+                ui.add_space(3.0);
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(t("tools.creditsSources"))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+                for (idx, (key, url)) in CREDITS_SOURCES.iter().enumerate() {
+                    if idx > 0 {
+                        ui.label(
+                            RichText::new(t("tools.creditsSourceSep"))
+                                .size(12.0)
+                                .color(pal.text_muted),
+                        );
+                    }
+                    if ant_button(ui, pal, &t(key), BtnKind::Link, BtnSize::Small, None).clicked() {
+                        let _ = open::that_detached(url);
+                    }
+                }
+            });
+        });
+    }
+
+    fn show_credits_rate_modal(&mut self, ctx: &egui::Context, shared: &mut UiShared<'_>) {
+        if !self.credits_rate_modal_open {
+            return;
+        }
+        let pal = shared.palette;
+        let mut open = self.credits_rate_modal_open;
+        let mut confirm = false;
+        let mut cancel = false;
+
+        let parsed = self.credits_cny_rate_draft.trim().parse::<f64>().ok();
+        let valid = parsed.is_some_and(|v| v.is_finite() && v > 0.0 && v <= 1000.0);
+
+        modal_window(
+            ctx,
+            "tools_credits_rate_modal",
+            &t("tools.creditsRateModalTitle"),
+            420.0,
+            &mut open,
+            |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(strong("最多重试", 13.0));
-                    let resp_att = ant_number_box(
-                        ui,
-                        pal,
-                        72.0,
-                        egui::DragValue::new(&mut self.max_attempts_draft)
-                            .range(1..=100)
-                            .speed(0.2),
+                    ui.label(RichText::new(t("tools.creditsRateUsd")).size(13.5));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.credits_cny_rate_draft)
+                            .desired_width(120.0),
                     );
-                    if resp_att.changed() || resp_att.lost_focus() {
-                        let clamped = self.max_attempts_draft.clamp(1, 100);
-                        self.max_attempts_draft = clamped;
-                        if clamped != settings.gateway_retry_max_attempts {
-                            self.last_synced_attempts = clamped;
-                            set_settings(json!({ "gatewayRetryMaxAttempts": clamped }));
-                            shared.push(UiAction::ApplyThemeSettings);
-                        }
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && valid {
+                        confirm = true;
                     }
-                    ui.label(RichText::new("次").size(12.0).color(pal.text_muted));
-
-                    let (div_r, _) =
-                        ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
-                    ui.painter().line_segment(
-                        [div_r.center_top(), div_r.center_bottom()],
-                        Stroke::new(1.0, pal.border),
-                    );
-
-                    ui.label(strong("间隔", 13.0));
-                    let resp_delay = ant_number_box(
-                        ui,
-                        pal,
-                        86.0,
-                        egui::DragValue::new(&mut self.retry_delay_draft)
-                            .range(0..=60_000)
-                            .speed(10.0),
-                    );
-                    if resp_delay.changed() || resp_delay.lost_focus() {
-                        let clamped = self.retry_delay_draft.clamp(0, 60_000);
-                        self.retry_delay_draft = clamped;
-                        if clamped != settings.gateway_retry_delay_ms {
-                            self.last_synced_delay = clamped;
-                            set_settings(json!({ "gatewayRetryDelayMs": clamped }));
-                            shared.push(UiAction::ApplyThemeSettings);
-                        }
-                    }
-                    ui.label(RichText::new("ms").size(12.0).color(pal.text_muted));
-
+                    ui.label(RichText::new(t("tools.creditsCny")).size(13.5));
+                });
+                ui.add_space(8.0);
+                let def_s = format!("{DEFAULT_USD_CNY_RATE}");
+                ui.label(
+                    RichText::new(t_fmt("tools.creditsRateTip", &[("rate", def_s.as_str())]))
+                        .size(12.0)
+                        .color(pal.text_muted),
+                );
+                if ant_button(
+                    ui,
+                    pal,
+                    &t("tools.creditsFillDefault"),
+                    BtnKind::Link,
+                    BtnSize::Small,
+                    None,
+                )
+                .clicked()
+                {
+                    self.credits_cny_rate_draft = format!("{DEFAULT_USD_CNY_RATE}");
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.add_enabled_ui(valid, |ui| {
+                            if ant_button(
+                                ui,
+                                pal,
+                                &t("common.ok"),
+                                BtnKind::Primary,
+                                BtnSize::Middle,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                confirm = true;
+                            }
+                        });
                         if ant_button(
                             ui,
                             pal,
-                            "恢复推荐",
-                            BtnKind::Link,
-                            BtnSize::Small,
+                            &t("common.cancel"),
+                            BtnKind::Default,
+                            BtnSize::Middle,
                             None,
                         )
                         .clicked()
                         {
-                            set_settings(
-                                json!({ "gatewayRetryStatuses": RECOMMENDED_RETRY_STATUSES }),
-                            );
-                            shared.push(UiAction::ApplyThemeSettings);
-                            toast("success", "已恢复为推荐的状态码");
+                            cancel = true;
                         }
                     });
                 });
+            },
+        );
 
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(strong("遇到哪些错误时自动重试", 13.0));
-                    ui.label(
-                        RichText::new(format!("已选 {} 项", selected.len()))
-                            .size(12.0)
-                            .color(pal.text_muted),
-                    );
-                });
-                ui.add_space(8.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for opt in RETRYABLE_STATUS_OPTIONS {
-                        let is_on = selected.contains(&opt.status);
-                        let resp =
-                            retry_status_chip(ui, pal, opt.status, opt.label, is_on, auto_retry)
-                                .on_hover_text(opt.desc);
-                        if resp.clicked() {
-                            let mut next = selected.clone();
-                            if is_on {
-                                next.retain(|&s| s != opt.status);
-                            } else {
-                                next.push(opt.status);
-                            }
-                            let normalized = normalize_retry_statuses(&next);
-                            set_settings(json!({ "gatewayRetryStatuses": normalized }));
-                            shared.push(UiAction::ApplyThemeSettings);
-                        }
-                    }
-                });
-            });
-        });
+        if confirm {
+            if let Some(v) = parsed.filter(|v| v.is_finite() && *v > 0.0) {
+                self.credits_cny_rate = v;
+                self.credits_currency_cny = true;
+            }
+            self.credits_rate_modal_open = false;
+        } else if !open || cancel {
+            self.credits_rate_modal_open = false;
+        }
     }
 
     fn show_machine_id_card(&mut self, ui: &mut egui::Ui, shared: &mut UiShared<'_>) {
@@ -1062,19 +2067,39 @@ impl ToolsViewState {
 
         section_card(ui, pal, |ui| {
             ui.horizontal_wrapped(|ui| {
-                tool_title_bar(ui, pal, Icon::Sliders, "机器码重置与恢复", |ui| {
+                tool_title_bar(ui, pal, Icon::Sliders, &t("tools.machineIdTitle"), |ui| {
                     match (&status, backup) {
                         (None, _) => {
-                            ant_tag(ui, pal, "读取中", TagColor::Default);
+                            ant_tag(
+                                ui,
+                                pal,
+                                &t("tools.machineIdStateLoading"),
+                                TagColor::Default,
+                            );
                         }
                         (Some(_), None) => {
-                            ant_tag(ui, pal, "未备份", TagColor::Default);
+                            ant_tag(
+                                ui,
+                                pal,
+                                &t("tools.machineIdStateNoBackup"),
+                                TagColor::Default,
+                            );
                         }
                         (Some(st), Some(_)) if st.matches_backup => {
-                            ant_tag(ui, pal, "原始机器码", TagColor::Success);
+                            ant_tag(
+                                ui,
+                                pal,
+                                &t("tools.machineIdStateOriginal"),
+                                TagColor::Success,
+                            );
                         }
                         (Some(_), Some(_)) => {
-                            ant_tag(ui, pal, "已重置", TagColor::Processing);
+                            ant_tag(
+                                ui,
+                                pal,
+                                &t("tools.machineIdStateReset"),
+                                TagColor::Processing,
+                            );
                         }
                     }
                 });
@@ -1082,14 +2107,15 @@ impl ToolsViewState {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let kiro_missing = status.as_ref().is_some_and(|s| s.kiro_missing);
+                    let reset_lbl = if self.machine_busy == Some("reset") {
+                        t("common.loading")
+                    } else {
+                        t("tools.machineIdResetBtn")
+                    };
                     if solid_danger_button(
                         ui,
                         pal,
-                        if self.machine_busy == Some("reset") {
-                            "重置中…"
-                        } else {
-                            "重置机器码"
-                        },
+                        &reset_lbl,
                         BtnSize::Small,
                         Some(Icon::Refresh),
                         !busy && !kiro_missing && status.is_some(),
@@ -1103,14 +2129,15 @@ impl ToolsViewState {
                         && backup.is_some()
                         && !status.as_ref().is_some_and(|s| s.matches_backup);
                     ui.add_enabled_ui(can_restore, |ui| {
+                        let restore_lbl = if self.machine_busy == Some("restore") {
+                            t("common.loading")
+                        } else {
+                            t("tools.machineIdRestoreBtn")
+                        };
                         if ant_button(
                             ui,
                             pal,
-                            if self.machine_busy == Some("restore") {
-                                "恢复中…"
-                            } else {
-                                "恢复原始"
-                            },
+                            &restore_lbl,
                             BtnKind::Default,
                             BtnSize::Small,
                             None,
@@ -1125,7 +2152,7 @@ impl ToolsViewState {
                         if ant_button(
                             ui,
                             pal,
-                            "重新读取",
+                            &t("tools.machineIdRereadBtn"),
                             BtnKind::Default,
                             BtnSize::Small,
                             Some(Icon::Refresh),
@@ -1140,13 +2167,16 @@ impl ToolsViewState {
 
             ui.add_space(6.0);
             let backup_note = match backup {
-                Some(b) => format!("原始备份：{}", format_full_datetime(Some(b.saved_at))),
-                None => "暂无备份，首次重置前会自动备份".to_string(),
+                Some(b) => {
+                    let tm = format_full_datetime(Some(b.saved_at));
+                    t_fmt("tools.machineIdBackupAt", &[("time", tm.as_str())])
+                }
+                None => t("tools.machineIdNoBackup"),
             };
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(
-                    RichText::new("为 Kiro IDE 生成一整套新的设备标识，或写回备份的原始机器码。")
+                    RichText::new(t("tools.machineIdCardDesc"))
                         .size(13.5)
                         .color(pal.text_primary),
                 );
@@ -1155,9 +2185,15 @@ impl ToolsViewState {
 
             ui.add_space(4.0);
             ui.label(
-                RichText::new(
-                    "Kiro 的设备标识分散在 storage.json、machineid 文件、state.vscdb 与 Microsoft DeveloperTools 的共享 deviceid 四处，只改一处 IDE 启动时会从别处读回来，所以这里一起改。共享 deviceid 同时被 VS Code 等工具使用，重置后它们的设备标识也会跟着变。IDE 退出时会把内存里的值写回磁盘，因此写入前会先关闭正在运行的 Kiro IDE。",
-                )
+                RichText::new(t_fmt(
+                    "tools.machineIdHint",
+                    &[
+                        ("storage", "storage.json"),
+                        ("machineid", "machineid"),
+                        ("state", "state.vscdb"),
+                        ("deviceid", "deviceid"),
+                    ],
+                ))
                 .size(12.0)
                 .color(pal.text_muted),
             );
@@ -1169,7 +2205,7 @@ impl ToolsViewState {
                     pal,
                     pal.warning,
                     Icon::AlertTriangle,
-                    "没有找到 Kiro 数据目录，请先安装并启动一次 Kiro IDE",
+                    &t("tools.machineIdKiroMissing"),
                     None,
                 );
             }
@@ -1295,26 +2331,40 @@ impl ToolsViewState {
         modal_window(
             ctx,
             "tools_machine_reset_confirm",
-            "重置 Kiro 机器码？",
+            &t("tools.machineIdResetConfirmTitle"),
             460.0,
             &mut open_reset,
             |ui| {
                 let msg = if has_backup {
-                    "将生成一整套新的设备标识，原始备份保持不变，可随时恢复。Kiro IDE 正在运行时会先关闭它，写入后再重新打开。"
+                    t("tools.machineIdResetConfirmBackedUp")
                 } else {
-                    "将生成一整套新的设备标识。首次重置前会自动备份当前机器码，之后可随时恢复。Kiro IDE 正在运行时会先关闭它，写入后再重新打开。"
+                    t("tools.machineIdResetConfirmFirst")
                 };
                 ui.label(msg);
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if solid_danger_button(ui, pal, "重置", BtnSize::Middle, None, true)
-                            .clicked()
+                        if solid_danger_button(
+                            ui,
+                            pal,
+                            &t("tools.machineIdResetOk"),
+                            BtnSize::Middle,
+                            None,
+                            true,
+                        )
+                        .clicked()
                         {
                             reset_go = true;
                         }
-                        if ant_button(ui, pal, "取消", BtnKind::Default, BtnSize::Middle, None)
-                            .clicked()
+                        if ant_button(
+                            ui,
+                            pal,
+                            &t("common.cancel"),
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
                         {
                             self.machine_reset_confirm_open = false;
                         }
@@ -1341,13 +2391,14 @@ impl ToolsViewState {
             modal_window(
                 ctx,
                 "tools_machine_restore_confirm",
-                "恢复原始机器码？",
+                &t("tools.machineIdRestoreConfirmTitle"),
                 460.0,
                 &mut open_restore,
                 |ui| {
-                    ui.label(format!(
-                        "将写回 {} 备份的机器码。Kiro IDE 正在运行时会先关闭它，写入后再重新打开。",
-                        format_full_datetime(Some(saved_at))
+                    let tm = format_full_datetime(Some(saved_at));
+                    ui.label(t_fmt(
+                        "tools.machineIdRestoreConfirmContent",
+                        &[("time", tm.as_str())],
                     ));
                     ui.add_space(14.0);
                     ui.horizontal(|ui| {
@@ -1355,7 +2406,7 @@ impl ToolsViewState {
                             if ant_button(
                                 ui,
                                 pal,
-                                "恢复",
+                                &t("tools.machineIdRestoreOk"),
                                 BtnKind::Primary,
                                 BtnSize::Middle,
                                 None,
@@ -1367,7 +2418,7 @@ impl ToolsViewState {
                             if ant_button(
                                 ui,
                                 pal,
-                                "取消",
+                                &t("common.cancel"),
                                 BtnKind::Default,
                                 BtnSize::Middle,
                                 None,
@@ -1416,7 +2467,7 @@ impl ToolsViewState {
                 ui,
                 96.0,
                 |ui| {
-                    tool_title_bar(ui, pal, Icon::Shield, "Kiro UA 请求头版本号", |_| {});
+                    tool_title_bar(ui, pal, Icon::Shield, &t("tools.kiroVersionTitle"), |_| {});
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new(
@@ -1803,29 +2854,26 @@ impl ToolsViewState {
                 ui,
                 140.0,
                 |ui| {
-                    tool_title_bar(ui, pal, Icon::Globe, "出站域名统计", |ui| {
+                    tool_title_bar(ui, pal, Icon::Globe, &t("tools.outboundTitle"), |ui| {
+                        let c_s = total_hosts.to_string();
                         ant_tag(
                             ui,
                             pal,
-                            &format!("{total_hosts} 个域名"),
+                            &t_fmt("tools.outboundHostCount", &[("count", c_s.as_str())]),
                             TagColor::Processing,
                         );
                     });
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new(
-                            "记录本应用对外访问过的所有域名，按完整主机名去重。涵盖账号 / 密钥的令牌刷新、积分与用量查询、在线登录、对话转发，以及内置浏览器打开的页面（如 Stripe 账单、Kiro 官网后台）。",
-                        )
-                        .size(13.5)
-                        .color(pal.text_primary),
+                        RichText::new(t("tools.outboundCardDesc"))
+                            .size(13.5)
+                            .color(pal.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(
-                            "只要本应用对外发起请求、或内置浏览器打开某个页面，其目标域名就会登记在这里（含二 / 三 / 四级子域各自去重）。只记录域名、地址与时间，不记录请求内容与查询参数；统计保存在内存中，重启应用后清零。",
-                        )
-                        .size(12.0)
-                        .color(pal.text_muted),
+                        RichText::new(t("tools.outboundHint"))
+                            .size(12.0)
+                            .color(pal.text_muted),
                     );
                 },
                 |ui| {
@@ -1834,7 +2882,7 @@ impl ToolsViewState {
                         if ant_button(
                             ui,
                             pal,
-                            "清空",
+                            &t("common.clear"),
                             BtnKind::Danger,
                             BtnSize::Small,
                             Some(Icon::Trash),
@@ -1844,14 +2892,14 @@ impl ToolsViewState {
                             clear_outbound_domains();
                             self.outbound_domains.clear();
                             self.outbound_events.clear();
-                            toast("success", "已清空出站域名统计");
+                            toast("success", t("tools.outboundCleared"));
                         }
                     });
                     ui.add_enabled_ui(total_requests > 0, |ui| {
                         if ant_button(
                             ui,
                             pal,
-                            "明细",
+                            &t("tools.outboundDetail"),
                             BtnKind::Default,
                             BtnSize::Small,
                             Some(Icon::FileText),
@@ -1869,14 +2917,17 @@ impl ToolsViewState {
             ui.add_space(12.0);
             if total_hosts == 0 {
                 ui.label(
-                    RichText::new("暂无出站记录。应用对外发起请求或内置浏览器打开页面后就会显示在这里。")
+                    RichText::new(t("tools.outboundEmpty"))
                         .size(12.0)
                         .color(pal.text_muted),
                 );
             } else {
+                let h_s = total_hosts.to_string();
+                let r_s = total_requests.to_string();
                 ui.label(
-                    RichText::new(format!(
-                        "共 {total_hosts} 个域名、{total_requests} 次出站请求"
+                    RichText::new(t_fmt(
+                        "tools.outboundSummary",
+                        &[("hosts", h_s.as_str()), ("requests", r_s.as_str())],
                     ))
                     .size(12.0)
                     .color(pal.text_muted),
@@ -1964,8 +3015,8 @@ impl ToolsViewState {
     fn show_outbound_detail_modal(&mut self, ctx: &egui::Context, shared: &mut UiShared<'_>) {
         let pal = shared.palette;
         let title = match &self.outbound_detail_host {
-            Some(h) => format!("出站明细 · {h}"),
-            None => "出站明细 · 全部域名".to_string(),
+            Some(h) => t_fmt("tools.outboundDetailTitleHost", &[("host", h.as_str())]),
+            None => t("tools.outboundDetailTitleAll"),
         };
         let mut open = self.outbound_detail_open;
         let mut close_req = false;
@@ -1976,10 +3027,11 @@ impl ToolsViewState {
             740.0,
             &mut open,
             |ui| {
+                let cnt_s = self.outbound_events.len().to_string();
                 ui.label(
-                    RichText::new(format!(
-                        "共 {} 条记录（最近在前，点击地址可复制）",
-                        self.outbound_events.len()
+                    RichText::new(t_fmt(
+                        "tools.outboundDetailCount",
+                        &[("count", cnt_s.as_str())],
                     ))
                     .size(12.0)
                     .color(pal.text_muted),
@@ -1993,7 +3045,7 @@ impl ToolsViewState {
                         ui.set_min_width(ui.available_width());
                         if self.outbound_events.is_empty() {
                             ui.label(
-                                RichText::new("没有明细记录。")
+                                RichText::new(t("tools.outboundNoDetail"))
                                     .size(12.5)
                                     .color(pal.text_muted),
                             );
@@ -2026,7 +3078,7 @@ impl ToolsViewState {
                                     }
                                     if link_resp.clicked() {
                                         match copy_to_clipboard(&ev.url) {
-                                            Ok(()) => toast("success", "地址已复制"),
+                                            Ok(()) => toast("success", t("tools.outboundUrlCopied")),
                                             Err(e) => toast("error", e),
                                         }
                                     }
@@ -2043,7 +3095,7 @@ impl ToolsViewState {
                             if ant_button(
                                 ui,
                                 pal,
-                                "下载明细",
+                                &t("tools.outboundDownload"),
                                 BtnKind::Primary,
                                 BtnSize::Middle,
                                 Some(Icon::Download),
@@ -2051,22 +3103,22 @@ impl ToolsViewState {
                             .clicked()
                             {
                                 let sheet = XlsxSheet {
-                                    name: "出站明细".to_string(),
+                                    name: t("tools.outboundSheetName"),
                                     columns: vec![
                                         XlsxColumn {
-                                            title: "时间".to_string(),
+                                            title: t("tools.outboundColTime"),
                                             width: Some(22.0),
                                             format: Some("datetime".to_string()),
                                             decimals: None,
                                         },
                                         XlsxColumn {
-                                            title: "域名".to_string(),
+                                            title: t("tools.outboundColHost"),
                                             width: Some(34.0),
                                             format: None,
                                             decimals: None,
                                         },
                                         XlsxColumn {
-                                            title: "完整地址".to_string(),
+                                            title: t("tools.outboundColUrl"),
                                             width: Some(90.0),
                                             format: Some("link".to_string()),
                                             decimals: None,
@@ -2110,16 +3162,26 @@ impl ToolsViewState {
                                             if v.get("saved").and_then(|b| b.as_bool())
                                                 == Some(true) =>
                                         {
-                                            toast("success", "明细已导出");
+                                            toast("success", t("tools.outboundExported"));
                                         }
                                         Ok(_) => {}
-                                        Err(e) => toast("error", format!("导出失败：{e}")),
+                                        Err(e) => toast(
+                                            "error",
+                                            format!("{}: {e}", t("tools.outboundExportFailed")),
+                                        ),
                                     }
                                 });
                             }
                         });
-                        if ant_button(ui, pal, "关闭", BtnKind::Default, BtnSize::Middle, None)
-                            .clicked()
+                        if ant_button(
+                            ui,
+                            pal,
+                            &t("common.close"),
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            None,
+                        )
+                        .clicked()
                         {
                             close_req = true;
                         }
@@ -2141,20 +3203,18 @@ impl ToolsViewState {
                 ui,
                 96.0,
                 |ui| {
-                    tool_title_bar(ui, pal, Icon::Globe, "网络检测", |_| {});
+                    tool_title_bar(ui, pal, Icon::Globe, &t("tools.networkTitle"), |_| {});
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("查看当前出口 IP，并测试常用网站的连通性与延迟。")
+                        RichText::new(t("tools.networkCardDesc"))
                             .size(13.5)
                             .color(pal.text_primary),
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new(
-                            "请求走设置里的网络代理（未配置时使用系统环境变量代理），结果反映的是本应用与 Kiro 请求实际经过的出口。延迟为发起请求到收到响应头的耗时，包含 DNS、TCP 与 TLS 握手；收到任何 HTTP 响应都算连通。",
-                        )
-                        .size(12.0)
-                        .color(pal.text_muted),
+                        RichText::new(t("tools.networkHint"))
+                            .size(12.0)
+                            .color(pal.text_muted),
                     );
                 },
                 |ui| {
@@ -2162,7 +3222,7 @@ impl ToolsViewState {
                         if ant_button(
                             ui,
                             pal,
-                            "全部重测",
+                            &t("tools.networkRetestAll"),
                             BtnKind::Default,
                             BtnSize::Small,
                             Some(Icon::Refresh),
@@ -2239,16 +3299,19 @@ impl ToolsViewState {
                                 ui.label(RichText::new(tz).size(12.0).color(pal.text_secondary));
                             }
                             ui.label(
-                                RichText::new(format!("来源 {}", info.source))
-                                    .size(12.0)
-                                    .color(pal.text_muted),
+                                RichText::new(t_fmt(
+                                    "tools.networkIpSource",
+                                    &[("source", info.source.as_str())],
+                                ))
+                                .size(12.0)
+                                .color(pal.text_muted),
                             );
                         });
                     } else if let Some(ref err) = self.ip_error {
                         ui.label(RichText::new(err).size(12.0).color(pal.danger));
                     } else {
                         ui.label(
-                            RichText::new("还没有查询出口 IP")
+                            RichText::new(t("tools.networkNoIp"))
                                 .size(12.0)
                                 .color(pal.text_muted),
                         );
@@ -2278,7 +3341,7 @@ impl ToolsViewState {
                             (format!("{ms} ms"), col, Color32::TRANSPARENT)
                         } else {
                             (
-                                "不可达".to_string(),
+                                t("tools.networkUnreachable"),
                                 pal.danger,
                                 Color32::from_rgba_unmultiplied(
                                     pal.danger.r(),
@@ -2294,7 +3357,7 @@ impl ToolsViewState {
 
                     let hover = res
                         .and_then(|r| r.error.clone())
-                        .unwrap_or_else(|| format!("点击重新测试 {host}"));
+                        .unwrap_or_else(|| t_fmt("tools.networkRetestSite", &[("host", host)]));
 
                     let tile_id = ui.make_persistent_id(("site_tile", *id));
                     let was_hovered = !testing
@@ -2446,138 +3509,36 @@ fn tiny_icon_button(
     resp.on_hover_text(tooltip)
 }
 
-fn ant_number_box(
+fn credits_stat_box(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
-    width: f32,
-    drag: egui::DragValue<'_>,
-) -> egui::Response {
-    let frame_resp = Frame::new()
-        .fill(pal.bg_input)
-        .stroke(Stroke::new(1.0, pal.border_control))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(6, 2))
+    label: &str,
+    value: &str,
+    value_color: Color32,
+) {
+    Frame::new()
+        .fill(pal.bg_block)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.set_min_size(Vec2::new(width - 12.0, 20.0));
-            ui.set_max_size(Vec2::new(width - 12.0, 20.0));
-            ui.spacing_mut().interact_size.y = 20.0;
-            ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-            ui.visuals_mut().widgets.hovered.bg_fill = Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.hovered.weak_bg_fill = Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
-            ui.visuals_mut().widgets.active.bg_fill = Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.active.weak_bg_fill = Color32::TRANSPARENT;
-            ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
-            ui.centered_and_justified(|ui| ui.add_sized([width - 12.0, 20.0], drag))
-                .inner
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(label).size(12.0).color(pal.text_muted));
+            ui.add_space(4.0);
+            ui.label(strong(value, 14.5).monospace().color(value_color));
         });
-    frame_resp.inner
 }
 
-fn retry_status_chip(
-    ui: &mut egui::Ui,
-    pal: &ThemePalette,
-    status: u16,
-    label: &str,
-    selected: bool,
-    enabled: bool,
-) -> egui::Response {
-    let code_str = status.to_string();
-    let code_font = FontId::new(16.0, egui::FontFamily::Monospace);
-    let label_font = FontId::proportional(11.0);
-
-    let code_col = if !enabled {
-        pal.text_disabled
-    } else if selected {
-        pal.primary
+fn days_in_month(year: i32, month: u32) -> u32 {
+    let (ny, nm) = if month == 12 {
+        (year + 1, 1)
     } else {
-        pal.text_primary
+        (year, month + 1)
     };
-    let label_col = if !enabled {
-        pal.text_disabled
-    } else if selected {
-        pal.primary
-    } else {
-        pal.text_muted
-    };
-
-    let code_g = ui
-        .painter()
-        .layout_no_wrap(code_str, code_font, code_col);
-    let label_g = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), label_font, label_col);
-
-    let text_w = code_g.size().x.max(label_g.size().x);
-    let text_h = code_g.size().y + 1.0 + label_g.size().y;
-    let check_sz = 14.0;
-    let gap = 8.0;
-    let pad_x = 10.0;
-    let pad_y = 6.0;
-    let w = pad_x * 2.0 + text_w + gap + check_sz;
-    let h = pad_y * 2.0 + text_h.max(check_sz);
-
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
-    if enabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-
-    if ui.is_rect_visible(rect) {
-        let (fill, border) = if selected {
-            (
-                Color32::from_rgba_unmultiplied(
-                    pal.primary.r(),
-                    pal.primary.g(),
-                    pal.primary.b(),
-                    if pal.is_dark { 42 } else { 28 },
-                ),
-                pal.primary,
-            )
-        } else if enabled && resp.hovered() {
-            (pal.bg_block, pal.primary)
-        } else {
-            (pal.bg_block, pal.border)
-        };
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(10),
-            fill,
-            Stroke::new(1.0, border),
-            egui::StrokeKind::Inside,
-        );
-
-        let tx = rect.min.x + pad_x;
-        let ty = rect.min.y + pad_y;
-        ui.painter().galley(pos2(tx, ty), code_g.clone(), code_col);
-        ui.painter().galley(
-            pos2(tx, ty + code_g.size().y + 1.0),
-            label_g,
-            label_col,
-        );
-
-        if selected {
-            let cx = rect.max.x - pad_x - check_sz * 0.5;
-            let cy = rect.center().y;
-            ui.painter()
-                .circle_filled(pos2(cx, cy), check_sz * 0.5, pal.primary);
-            ui.painter().add(Shape::line(
-                vec![
-                    pos2(cx - 3.2, cy + 0.2),
-                    pos2(cx - 0.8, cy + 2.6),
-                    pos2(cx + 3.4, cy - 2.4),
-                ],
-                Stroke::new(1.6, Color32::WHITE),
-            ));
-        }
-    }
-    resp
+    NaiveDate::from_ymd_opt(ny, nm, 1)
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.day())
+        .unwrap_or(30)
 }
 
 pub(crate) fn solid_danger_button(

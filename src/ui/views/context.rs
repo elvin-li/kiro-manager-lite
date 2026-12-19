@@ -6,6 +6,7 @@ pub enum AppRoute {
     Accounts,
     Keys,
     Proxy,
+    Relay,
     Tools,
     Logs,
     Settings,
@@ -19,6 +20,7 @@ impl AppRoute {
             "accounts" => Some(Self::Accounts),
             "keys" => Some(Self::Keys),
             "proxy" => Some(Self::Proxy),
+            "relay" => Some(Self::Relay),
             "tools" => Some(Self::Tools),
             "logs" => Some(Self::Logs),
             "settings" => Some(Self::Settings),
@@ -33,6 +35,7 @@ impl AppRoute {
             Self::Accounts => "accounts",
             Self::Keys => "keys",
             Self::Proxy => "proxy",
+            Self::Relay => "relay",
             Self::Tools => "tools",
             Self::Logs => "logs",
             Self::Settings => "settings",
@@ -40,16 +43,17 @@ impl AppRoute {
         }
     }
 
-    pub fn title(self) -> &'static str {
+    pub fn title(self) -> String {
         match self {
-            Self::Home => "主页",
-            Self::Accounts => "账户管理",
-            Self::Keys => "API Key 管理",
-            Self::Proxy => "本地反代",
-            Self::Tools => "常用工具",
-            Self::Logs => "系统日志",
-            Self::Settings => "设置",
-            Self::About => "关于",
+            Self::Home => crate::i18n::t("app.navHome"),
+            Self::Accounts => crate::i18n::t("app.navAccounts"),
+            Self::Keys => crate::i18n::t("app.navKeys"),
+            Self::Proxy => crate::i18n::t("app.navProxyLocal"),
+            Self::Relay => crate::i18n::t("app.navProxyRelay"),
+            Self::Tools => crate::i18n::t("app.navTools"),
+            Self::Logs => crate::i18n::t("app.navLogs"),
+            Self::Settings => crate::i18n::t("app.navSettings"),
+            Self::About => crate::i18n::t("app.navAbout"),
         }
     }
 }
@@ -61,6 +65,7 @@ pub enum UiAction {
     OpenAccountModal(AccountModalRequest),
     OpenKeyModal(KeyModalRequest),
     OpenProxyModal(ProxyModalRequest),
+    OpenRelayModal(RelayModalRequest),
     OpenUpdateModal,
     OpenRefreshLogs { scope: String },
     OpenRefreshDetail { log_id: String },
@@ -110,6 +115,13 @@ pub enum KeyModalRequest {
 pub enum ProxyModalRequest {
     Endpoints,
     Keys,
+}
+
+#[derive(Debug, Clone)]
+pub enum RelayModalRequest {
+    AddProvider,
+    EditProvider(String),
+    EditModels(String),
 }
 
 pub struct UiShared<'a> {

@@ -2,16 +2,17 @@
 use crate::accounts::usage_history::{clear_usage_history, get_usage_history};
 use crate::events::{emit, repaint, toast, AppEvent};
 use crate::export::{export_to_file, export_to_xlsx};
-use crate::gateway::scheduler::{mark_manual_full_sync, sync_all_keys};
+use crate::gateway::scheduler::mark_manual_full_sync;
 use crate::gateway::{
-    add_key, get_points, import_keys, list_key_model_details, list_key_models, load_keys,
+    add_key, get_points, list_key_model_details, list_key_models, load_keys,
     record_chat_test_result, reset_gateway_stats, set_key_groups, set_keys_group, set_keys_note,
     sync_key,
 };
+use crate::i18n::tr;
 use crate::kiro::chat::stream_api_key_chat;
 use crate::kiro::cli_env::{kiro_cli_env_status, remove_kiro_cli_env, write_kiro_cli_env};
 use crate::runtime::spawn;
-use crate::store::{get_key_data_arc, get_settings};
+use crate::store::{get_key_data_arc, get_settings, set_settings};
 use crate::types::{
     build_model_request_fields, group_ids_of_key, is_key_trashed, AccountGroup, ChatRawAttempt,
     ChatRawTrace, ChatTestChunk, ChatTestResult, GatewayCallPoint, KeyEntry, KeyGatewayData,
@@ -36,11 +37,65 @@ use egui::{
     pos2, vec2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText, Sense, Shape,
     Stroke, Vec2,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// 共享并发数步进器（1..=20，默认 3），实时持久化至 `AppSettings::batch_concurrency`
+fn batch_concurrency_stepper(ui: &mut egui::Ui, p: &ThemePalette, disabled: bool) -> usize {
+    let stored = get_settings().batch_concurrency.clamp(1, 20) as u32;
+    let mut val = stored;
+    let mut next_val: Option<u32> = None;
+
+    ui.add_enabled_ui(!disabled, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(
+                RichText::new(tr("components.batchConcurrency", "并发"))
+                    .size(12.0)
+                    .color(p.text_muted),
+            );
+            if ant_button(ui, p, "−", BtnKind::Default, BtnSize::Small, None)
+                .on_hover_text("1..20")
+                .clicked()
+                && val > 1
+            {
+                next_val = Some(val - 1);
+            }
+            let dv = ui.add_sized(
+                Vec2::new(40.0, 22.0),
+                egui::DragValue::new(&mut val).range(1..=20).speed(0.1),
+            );
+            if dv.changed() || dv.lost_focus() {
+                let clamped = val.clamp(1, 20);
+                if clamped != stored {
+                    next_val = Some(clamped);
+                }
+            }
+            if ant_button(ui, p, "+", BtnKind::Default, BtnSize::Small, None)
+                .on_hover_text("1..20")
+                .clicked()
+                && val < 20
+            {
+                next_val = Some(clamped_u32(val + 1));
+            }
+        });
+    });
+
+    if let Some(n) = next_val {
+        let clamped = n.clamp(1, 20);
+        set_settings(json!({ "batchConcurrency": clamped }));
+        return clamped as usize;
+    }
+    stored as usize
+}
+
+fn clamped_u32(v: u32) -> u32 {
+    v.clamp(1, 20)
+}
 
 // ============ 区域常量与通用控件 ============
 
@@ -878,19 +933,53 @@ impl AddKeyState {
     }
 }
 
-// ============ 2. 批量导入 API Key ============
+// ============ 2. 批量导入 API Key（含逐项实时进度与状态筛选） ============
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImportKeyRowState {
+    Pending,
+    Running,
+    Ok,
+    Skipped,
+    Fail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ImportKeyFilter {
+    #[default]
+    All,
+    Ok,
+    Skipped,
+    Fail,
+}
+
+#[derive(Clone)]
+struct ImportKeyRow {
+    index: usize,
+    api_key: String,
+    email: String,
+    tier: String,
+    state: ImportKeyRowState,
+    error: String,
+}
 
 #[derive(Default)]
 struct ImportKeysState {
     open: bool,
     text: String,
     region: String,
-    busy: bool,
-    result: Arc<Mutex<Option<Result<(usize, usize, usize, Option<(usize, usize)>), String>>>>,
+    rows: Arc<Mutex<Vec<ImportKeyRow>>>,
+    running: Arc<Mutex<bool>>,
+    started: bool,
+    filter: ImportKeyFilter,
+    cancel: Option<CancellationToken>,
 }
 
 impl ImportKeysState {
     fn open(&mut self) {
+        if let Some(tok) = self.cancel.take() {
+            tok.cancel();
+        }
         let data = get_key_data_arc();
         self.open = true;
         self.text.clear();
@@ -899,44 +988,213 @@ impl ImportKeysState {
         } else {
             data.region.clone()
         };
-        self.busy = false;
-        *self.result.lock().unwrap() = None;
+        self.rows.lock().unwrap().clear();
+        *self.running.lock().unwrap() = false;
+        self.started = false;
+        self.filter = ImportKeyFilter::All;
+    }
+
+    fn abort(&mut self) {
+        if let Some(tok) = self.cancel.take() {
+            tok.cancel();
+        }
     }
 
     fn submit(&mut self) {
-        if self.busy {
+        if *self.running.lock().unwrap() {
             return;
         }
-        let text = self.text.clone();
-        let region = self.region.trim().to_string();
-        if text.trim().is_empty() {
+        let raw_lines: Vec<String> = self
+            .text
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if raw_lines.is_empty() {
             toast("warn", "请输入要导入的 API Key");
             return;
         }
-        self.busy = true;
-        let out = self.result.clone();
-        spawn(async move {
-            let res = match import_keys(
-                &text,
-                if region.is_empty() {
-                    None
-                } else {
-                    Some(region.as_str())
-                },
-            ) {
-                Ok(r) => {
-                    let synced = if r.added > 0 {
-                        let batch = sync_all_keys("manual").await;
-                        mark_manual_full_sync();
-                        Some((batch.success, batch.failed))
+        let region = self.region.trim().to_string();
+        let region_opt = (!region.is_empty()).then_some(region.as_str());
+
+        let existing: HashSet<String> = get_key_data_arc()
+            .keys
+            .iter()
+            .map(|e| e.key.clone())
+            .collect();
+        let mut seen_batch: HashSet<String> = HashSet::new();
+        let mut built_rows: Vec<ImportKeyRow> = Vec::with_capacity(raw_lines.len());
+        let mut to_sync: Vec<(usize, String)> = Vec::new();
+
+        for (idx, line) in raw_lines.into_iter().enumerate() {
+            if existing.contains(&line) {
+                built_rows.push(ImportKeyRow {
+                    index: idx,
+                    api_key: line,
+                    email: String::new(),
+                    tier: String::new(),
+                    state: ImportKeyRowState::Skipped,
+                    error: "已存在".to_string(),
+                });
+                continue;
+            }
+            if !seen_batch.insert(line.clone()) {
+                built_rows.push(ImportKeyRow {
+                    index: idx,
+                    api_key: line,
+                    email: String::new(),
+                    tier: String::new(),
+                    state: ImportKeyRowState::Skipped,
+                    error: "批次内重复".to_string(),
+                });
+                continue;
+            }
+            match add_key(&line, None, region_opt) {
+                Ok(data) => {
+                    if let Some(entry) = data.keys.iter().find(|k| k.key == line) {
+                        to_sync.push((idx, entry.id.clone()));
+                        built_rows.push(ImportKeyRow {
+                            index: idx,
+                            api_key: line,
+                            email: String::new(),
+                            tier: String::new(),
+                            state: ImportKeyRowState::Pending,
+                            error: String::new(),
+                        });
                     } else {
-                        None
-                    };
-                    Ok((r.added, r.skipped, r.invalid, synced))
+                        built_rows.push(ImportKeyRow {
+                            index: idx,
+                            api_key: line,
+                            email: String::new(),
+                            tier: String::new(),
+                            state: ImportKeyRowState::Ok,
+                            error: String::new(),
+                        });
+                    }
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    built_rows.push(ImportKeyRow {
+                        index: idx,
+                        api_key: line,
+                        email: String::new(),
+                        tier: String::new(),
+                        state: ImportKeyRowState::Fail,
+                        error: e,
+                    });
+                }
+            }
+        }
+
+        let added = to_sync.len();
+        let skipped = built_rows
+            .iter()
+            .filter(|r| r.state == ImportKeyRowState::Skipped)
+            .count();
+        let failed_pre = built_rows
+            .iter()
+            .filter(|r| r.state == ImportKeyRowState::Fail)
+            .count();
+        *self.rows.lock().unwrap() = built_rows;
+        self.started = true;
+        self.filter = ImportKeyFilter::All;
+
+        if to_sync.is_empty() {
+            toast(
+                if failed_pre > 0 { "warning" } else { "info" },
+                format!("已添加 {added} 个，跳过 {skipped} 个，失败 {failed_pre} 个"),
+            );
+            return;
+        }
+
+        let cancel = CancellationToken::new();
+        self.cancel = Some(cancel.clone());
+        *self.running.lock().unwrap() = true;
+        let rows_arc = self.rows.clone();
+        let running_arc = self.running.clone();
+        let conc = get_settings().batch_concurrency.clamp(1, 20) as usize;
+
+        spawn(async move {
+            let sem = Arc::new(Semaphore::new(conc));
+            let mut handles = Vec::with_capacity(to_sync.len());
+            for (idx, id) in to_sync {
+                let permit = sem.clone().acquire_owned().await;
+                let cancel_item = cancel.clone();
+                let r_arc = rows_arc.clone();
+                handles.push(spawn(async move {
+                    let _permit = permit;
+                    if cancel_item.is_cancelled() {
+                        return;
+                    }
+                    {
+                        let mut rows = r_arc.lock().unwrap();
+                        if let Some(r) = rows.get_mut(idx) {
+                            r.state = ImportKeyRowState::Running;
+                        }
+                    }
+                    repaint();
+
+                    let res = sync_key(&id).await;
+                    let mut rows = r_arc.lock().unwrap();
+                    if let Some(r) = rows.get_mut(idx) {
+                        match res {
+                            Ok(data) => {
+                                let entry = data.keys.iter().find(|k| k.id == id);
+                                r.email = entry
+                                    .and_then(|e| e.email.clone())
+                                    .unwrap_or_default();
+                                r.tier = entry
+                                    .and_then(|e| e.subscription.clone())
+                                    .unwrap_or_default();
+                                if let Some(err) = entry
+                                    .and_then(|e| e.last_error.as_deref())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    r.state = ImportKeyRowState::Fail;
+                                    r.error = err.to_string();
+                                } else {
+                                    r.state = ImportKeyRowState::Ok;
+                                    r.error.clear();
+                                }
+                            }
+                            Err(e) => {
+                                r.state = ImportKeyRowState::Fail;
+                                r.error = e;
+                            }
+                        }
+                    }
+                    drop(rows);
+                    repaint();
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+            mark_manual_full_sync();
+            let (ok_c, sk_c, fl_c) = {
+                let mut rows = rows_arc.lock().unwrap();
+                for r in rows.iter_mut() {
+                    if r.state == ImportKeyRowState::Running {
+                        r.state = ImportKeyRowState::Pending;
+                    }
+                }
+                (
+                    rows.iter().filter(|r| r.state == ImportKeyRowState::Ok).count(),
+                    rows.iter().filter(|r| r.state == ImportKeyRowState::Skipped).count(),
+                    rows.iter().filter(|r| r.state == ImportKeyRowState::Fail).count(),
+                )
             };
-            *out.lock().unwrap() = Some(res);
+            *running_arc.lock().unwrap() = false;
+            toast(
+                if fl_c > 0 { "warning" } else { "success" },
+                format!(
+                    "{}：{} {ok_c}，{} {sk_c}，{} {fl_c}",
+                    tr("accountIo.importFinished", "导入完成"),
+                    tr("common.success", "成功"),
+                    tr("accountIo.skipTag", "跳过"),
+                    tr("common.failed", "失败"),
+                ),
+            );
             repaint();
         });
     }
@@ -945,124 +1203,349 @@ impl ImportKeysState {
         if !self.open {
             return;
         }
-        if let Some(res) = self.result.lock().unwrap().take() {
-            self.busy = false;
-            match res {
-                Ok((added, skipped, invalid, synced)) => {
-                    let sync_text = match synced {
-                        Some((ok, fail)) => format!("；校验成功 {ok}，失败 {fail}"),
-                        None => String::new(),
-                    };
-                    toast(
-                        "success",
-                        format!("已添加 {added} 个，重复 {skipped} 个，无效 {invalid} 个{sync_text}"),
-                    );
-                    self.open = false;
-                }
-                Err(err) => toast("error", err),
-            }
-        }
-
         let mut open = self.open;
         let palette = shared.palette;
-        modal_window(ctx, "key_import_modal", "批量导入 API Key", 540.0, &mut open, |ui| {
+        let (mask_key, mask_email, _) = key_privacy_flags();
+        let running = *self.running.lock().unwrap();
+        let rows = self.rows.lock().unwrap().clone();
+        let total = rows.len();
+        let ok_cnt = rows
+            .iter()
+            .filter(|r| r.state == ImportKeyRowState::Ok)
+            .count();
+        let skip_cnt = rows
+            .iter()
+            .filter(|r| r.state == ImportKeyRowState::Skipped)
+            .count();
+        let fail_cnt = rows
+            .iter()
+            .filter(|r| r.state == ImportKeyRowState::Fail)
+            .count();
+        let done_cnt = ok_cnt + skip_cnt + fail_cnt;
+
+        let title = tr("keysUi.importTitle", "批量导入 API Key");
+        modal_window(ctx, "key_import_modal", &title, 620.0, &mut open, |ui| {
             ui.label(strong("区域 *", 13.5).color(palette.text_primary));
-            ui.add_enabled_ui(!self.busy, |ui| {
+            ui.add_enabled_ui(!running, |ui| {
                 region_selector_ui(ui, "key_import_region", &mut self.region);
             });
             ui.label(
-                RichText::new("本批 Key 共用该区域，导入后可在卡片上逐个调整")
-                    .size(12.0)
-                    .color(palette.text_muted),
+                RichText::new(tr(
+                    "keysUi.importRegionHint",
+                    "本批 Key 共用该区域，导入后可在卡片上逐个调整",
+                ))
+                .size(12.0)
+                .color(palette.text_muted),
             );
             ui.add_space(10.0);
 
-            ui.horizontal(|ui| {
-                ui.label(strong("API Key *", 13.5).color(palette.text_primary));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled_ui(!self.busy, |ui| {
-                            ant_button(
-                                ui,
-                                palette,
-                                "粘贴",
-                                BtnKind::Default,
-                                BtnSize::Small,
-                                Some(Icon::Copy),
-                            )
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-                            Ok(clip) => {
-                                let trimmed = clip.trim();
-                                if trimmed.is_empty() {
-                                    toast("info", "剪贴板是空的");
-                                } else if self.text.trim().is_empty() {
-                                    self.text = trimmed.to_string();
-                                } else {
-                                    self.text = format!("{}\n{}", self.text.trim_end(), trimmed);
+            if !self.started {
+                ui.horizontal(|ui| {
+                    ui.label(strong("API Key *", 13.5).color(palette.text_primary));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled_ui(!running, |ui| {
+                                ant_button(
+                                    ui,
+                                    palette,
+                                    "粘贴",
+                                    BtnKind::Default,
+                                    BtnSize::Small,
+                                    Some(Icon::Copy),
+                                )
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            match arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                                Ok(clip) => {
+                                    let trimmed = clip.trim();
+                                    if trimmed.is_empty() {
+                                        toast("info", "剪贴板是空的");
+                                    } else if self.text.trim().is_empty() {
+                                        self.text = trimmed.to_string();
+                                    } else {
+                                        self.text = format!("{}\n{}", self.text.trim_end(), trimmed);
+                                    }
                                 }
+                                Err(e) => toast("error", format!("读取剪贴板失败：{e}")),
                             }
-                            Err(e) => toast("error", format!("读取剪贴板失败：{e}")),
                         }
+                    });
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt("key_import_scroll")
+                    .max_height(210.0)
+                    .show(ui, |ui| {
+                        ui.add_enabled(
+                            !running,
+                            egui::TextEdit::multiline(&mut self.text)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(9)
+                                .font(egui::TextStyle::Monospace)
+                                .hint_text(tr(
+                                    "keysUi.importPlaceholder",
+                                    "每行一个 ksk_ 开头的 API Key，自动忽略空行和重复项",
+                                )),
+                        );
+                    });
+            } else {
+                let frac = if total > 0 {
+                    (done_cnt as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.add(egui::ProgressBar::new(frac).text(format!(
+                    "{} {done_cnt} / {total}",
+                    if running {
+                        tr("accountIo.rowImporting", "导入中")
+                    } else {
+                        tr("accountIo.importFinished", "导入完成")
+                    }
+                )));
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    let all_lbl = format!("{}（{total}）", tr("common.all", "全部"));
+                    let ok_lbl = format!("{}（{ok_cnt}）", tr("common.success", "成功"));
+                    let sk_lbl = format!("{}（{skip_cnt}）", tr("accountIo.skipTag", "跳过"));
+                    let fl_lbl = format!("{}（{fail_cnt}）", tr("common.failed", "失败"));
+                    if chip_toggle(ui, palette, &all_lbl, self.filter == ImportKeyFilter::All)
+                        .clicked()
+                    {
+                        self.filter = ImportKeyFilter::All;
+                    }
+                    if chip_toggle(ui, palette, &ok_lbl, self.filter == ImportKeyFilter::Ok)
+                        .clicked()
+                    {
+                        self.filter = ImportKeyFilter::Ok;
+                    }
+                    if chip_toggle(
+                        ui,
+                        palette,
+                        &sk_lbl,
+                        self.filter == ImportKeyFilter::Skipped,
+                    )
+                    .clicked()
+                    {
+                        self.filter = ImportKeyFilter::Skipped;
+                    }
+                    if chip_toggle(ui, palette, &fl_lbl, self.filter == ImportKeyFilter::Fail)
+                        .clicked()
+                    {
+                        self.filter = ImportKeyFilter::Fail;
                     }
                 });
-            });
-            egui::ScrollArea::vertical()
-                .id_salt("key_import_scroll")
-                .max_height(210.0)
-                .show(ui, |ui| {
-                    ui.add_enabled(
-                        !self.busy,
-                        egui::TextEdit::multiline(&mut self.text)
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(9)
-                            .font(egui::TextStyle::Monospace)
-                            .hint_text("每行一个 ksk_ 开头的 API Key，自动忽略空行和重复项"),
-                    );
-                });
+                ui.add_space(6.0);
 
-            ui.add_space(14.0);
+                let visible: Vec<&ImportKeyRow> = rows
+                    .iter()
+                    .filter(|r| match self.filter {
+                        ImportKeyFilter::All => true,
+                        ImportKeyFilter::Ok => r.state == ImportKeyRowState::Ok,
+                        ImportKeyFilter::Skipped => r.state == ImportKeyRowState::Skipped,
+                        ImportKeyFilter::Fail => r.state == ImportKeyRowState::Fail,
+                    })
+                    .collect();
+
+                if visible.is_empty() {
+                    ui.label(
+                        RichText::new(tr("accountIo.importEmpty", "暂无符合条件的条目"))
+                            .small()
+                            .color(palette.text_muted),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("key_import_progress_scroll")
+                        .max_height(240.0)
+                        .show(ui, |ui| {
+                            for row in visible {
+                                Frame::new()
+                                    .fill(palette.bg_card)
+                                    .stroke(Stroke::new(1.0, palette.border))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!("{}", row.index + 1))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(palette.text_muted),
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    RichText::new(mask_short_key(
+                                                        &row.api_key,
+                                                        mask_key,
+                                                    ))
+                                                    .size(12.5)
+                                                    .monospace()
+                                                    .color(palette.text_primary),
+                                                );
+                                                if !row.email.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(display_email(
+                                                            &row.email,
+                                                            mask_email,
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(palette.text_muted),
+                                                    );
+                                                }
+                                            });
+                                            if !row.tier.is_empty() {
+                                                let _ = ant_tag(
+                                                    ui,
+                                                    palette,
+                                                    &row.tier,
+                                                    sub_tag_color(&row.tier),
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| match row.state {
+                                                    ImportKeyRowState::Pending => {
+                                                        ui.label(
+                                                            RichText::new(tr(
+                                                                "accountIo.rowWaiting",
+                                                                "等待导入",
+                                                            ))
+                                                            .small()
+                                                            .color(palette.text_muted),
+                                                        );
+                                                    }
+                                                    ImportKeyRowState::Running => {
+                                                        ui.label(
+                                                            RichText::new(tr(
+                                                                "accountIo.rowImporting",
+                                                                "导入中",
+                                                            ))
+                                                            .small()
+                                                            .color(palette.primary),
+                                                        );
+                                                        ui.spinner();
+                                                    }
+                                                    ImportKeyRowState::Ok => {
+                                                        let _ = ant_tag(
+                                                            ui,
+                                                            palette,
+                                                            &tr("accountIo.rowImported", "已导入"),
+                                                            TagColor::Success,
+                                                        );
+                                                    }
+                                                    ImportKeyRowState::Skipped => {
+                                                        let r = ant_tag(
+                                                            ui,
+                                                            palette,
+                                                            &tr("accountIo.rowSkipped", "已跳过"),
+                                                            TagColor::Warning,
+                                                        );
+                                                        if !row.error.is_empty() {
+                                                            r.on_hover_text(&row.error);
+                                                        }
+                                                    }
+                                                    ImportKeyRowState::Fail => {
+                                                        let _ = ant_tag(
+                                                            ui,
+                                                            palette,
+                                                            &tr("common.failed", "失败"),
+                                                            TagColor::Error,
+                                                        );
+                                                        if !row.error.is_empty() {
+                                                            let mut safe_err = row.error.clone();
+                                                            if row.api_key.starts_with("ksk_")
+                                                                && row.api_key.len() > 4
+                                                            {
+                                                                safe_err = safe_err.replace(
+                                                                    &row.api_key,
+                                                                    &display_key(
+                                                                        &row.api_key,
+                                                                        true,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            ui.label(
+                                                                RichText::new(&safe_err)
+                                                                    .small()
+                                                                    .color(palette.danger),
+                                                            )
+                                                            .on_hover_text(&safe_err);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        });
+                }
+            }
+
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
+                let _ = batch_concurrency_stepper(ui, palette, running);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled_ui(!self.busy, |ui| {
-                            ant_button(
-                                ui,
-                                palette,
-                                if self.busy {
-                                    "导入并校验中…"
-                                } else {
-                                    "导入"
-                                },
-                                BtnKind::Primary,
-                                BtnSize::Middle,
-                                Some(Icon::Download),
-                            )
-                        })
-                        .inner
+                    if running {
+                        if solid_danger_button(
+                            ui,
+                            palette,
+                            &tr("keysUi.abort", "中止"),
+                            BtnSize::Middle,
+                            Some(KeyGlyph::Stop),
+                        )
                         .clicked()
+                        {
+                            self.abort();
+                        }
+                    } else if !self.started {
+                        if ant_button(
+                            ui,
+                            palette,
+                            &tr("common.import", "导入"),
+                            BtnKind::Primary,
+                            BtnSize::Middle,
+                            Some(Icon::Download),
+                        )
+                        .clicked()
+                        {
+                            self.submit();
+                        }
+                    } else if ant_button(
+                        ui,
+                        palette,
+                        "继续导入",
+                        BtnKind::Primary,
+                        BtnSize::Middle,
+                        Some(Icon::Plus),
+                    )
+                    .clicked()
                     {
-                        self.submit();
+                        self.started = false;
+                        self.text.clear();
+                        self.rows.lock().unwrap().clear();
                     }
-                    if ui
-                        .add_enabled_ui(!self.busy, |ui| {
-                            ant_button(ui, palette, "取消", BtnKind::Default, BtnSize::Middle, None)
-                        })
-                        .inner
-                        .clicked()
+                    if ant_button(
+                        ui,
+                        palette,
+                        &tr("common.close", "关闭"),
+                        BtnKind::Default,
+                        BtnSize::Middle,
+                        None,
+                    )
+                    .clicked()
                     {
+                        if running {
+                            self.abort();
+                        }
                         self.open = false;
-                    }
-                    if self.busy {
-                        ui.spinner();
                     }
                 });
             });
         });
-        if !self.busy {
+        if !running {
             self.open = open && self.open;
         }
     }
@@ -1677,12 +2160,17 @@ impl KeyTestState {
                 ui.add_space(10.0);
                 ui.label(strong("发送内容", 13.5).color(palette.text_primary));
                 ui.add_space(4.0);
-                ui.add_enabled(
-                    !self.running,
-                    egui::TextEdit::multiline(&mut self.prompt)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(3),
-                );
+                egui::ScrollArea::vertical()
+                    .id_salt("key_test_prompt_scroll")
+                    .max_height(120.0)
+                    .show(ui, |ui| {
+                        ui.add_enabled(
+                            !self.running,
+                            egui::TextEdit::multiline(&mut self.prompt)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3),
+                        );
+                    });
                 ui.add_space(10.0);
 
                 // 响应结果面板
@@ -2412,62 +2900,74 @@ impl BatchTestState {
         *self.running.lock().unwrap() = true;
         let rows_arc = self.rows.clone();
         let running_arc = self.running.clone();
+        let conc = get_settings().batch_concurrency.clamp(1, 20) as usize;
 
         spawn(async move {
             let len = rows_arc.lock().unwrap().len();
+            let sem = Arc::new(Semaphore::new(conc));
+            let mut handles = Vec::with_capacity(len);
             for idx in 0..len {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let (id, key, region) = {
-                    let mut rows = rows_arc.lock().unwrap();
-                    rows[idx].status = BatchProbeStatus::Testing;
-                    (
-                        rows[idx].id.clone(),
-                        rows[idx].key.clone(),
-                        if rows[idx].region.is_empty() {
-                            DEFAULT_REGION.to_string()
-                        } else {
-                            rows[idx].region.clone()
-                        },
+                let permit = sem.clone().acquire_owned().await;
+                let cancel_item = cancel.clone();
+                let r_arc = rows_arc.clone();
+                handles.push(spawn(async move {
+                    let _permit = permit;
+                    if cancel_item.is_cancelled() {
+                        return;
+                    }
+                    let (id, key, region) = {
+                        let mut rows = r_arc.lock().unwrap();
+                        rows[idx].status = BatchProbeStatus::Testing;
+                        (
+                            rows[idx].id.clone(),
+                            rows[idx].key.clone(),
+                            if rows[idx].region.is_empty() {
+                                DEFAULT_REGION.to_string()
+                            } else {
+                                rows[idx].region.clone()
+                            },
+                        )
+                    };
+                    repaint();
+
+                    let res = stream_api_key_chat(
+                        &key,
+                        &region,
+                        "auto",
+                        "请回复 ok",
+                        None,
+                        |_| {},
+                        cancel_item.clone(),
                     )
-                };
-                repaint();
+                    .await;
 
-                let res = stream_api_key_chat(
-                    &key,
-                    &region,
-                    "auto",
-                    "请回复 ok",
-                    None,
-                    |_| {},
-                    cancel.clone(),
-                )
-                .await;
-
-                if cancel.is_cancelled() {
-                    let mut rows = rows_arc.lock().unwrap();
-                    rows[idx].status = BatchProbeStatus::Pending;
-                    rows[idx].detail.clear();
-                    break;
-                }
-
-                let mut rows = rows_arc.lock().unwrap();
-                match res {
-                    Ok(data) => {
-                        rows[idx].status = BatchProbeStatus::Ok;
-                        rows[idx].detail = format!("{} ms", data.total_ms);
-                        drop(rows);
-                        record_chat_test_result(&id, None);
+                    if cancel_item.is_cancelled() {
+                        let mut rows = r_arc.lock().unwrap();
+                        rows[idx].status = BatchProbeStatus::Pending;
+                        rows[idx].detail.clear();
+                        return;
                     }
-                    Err(err) => {
-                        rows[idx].status = BatchProbeStatus::Fail;
-                        rows[idx].detail = err.message.clone();
-                        drop(rows);
-                        record_chat_test_result(&id, Some(&err.message));
+
+                    let mut rows = r_arc.lock().unwrap();
+                    match res {
+                        Ok(data) => {
+                            rows[idx].status = BatchProbeStatus::Ok;
+                            rows[idx].detail = format!("{} ms", data.total_ms);
+                            drop(rows);
+                            record_chat_test_result(&id, None);
+                        }
+                        Err(err) => {
+                            rows[idx].status = BatchProbeStatus::Fail;
+                            rows[idx].detail = err.message.clone();
+                            drop(rows);
+                            record_chat_test_result(&id, Some(&err.message));
+                        }
                     }
-                }
-                repaint();
+                    repaint();
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
             }
             *running_arc.lock().unwrap() = false;
             repaint();
@@ -2635,12 +3135,13 @@ impl BatchTestState {
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
+                let _ = batch_concurrency_stepper(ui, palette, running);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if running {
                         if solid_danger_button(
                             ui,
                             palette,
-                            "中止",
+                            &tr("keysUi.abort", "中止"),
                             BtnSize::Middle,
                             Some(KeyGlyph::Stop),
                         )
@@ -2653,10 +3154,10 @@ impl BatchTestState {
                             ant_button(
                                 ui,
                                 palette,
-                                if finished {
-                                    "重新测活"
+                                &if finished {
+                                    tr("keysUi.batchTestRestart", "重新测活")
                                 } else {
-                                    "开始测活"
+                                    tr("keysUi.batchTestStart", "开始测活")
                                 },
                                 BtnKind::Primary,
                                 BtnSize::Middle,
@@ -2668,8 +3169,15 @@ impl BatchTestState {
                     {
                         self.start();
                     }
-                    if ant_button(ui, palette, "关闭", BtnKind::Default, BtnSize::Middle, None)
-                        .clicked()
+                    if ant_button(
+                        ui,
+                        palette,
+                        &tr("common.close", "关闭"),
+                        BtnKind::Default,
+                        BtnSize::Middle,
+                        None,
+                    )
+                    .clicked()
                     {
                         if running {
                             self.abort();
@@ -2827,48 +3335,60 @@ impl BatchModelsState {
         *self.running.lock().unwrap() = true;
         let rows_arc = self.rows.clone();
         let running_arc = self.running.clone();
+        let conc = get_settings().batch_concurrency.clamp(1, 20) as usize;
 
         spawn(async move {
             let len = rows_arc.lock().unwrap().len();
+            let sem = Arc::new(Semaphore::new(conc));
+            let mut handles = Vec::with_capacity(len);
             for idx in 0..len {
-                if cancel.is_cancelled() {
-                    break;
-                }
-                let id = {
-                    let mut rows = rows_arc.lock().unwrap();
-                    if rows[idx].state == BatchModelRowState::Ok {
-                        continue;
+                let permit = sem.clone().acquire_owned().await;
+                let cancel_item = cancel.clone();
+                let r_arc = rows_arc.clone();
+                handles.push(spawn(async move {
+                    let _permit = permit;
+                    if cancel_item.is_cancelled() {
+                        return;
                     }
-                    rows[idx].state = BatchModelRowState::Running;
-                    rows[idx].entry.id.clone()
-                };
-                repaint();
+                    let id = {
+                        let mut rows = r_arc.lock().unwrap();
+                        if rows[idx].state == BatchModelRowState::Ok {
+                            return;
+                        }
+                        rows[idx].state = BatchModelRowState::Running;
+                        rows[idx].entry.id.clone()
+                    };
+                    repaint();
 
-                let res = list_key_model_details(&id).await;
-                if cancel.is_cancelled() {
-                    let mut rows = rows_arc.lock().unwrap();
-                    if rows[idx].state == BatchModelRowState::Running {
-                        rows[idx].state = BatchModelRowState::Pending;
+                    let res = list_key_model_details(&id).await;
+                    if cancel_item.is_cancelled() {
+                        let mut rows = r_arc.lock().unwrap();
+                        if rows[idx].state == BatchModelRowState::Running {
+                            rows[idx].state = BatchModelRowState::Pending;
+                        }
+                        return;
                     }
-                    break;
-                }
-                let mut rows = rows_arc.lock().unwrap();
-                match res {
-                    Ok(list) if !list.is_empty() => {
-                        rows[idx].state = BatchModelRowState::Ok;
-                        rows[idx].models = list.into_iter().map(|m| m.model_id).collect();
-                        rows[idx].error.clear();
+                    let mut rows = r_arc.lock().unwrap();
+                    match res {
+                        Ok(list) if !list.is_empty() => {
+                            rows[idx].state = BatchModelRowState::Ok;
+                            rows[idx].models = list.into_iter().map(|m| m.model_id).collect();
+                            rows[idx].error.clear();
+                        }
+                        Ok(_) => {
+                            rows[idx].state = BatchModelRowState::Fail;
+                            rows[idx].error = "官方没有返回任何可用模型".to_string();
+                        }
+                        Err(e) => {
+                            rows[idx].state = BatchModelRowState::Fail;
+                            rows[idx].error = e;
+                        }
                     }
-                    Ok(_) => {
-                        rows[idx].state = BatchModelRowState::Fail;
-                        rows[idx].error = "官方没有返回任何可用模型".to_string();
-                    }
-                    Err(e) => {
-                        rows[idx].state = BatchModelRowState::Fail;
-                        rows[idx].error = e;
-                    }
-                }
-                repaint();
+                    repaint();
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
             }
             *running_arc.lock().unwrap() = false;
             repaint();
@@ -2954,7 +3474,10 @@ impl BatchModelsState {
                 ui,
                 palette,
                 palette.info,
-                "按列表顺序逐个查询每个 API Key 可用的模型，单个失败不影响后续。不同订阅档位能用的模型可能不同。",
+                &tr(
+                    "keysUi.modelsAlert",
+                    "按列表顺序逐个查询每个 API Key 可用的模型，单个失败不影响后续。不同订阅档位能用的模型可能不同。",
+                ),
                 None,
             );
             ui.add_space(8.0);
@@ -3210,7 +3733,7 @@ impl BatchModelsState {
                         if solid_danger_button(
                             ui,
                             palette,
-                            "中止",
+                            &tr("keysUi.abort", "中止"),
                             BtnSize::Middle,
                             Some(KeyGlyph::Stop),
                         )
@@ -3245,14 +3768,22 @@ impl BatchModelsState {
                             self.start(retry_fail, all_done);
                         }
                     }
-                    if ant_button(ui, palette, "关闭", BtnKind::Default, BtnSize::Middle, None)
-                        .clicked()
+                    if ant_button(
+                        ui,
+                        palette,
+                        &tr("common.close", "关闭"),
+                        BtnKind::Default,
+                        BtnSize::Middle,
+                        None,
+                    )
+                    .clicked()
                     {
                         if running {
                             self.abort();
                         }
                         self.open = false;
                     }
+                    let _ = batch_concurrency_stepper(ui, palette, running);
                 });
             });
         });
@@ -3497,12 +4028,17 @@ impl BatchNoteState {
             };
             ui.label(RichText::new(tip).size(12.0).color(palette.text_muted));
             ui.add_space(8.0);
-            ui.add(
-                egui::TextEdit::multiline(&mut self.note)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(3)
-                    .hint_text("例如：本地网关 / 待观察 / 某渠道"),
-            );
+            egui::ScrollArea::vertical()
+                .id_salt("key_batch_note_scroll")
+                .max_height(120.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.note)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(3)
+                            .hint_text("例如：本地网关 / 待观察 / 某渠道"),
+                    );
+                });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

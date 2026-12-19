@@ -230,6 +230,24 @@ fn is_chat_path(clean_path: &str) -> bool {
         || lower.contains("converse")
 }
 
+/// Kiro 1.0.4xx 的对话改走 awsJson 1.0：路径固定为 POST /，操作名在 x-amz-target 请求头中
+fn is_chat_target(amz_target: &str) -> bool {
+    let Some(op) = amz_target.rsplit('.').next() else {
+        return false;
+    };
+    if !amz_target.contains('.') {
+        return false;
+    }
+    matches!(
+        op.to_ascii_lowercase().as_str(),
+        "generateassistantresponse" | "sendmessagestreaming" | "sendmessage" | "converse"
+    )
+}
+
+fn is_chat_request(clean_path: &str, amz_target: &str) -> bool {
+    is_chat_path(clean_path) || is_chat_target(amz_target)
+}
+
 fn bytes_contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -463,17 +481,123 @@ pub async fn fetch_models(region: &str, key: &str) -> Result<FetchedModels, Stri
     })
 }
 
-async fn fetch_usage_raw(region: &str, key: &str) -> Result<Value, String> {
-    let (status, body) = api_get(
-        &management_base(region),
-        "/Get-Usage-Limits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true",
-        key,
-    )
-    .await?;
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}: {}", truncate_chars(&body, 200)));
+const USAGE_QUERY: &str = "origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true";
+
+static KEY_USAGE_API_TYPE: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn key_usage_api_type_lock() -> &'static RwLock<Option<String>> {
+    KEY_USAGE_API_TYPE.get_or_init(|| RwLock::new(None))
+}
+
+fn normalize_key_usage_api_type(kind: &str) -> &'static str {
+    match kind {
+        "rest" => "rest",
+        "cbor" => "cbor",
+        _ => "management",
+    }
+}
+
+pub fn set_key_usage_api_type(kind: &str) {
+    let val = normalize_key_usage_api_type(kind);
+    *key_usage_api_type_lock().write().unwrap() = Some(val.to_string());
+}
+
+pub fn get_key_usage_api_type() -> String {
+    if let Some(ref v) = *key_usage_api_type_lock().read().unwrap() {
+        return v.clone();
+    }
+    normalize_key_usage_api_type(&crate::store::get_settings().key_usage_api_type).to_string()
+}
+
+fn is_fallback_usage_error(msg: &str) -> bool {
+    ["HTTP 400", "HTTP 401", "HTTP 403"].iter().any(|prefix| {
+        msg.strip_prefix(prefix)
+            .map(|rest| rest.is_empty() || !rest.as_bytes()[0].is_ascii_digit())
+            .unwrap_or(false)
+    })
+}
+
+async fn get_usage_json(url: &str, headers: &[(&str, &str)]) -> Result<Value, String> {
+    let res = http_request(url, "GET", headers, None, Some(30_000)).await?;
+    let body = res.text();
+    if !res.ok {
+        return Err(format!("HTTP {}: {}", res.status, truncate_chars(&body, 200)));
     }
     serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+async fn management_usage(region: &str, key: &str) -> Result<Value, String> {
+    let url = format!("{}/Get-Usage-Limits?{USAGE_QUERY}", management_base(region));
+    let auth = format!("Bearer {key}");
+    let ua = kiro_user_agent();
+    let headers = [
+        ("Accept", "application/json"),
+        ("Authorization", auth.as_str()),
+        ("tokentype", "API_KEY"),
+        ("x-amzn-kiro-agent-mode", "vibe"),
+        ("user-agent", ua.as_str()),
+    ];
+    get_usage_json(&url, &headers).await
+}
+
+async fn rest_usage(region: &str, key: &str) -> Result<Value, String> {
+    let url = format!("https://q.{region}.amazonaws.com/getUsageLimits?{USAGE_QUERY}");
+    let auth = format!("Bearer {key}");
+    let ua = kiro_user_agent();
+    let amz_ua = kiro_amz_user_agent();
+    let headers = [
+        ("Accept", "application/json"),
+        ("Authorization", auth.as_str()),
+        ("tokentype", "API_KEY"),
+        ("User-Agent", ua.as_str()),
+        ("x-amz-user-agent", amz_ua.as_str()),
+    ];
+    get_usage_json(&url, &headers).await
+}
+
+async fn cbor_usage(key: &str) -> Result<Value, String> {
+    let mut data = crate::kiro::api::get_api_key_portal_usage(key).await?;
+    // 门户比 JSON 接口多一条 SANDBOX_RUNTIME（单位是秒），合计积分时会被一起累加，只留 CREDIT
+    if let Some(list) = data
+        .get_mut("usageBreakdownList")
+        .and_then(|v| v.as_array_mut())
+    {
+        list.retain(|b| {
+            let rt = b.get("resourceType").and_then(|v| v.as_str());
+            rt.is_none() || rt == Some("CREDIT")
+        });
+    }
+    Ok(data)
+}
+
+async fn fetch_usage_raw(region: &str, key: &str) -> Result<Value, String> {
+    let api_type = get_key_usage_api_type();
+    if api_type == "management" {
+        return management_usage(region, key).await;
+    }
+    let res = if api_type == "rest" {
+        rest_usage(region, key).await
+    } else {
+        cbor_usage(key).await
+    };
+    match res {
+        Ok(data) => Ok(data),
+        Err(msg) => {
+            if !is_fallback_usage_error(&msg) {
+                return Err(msg);
+            }
+            log(
+                "warn",
+                &format!(
+                    "[KeyGateway] {} 用量接口失败（{}），改用管理接口：{}",
+                    api_type.to_uppercase(),
+                    truncate_chars(&msg, 120),
+                    mask_key(key)
+                ),
+            );
+            management_usage(region, key).await
+        }
+    }
 }
 
 fn pick_num(obj: Option<&Map<String, Value>>, keys: &[&str]) -> Option<f64> {
@@ -1041,7 +1165,18 @@ async fn forward_generic(
     let req_headers = inject_auth_headers(&incoming_headers, &target_host, &credential.key, body_buf.len());
     let key_tag = format!("key ({})", mask_key(&credential.key));
     let clean_path = uri.path().to_string();
-    let chat = is_chat_path(&clean_path);
+    let amz_target = incoming_headers
+        .get("x-amz-target")
+        .or_else(|| incoming_headers.get("x-amzn-target"))
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let chat = is_chat_request(&clean_path, &amz_target);
+    let op_label = if clean_path == "/" && !amz_target.is_empty() {
+        format!("{clean_path} {amz_target}")
+    } else {
+        clean_path.clone()
+    };
     let label = state.label;
 
     let cancel = state.shutdown.child_token();
@@ -1074,7 +1209,7 @@ async fn forward_generic(
         log(
             "info",
             &format!(
-                "[KeyGateway] -> [{label}] {key_tag} {} {clean_path} region={region}{attempt_suffix}",
+                "[KeyGateway] -> [{label}] {key_tag} {} {op_label} region={region}{attempt_suffix}",
                 method.as_str()
             ),
         );
@@ -1170,7 +1305,7 @@ async fn forward_generic(
                 log(
                     "warn",
                     &format!(
-                        "[KeyGateway] <- [{label}] {key_tag} {clean_path} {tag}，{}ms 后重试（{n}/{}）{detail_part}",
+                        "[KeyGateway] <- [{label}] {key_tag} {op_label} {tag}，{}ms 后重试（{n}/{}）{detail_part}",
                         policy.delay_ms, policy.max_attempts
                     ),
                 );
@@ -1194,7 +1329,7 @@ async fn forward_generic(
             log(
                 "warn",
                 &format!(
-                    "[KeyGateway] <- [{label}] {key_tag} {clean_path} {tag}{retried_part}{detail_part}"
+                    "[KeyGateway] <- [{label}] {key_tag} {op_label} {tag}{retried_part}{detail_part}"
                 ),
             );
             record_response(&credential.id, status, chat, Some(started_at));

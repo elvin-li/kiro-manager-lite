@@ -61,6 +61,14 @@ pub struct UpstreamCallbacks<'a> {
     pub on_tool_call: &'a mut (dyn FnMut(StreamToolCall) + Send),
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokenUsage {
+    pub uncached_input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_write_input_tokens: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpstreamResult {
     pub account: PoolIdentity,
@@ -68,6 +76,8 @@ pub struct UpstreamResult {
     pub stop_reason: String,
     pub credits: f64,
     pub input_tokens: u64,
+    pub token_usage: Option<TokenUsage>,
+    pub sticky: &'static str,
     pub tool_calls: u64,
     pub attempts: u32,
     pub retries: Vec<String>,
@@ -359,6 +369,9 @@ fn refreshing_map() -> &'static Mutex<HashMap<String, RefreshSlot>> {
 }
 
 pub async fn ensure_token(account: &Account) -> Result<Account, String> {
+    if crate::net::direct_renewal_active() && !account.credentials.refresh_token.trim().is_empty() {
+        return Ok(account.clone());
+    }
     let expires_at = account.credentials.expires_at;
     let left = expires_at - now_ms();
     if !account.credentials.access_token.is_empty() && left > REFRESH_LEAD_MS {
@@ -456,12 +469,15 @@ pub async fn fetch_proxy_models(options: &AccountPoolOptions) -> Result<ProxyMod
                         .profile_arn
                         .as_deref()
                         .or(ready.credentials.profile_arn.as_deref());
-                    match list_kiro_models(
-                        &ready.credentials.access_token,
-                        arn,
-                        ready.credentials.region.as_deref(),
-                        Some(&ready.idp),
-                        ready.credentials.auth_method.as_deref(),
+                    match crate::net::direct_renewal::with_account_session(
+                        Some(&ready),
+                        list_kiro_models(
+                            &ready.credentials.access_token,
+                            arn,
+                            ready.credentials.region.as_deref(),
+                            Some(&ready.idp),
+                            ready.credentials.auth_method.as_deref(),
+                        ),
                     )
                     .await
                     {
@@ -640,9 +656,25 @@ struct ParseOutcome {
     stop_reason: String,
     credits: f64,
     input_tokens: u64,
+    token_usage: Option<TokenUsage>,
     tool_calls: u64,
     saw_output: bool,
     reported_model: Option<String>,
+}
+
+fn parse_token_usage(data: &Map<String, Value>) -> Option<TokenUsage> {
+    let raw = data.get("tokenUsage").and_then(|v| v.as_object())?;
+    let num = |k: &str| {
+        raw.get(k)
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0).round() as u64)))
+            .unwrap_or(0)
+    };
+    Some(TokenUsage {
+        uncached_input_tokens: num("uncachedInputTokens"),
+        output_tokens: num("outputTokens"),
+        cache_read_input_tokens: num("cacheReadInputTokens"),
+        cache_write_input_tokens: num("cacheWriteInputTokens"),
+    })
 }
 
 fn find_reported_model(data: &Map<String, Value>) -> Option<String> {
@@ -681,6 +713,7 @@ async fn parse_stream(
     let mut tool_calls = 0u64;
     let mut saw_output = false;
     let mut reported_model: Option<String> = None;
+    let mut token_usage: Option<TokenUsage> = None;
     let mut assembler = ToolAssembler::new();
 
     loop {
@@ -779,6 +812,9 @@ async fn parse_stream(
                     {
                         stop_reason = sr.to_string();
                     }
+                    if let Some(tu) = parse_token_usage(&data) {
+                        token_usage = Some(tu);
+                    }
                 }
                 _ => {}
             }
@@ -805,6 +841,7 @@ async fn parse_stream(
         stop_reason,
         credits,
         input_tokens,
+        token_usage,
         tool_calls,
         saw_output,
         reported_model,
@@ -989,6 +1026,7 @@ pub struct CallOptions<'a> {
     pub tool_name_map: ToolNameMap,
     pub endpoint: String,
     pub pool: AccountPoolOptions,
+    pub session_key: Option<&'a str>,
     pub retry_enabled: bool,
     pub max_retries: u32,
     pub retry_delay_ms: u64,
@@ -1010,6 +1048,7 @@ struct PreparedMember {
     auth: MemberAuth,
     arn_list: Vec<Option<String>>,
     endpoints: Vec<EndpointSpec>,
+    direct_session: Option<crate::net::direct_renewal::AccountSession>,
 }
 
 impl PreparedMember {
@@ -1042,10 +1081,16 @@ async fn prepare_member(member: &PoolMember, endpoint: &str) -> Result<PreparedM
                 name: "kiro-runtime".to_string(),
                 url: api_key_chat_endpoint(&key.region),
             }],
+            direct_session: None,
         }),
         PoolMember::Account { account, .. } => {
             let ready = ensure_token(account).await?;
-            let arn_list = arn_list_for(&ready).await;
+            let direct_session = crate::net::direct_renewal::AccountSession::from_account(Some(&ready));
+            let arn_list = crate::net::direct_renewal::in_session(
+                direct_session.clone(),
+                arn_list_for(&ready),
+            )
+            .await;
             Ok(PreparedMember {
                 identity: PoolIdentity {
                     id: ready.id.clone(),
@@ -1060,6 +1105,7 @@ async fn prepare_member(member: &PoolMember, endpoint: &str) -> Result<PreparedM
                     arn_list
                 },
                 endpoints: endpoints_for(endpoint, ready.credentials.region.as_deref()),
+                direct_session,
             })
         }
     }
@@ -1189,13 +1235,19 @@ pub async fn call_upstream(
     static PROFILE_ARN_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)profilearn").unwrap());
 
-    let members = order_for_request(pool_members(&options.pool), &options.pool.source);
-    if members.is_empty() {
+    let rotated = order_for_request(pool_members(&options.pool), &options.pool.source);
+    if rotated.is_empty() {
         return Err(UpstreamError::new(
             empty_pool_message(&options.pool),
             Some(503),
         ));
     }
+
+    let session_key = options.session_key;
+    let (members, affinity_outcome, bound_id) = match session_key {
+        Some(sk) => crate::proxy::session::order_by_session(rotated, sk, |m| m.id()),
+        None => (rotated, "off", None),
+    };
 
     let per_member = if options.retry_enabled {
         options.max_retries
@@ -1234,10 +1286,23 @@ pub async fn call_upstream(
                 cb(&prepared.identity, attempts);
             }
 
-            let res = attempt_once(prepared_ref(&prepared), options, callbacks, &mut base_json_cache)
-                .await?;
+            let res = crate::net::direct_renewal::in_session(
+                prepared.direct_session.clone(),
+                attempt_once(prepared_ref(&prepared), options, callbacks, &mut base_json_cache),
+            )
+            .await?;
             match res {
                 AttemptOutcome::Ok { endpoint, outcome } => {
+                    if let Some(sk) = session_key {
+                        crate::proxy::session::bind_session(sk, member.id());
+                    }
+                    let sticky = if affinity_outcome == "hit"
+                        && bound_id.as_deref() != Some(member.id())
+                    {
+                        "reassign"
+                    } else {
+                        affinity_outcome
+                    };
                     let stop_reason = if !outcome.stop_reason.is_empty() {
                         outcome.stop_reason
                     } else if outcome.tool_calls > 0 {
@@ -1252,6 +1317,8 @@ pub async fn call_upstream(
                         credits: outcome.credits,
                         reported_model: outcome.reported_model,
                         input_tokens: outcome.input_tokens,
+                        token_usage: outcome.token_usage,
+                        sticky,
                         tool_calls: outcome.tool_calls,
                         attempts,
                         retries,
@@ -1268,6 +1335,11 @@ pub async fn call_upstream(
                     }
 
                     if is_account_unusable(&last_error) || is_auth_status(status) {
+                        if let Some(sk) = session_key {
+                            if bound_id.as_deref() == Some(member.id()) {
+                                crate::proxy::session::unbind_session(sk);
+                            }
+                        }
                         if is_auth_status(status) && matches!(member, PoolMember::Account { .. }) {
                             drop_arn_cache(member.id());
                         }
