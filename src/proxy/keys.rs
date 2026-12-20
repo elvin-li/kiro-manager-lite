@@ -15,6 +15,9 @@ use uuid::Uuid;
 
 const MAX_RECENT_RECORDS: usize = 200;
 const RECENT_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const MAX_MODELS_PER_KEY: usize = 64;
+const MAX_MODEL_KEY_LEN: usize = 96;
+const OTHER_MODEL_BUCKET: &str = "_other";
 
 pub fn generate_proxy_key() -> String {
     let mut bytes = [0u8; 24];
@@ -60,14 +63,31 @@ fn add_stats(stats: &mut ProxyKeyStats, record: &ProxyKeyUsageRecord) {
     stats.output_tokens += record.output_tokens;
 }
 
+fn normalize_model_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    trimmed.chars().take(MAX_MODEL_KEY_LEN).collect()
+}
+
 pub fn record_key_usage(key_id: &str, record: ProxyKeyUsageRecord) {
     with_key_usage(|map| {
         let usage = map
             .entry(key_id.to_string())
             .or_insert_with(|| empty_usage(key_id));
 
+        let model_key = normalize_model_key(&record.model);
+        let bucket = if usage.by_model.contains_key(&model_key)
+            || usage.by_model.len() < MAX_MODELS_PER_KEY
+        {
+            model_key
+        } else {
+            OTHER_MODEL_BUCKET.to_string()
+        };
+
         add_stats(&mut usage.total, &record);
-        add_stats(usage.by_model.entry(record.model.clone()).or_default(), &record);
+        add_stats(usage.by_model.entry(bucket).or_default(), &record);
         add_stats(
             usage.by_day.entry(day_key(record.at)).or_default(),
             &record,

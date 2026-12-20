@@ -1,7 +1,8 @@
 use crate::accounts::scheduler::scheduler_snapshot as account_scheduler_snapshot;
 use crate::backup::scheduler::{backup_status, run_backup_now};
 use crate::backup::{
-    apply_backup, build_backup, parse_backup_bytes, summarize_backup, wipe_local_data, DataFile,
+    apply_backup, build_backup_result, parse_backup_bytes, summarize_backup, wipe_local_data,
+    DataFile,
 };
 use crate::events::{repaint, toast, AppEvent};
 use crate::export::export_to_file;
@@ -18,8 +19,9 @@ use crate::net::cloud::{active_cloud_mode, cloud_mode, probe_cloud_mode, test_cl
 use crate::proxy::clients::{restore_proxy_client, ClientApplyInfo};
 use crate::runtime::{spawn, spawn_blocking};
 use crate::store::{
-    confirm_cloud, delete_custom_cloud_url, get_backup_dir, get_data_dir, get_machine_id_backup,
-    get_settings, normalize_cloud_origin, proxy_client_backup_targets, set_settings,
+    confirm_cloud, delete_custom_cloud_url, export_local_key_to_path, get_backup_dir, get_data_dir,
+    get_machine_id_backup, get_settings, has_pre_rust_backup, import_local_key_from_path,
+    normalize_cloud_origin, proxy_client_backup_targets, remove_pre_rust_backup, set_settings,
     upsert_custom_cloud_url,
 };
 use crate::types::{
@@ -161,6 +163,9 @@ enum SettingsMsg {
     BackupStatus(BackupScheduleStatus),
     BackupRan(BackupScheduleStatus),
     ExportDone(Result<bool, String>),
+    KeyExported(Result<bool, String>),
+    KeyImported(Result<bool, String>),
+    PreRustCleaned(Result<bool, String>),
     ImportPicked(Result<Option<(DataFile, DataBackupSummary)>, String>),
     ImportApplied(Result<(), String>),
     ResetDone,
@@ -216,6 +221,7 @@ pub struct SettingsViewState {
     backing_up: bool,
     exporting: bool,
     importing: bool,
+    key_busy: bool,
     resetting: bool,
 
     import_preview: Option<(DataFile, DataBackupSummary)>,
@@ -270,6 +276,7 @@ impl Default for SettingsViewState {
             backing_up: false,
             exporting: false,
             importing: false,
+            key_busy: false,
             resetting: false,
             import_preview: None,
             reset_confirm_open: false,
@@ -322,6 +329,33 @@ impl SettingsViewState {
                         Ok(true) => toast("success", "已导出数据"),
                         Ok(false) => {}
                         Err(e) => toast("error", format!("导出失败：{e}")),
+                    }
+                }
+                SettingsMsg::KeyExported(res) => {
+                    self.key_busy = false;
+                    match res {
+                        Ok(true) => toast("success", "已导出恢复密钥"),
+                        Ok(false) => {}
+                        Err(e) => toast("error", format!("导出恢复密钥失败：{e}")),
+                    }
+                }
+                SettingsMsg::KeyImported(res) => {
+                    self.key_busy = false;
+                    match res {
+                        Ok(true) => {
+                            shared.push(UiAction::ApplyThemeSettings);
+                            toast("success", "恢复密钥已导入，已刷新账号列表（建议重启应用以确保全部状态同步）");
+                        }
+                        Ok(false) => {}
+                        Err(e) => toast("error", format!("导入恢复密钥失败：{e}")),
+                    }
+                }
+                SettingsMsg::PreRustCleaned(res) => {
+                    self.key_busy = false;
+                    match res {
+                        Ok(true) => toast("success", "已清理旧版迁移快照"),
+                        Ok(false) => toast("info", "未发现旧版迁移快照"),
+                        Err(e) => toast("error", format!("清理旧版迁移快照失败：{e}")),
                     }
                 }
                 SettingsMsg::ImportPicked(res) => {
@@ -2199,14 +2233,24 @@ impl SettingsViewState {
                             self.exporting = true;
                             let tx = self.tx.clone();
                             spawn(async move {
-                                let content = tokio::task::spawn_blocking(build_backup)
+                                let res = match tokio::task::spawn_blocking(build_backup_result)
                                     .await
-                                    .unwrap_or_default();
-                                let filename =
-                                    format!("kiro-manager-lite-backup-{}.json", export_stamp());
-                                let res = export_to_file(&content, &filename).await.map(|v| {
-                                    v.get("saved").and_then(|b| b.as_bool()).unwrap_or(false)
-                                });
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| r)
+                                {
+                                    Ok(content) => {
+                                        let filename = format!(
+                                            "kiro-manager-lite-backup-{}.json",
+                                            export_stamp()
+                                        );
+                                        export_to_file(&content, &filename).await.map(|v| {
+                                            v.get("saved")
+                                                .and_then(|b| b.as_bool())
+                                                .unwrap_or(false)
+                                        })
+                                    }
+                                    Err(e) => Err(e),
+                                };
                                 let _ = tx.send(SettingsMsg::ExportDone(res));
                                 repaint();
                             });
@@ -2633,11 +2677,115 @@ impl SettingsViewState {
                 });
             });
 
+            setting_row(ui, pal, "恢复密钥", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.add_enabled_ui(!self.key_busy, |ui| {
+                        if ant_button(
+                            ui,
+                            pal,
+                            "导出恢复密钥",
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(Icon::ExternalLink),
+                        )
+                        .clicked()
+                        {
+                            self.key_busy = true;
+                            let tx = self.tx.clone();
+                            spawn(async move {
+                                let res = spawn_blocking(|| {
+                                    let Some(path) = rfd::FileDialog::new()
+                                        .set_title("导出恢复密钥")
+                                        .set_file_name("kiro-manager-lite-recovery.key")
+                                        .add_filter("恢复密钥", &["key"])
+                                        .add_filter("全部文件", &["*"])
+                                        .save_file()
+                                    else {
+                                        return Ok(false);
+                                    };
+                                    export_local_key_to_path(&path)?;
+                                    Ok(true)
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r);
+                                let _ = tx.send(SettingsMsg::KeyExported(res));
+                                repaint();
+                            });
+                        }
+                        if ant_button(
+                            ui,
+                            pal,
+                            "导入恢复密钥",
+                            BtnKind::Default,
+                            BtnSize::Middle,
+                            Some(Icon::Download),
+                        )
+                        .clicked()
+                        {
+                            self.key_busy = true;
+                            let tx = self.tx.clone();
+                            spawn(async move {
+                                let res = spawn_blocking(|| {
+                                    let Some(path) = rfd::FileDialog::new()
+                                        .set_title("导入恢复密钥")
+                                        .add_filter("恢复密钥", &["key"])
+                                        .add_filter("全部文件", &["*"])
+                                        .pick_file()
+                                    else {
+                                        return Ok(false);
+                                    };
+                                    import_local_key_from_path(&path)?;
+                                    Ok(true)
+                                })
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r);
+                                let _ = tx.send(SettingsMsg::KeyImported(res));
+                                repaint();
+                            });
+                        }
+                        if has_pre_rust_backup()
+                            && ant_button(
+                                ui,
+                                pal,
+                                "清理旧版迁移快照",
+                                BtnKind::Link,
+                                BtnSize::Small,
+                                Some(Icon::Trash),
+                            )
+                            .clicked()
+                        {
+                            self.key_busy = true;
+                            let tx = self.tx.clone();
+                            spawn(async move {
+                                let res = spawn_blocking(remove_pre_rust_backup)
+                                    .await
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|r| r);
+                                let _ = tx.send(SettingsMsg::PreRustCleaned(res));
+                                repaint();
+                            });
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "用于跨设备迁移或重装后解密自动备份与加密主库（导出文件权限 0600），请与备份文件分开保存。",
+                    )
+                    .size(12.0)
+                    .color(pal.text_muted),
+                );
+            });
+
             tips_box(
                 ui,
                 pal,
                 &[
                     "自动备份文件已使用本机密钥加密保存（.json 扩展名），可在「导入数据」中直接恢复。",
+                    "请务必将恢复密钥与备份文件分开存放（例如离线密码库或不同介质），切勿打包存放在同一处。",
                     "应用没开或电脑睡眠时错过的备份，下次启动或唤醒后补一次，不按错过的次数重复补。",
                 ],
             );

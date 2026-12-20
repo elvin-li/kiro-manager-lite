@@ -1,29 +1,40 @@
 use kiro_account_lite_lib::backup::scheduler::run_backup_now;
-use kiro_account_lite_lib::backup::{apply_backup, parse_backup, parse_backup_bytes};
-use kiro_account_lite_lib::desktop::instance::{extract_arg_message, try_notify_existing};
+use kiro_account_lite_lib::backup::{apply_backup, build_backup_result, parse_backup, parse_backup_bytes, DataFile};
+use kiro_account_lite_lib::desktop::instance::{
+    extract_arg_message, try_acquire_single_instance_in_dir, try_notify_existing,
+};
+use kiro_account_lite_lib::export::{export_xlsx_to_path, export_zip_to_path};
 use kiro_account_lite_lib::kiro::ide::is_local_url;
 use kiro_account_lite_lib::kiro::settings::is_local_endpoint;
 use kiro_account_lite_lib::proxy::convert::{
-    build_responses_response, CollectedResult, ResponsesSseState, StreamUsage,
+    build_responses_response, map_proxy_model, normalize_stop_reason, CollectedResult,
+    ResponsesSseState, StreamToolCall, StreamUsage,
 };
 use kiro_account_lite_lib::proxy::keys::{proxy_key_usage, record_key_usage, reset_proxy_key_usage};
 use kiro_account_lite_lib::proxy::server::{proxy_status, start_proxy, stop_proxy};
 use kiro_account_lite_lib::proxy::session::drop_billing_header;
+use kiro_account_lite_lib::proxy::usage_store::{
+    flush_usage_result, is_usage_corrupt_locked, is_usage_dirty, last_usage_flush_error,
+    reset_usage_runtime_for_test, schedule_usage_flush, set_usage_flush_retry_delay_ms_for_test,
+    with_account_usage,
+};
 use kiro_account_lite_lib::store::aux::{
-    is_aux_corrupted, read_aux_checked, set_aux_field, AuxReadResult,
+    aux_path, is_aux_corrupted, read_aux_checked, set_aux_field, AuxReadResult,
 };
 use kiro_account_lite_lib::store::{
-    encrypt_store_bytes, encrypt_store_bytes_in_dir, flush_store, flush_store_result,
-    get_account_data, get_backup_dir, get_proxy_config, get_store_path,
+    encrypt_store_bytes, encrypt_store_bytes_in_dir, export_local_key_hex_in_dir,
+    export_local_key_to_path, flush_store, flush_store_result, get_account_data, get_backup_dir,
+    get_proxy_config, get_store_path, import_local_key_bytes_in_dir, import_local_key_from_path,
     init_store_at, is_load_failed_locked, is_store_dirty, last_store_flush_error,
-    save_proxy_config, set_account_data, set_key_data, set_proxy_api_keys, set_settings,
+    reset_store_data, save_proxy_config, set_account_data, set_flush_retry_delay_ms_for_test,
+    set_key_data, set_proxy_api_keys, set_settings, update_account_by_id,
 };
 use kiro_account_lite_lib::types::{
-    next_backup_at, Account, AccountStoreData, BackupCycle, KeyGatewayData,
-    ProxyApiKey, ProxyKeyUsageRecord,
+    next_backup_at, Account, AccountStoreData, BackupCycle, ExportBundle, ExportBundleFile,
+    KeyGatewayData, ProxyAccountUsage, ProxyApiKey, ProxyKeyUsageRecord, XlsxColumn, XlsxSheet,
 };
 use kiro_account_lite_lib::ui::theme::parse_hex_color;
-use kiro_account_lite_lib::utils::{now_ms, write_file_atomic_sync};
+use kiro_account_lite_lib::utils::{now_ms, replace_file_via_backup, write_file_atomic_sync};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -275,8 +286,19 @@ fn p1_08_and_p2_07_backup_atomicity_and_null_default_key() {
             }
         }
     });
-    let parsed_bad = parse_backup(&serde_json::to_string(&bad_backup).unwrap()).unwrap();
-    assert!(apply_backup(&parsed_bad).is_err());
+    // parse_backup now rejects malformed sections upfront with zero mutation.
+    assert!(parse_backup(&serde_json::to_string(&bad_backup).unwrap()).is_err());
+    assert!(apply_backup(&DataFile {
+        format: "kiro-manager-lite-data".to_string(),
+        schema_version: 1,
+        app_version: String::new(),
+        exported_at: 0,
+        exported_at_text: String::new(),
+        platform: String::new(),
+        sections: bad_backup["sections"].as_object().unwrap().clone(),
+        extra: Default::default(),
+    })
+    .is_err());
     assert_eq!(get_account_data().accounts[0].id, "orig-acc");
 
     // Valid backup with defaultKey: null must clear stale local default key.
@@ -606,4 +628,628 @@ fn p2_01_per_install_key_isolates_directories() {
 
     let _ = fs::remove_dir_all(&dir_a);
     let _ = fs::remove_dir_all(&dir_b);
+}
+
+// N1: Locked store refuses auto-backup and never prunes existing valid backups.
+#[tokio::test]
+async fn n1_locked_store_refuses_backup_and_skips_prune() {
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("n1");
+    let store_path = dir.join("kiro-account-lite.json");
+    fs::write(&store_path, b"corrupt-ciphertext-bytes").unwrap();
+
+    let bdir = dir.join("backups");
+    fs::create_dir_all(&bdir).unwrap();
+    for i in 1..=3 {
+        fs::write(bdir.join(format!("auto-kiro-manager-lite-2026010{i}-000000.json")), b"valid").unwrap();
+    }
+
+    init_store_at(dir.clone());
+    let _ = get_account_data();
+    assert!(is_load_failed_locked());
+    assert!(build_backup_result().is_err());
+
+    let status = run_backup_now().await;
+    assert!(status.last_error.is_some());
+    let count = fs::read_dir(&bdir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("auto-"))
+        .count();
+    assert_eq!(count, 3, "existing backups must not be pruned or replaced");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// N2: ZIP and XLSX exports enforce 0600 permissions on Unix.
+#[tokio::test]
+async fn n2_zip_and_xlsx_exports_use_0600_permissions() {
+    let dir = make_temp_dir("n2");
+    let zip_path = dir.join("creds.zip");
+    let xlsx_path = dir.join("creds.xlsx");
+
+    let bundle = ExportBundle {
+        files: vec![ExportBundleFile {
+            name: "account.json".to_string(),
+            content: r#"{"secret":"tok"}"#.to_string(),
+        }],
+    };
+    export_zip_to_path(&bundle, &zip_path).await.unwrap();
+
+    let sheet = XlsxSheet {
+        name: "Accounts".to_string(),
+        columns: vec![XlsxColumn {
+            title: "Email".to_string(),
+            width: Some(24.0),
+            format: None,
+            decimals: None,
+        }],
+        rows: vec![vec![json!("alice@example.com")]],
+    };
+    export_xlsx_to_path(&sheet, &xlsx_path).await.unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&zip_path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&xlsx_path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// N3: reset_store_data serialized with flush_store_result never revives deleted credentials.
+#[test]
+fn n3_reset_store_data_does_not_revive_from_concurrent_flush() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("n3");
+    init_store_at(dir.clone());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let s1 = stop.clone();
+    let writer = thread::spawn(move || {
+        for i in 0..40 {
+            if s1.load(Ordering::Relaxed) {
+                break;
+            }
+            let mut acc = Account::default();
+            acc.id = format!("revive-{i}");
+            acc.email = format!("revive-{i}@example.com");
+            set_account_data(AccountStoreData {
+                version: 1,
+                accounts: vec![acc],
+                ..Default::default()
+            });
+            let _ = flush_store_result();
+        }
+    });
+
+    for _ in 0..15 {
+        reset_store_data();
+        thread::yield_now();
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    // Final reset guarantees clean empty state and removed files.
+    reset_store_data();
+    let _ = flush_store_result();
+    assert!(!get_store_path().exists(), "deleted store must not be revived after reset");
+    assert!(get_account_data().accounts.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// N5: replace_file_via_backup preserves original target when moving tmp fails.
+#[test]
+fn n5_replace_file_via_backup_preserves_target_on_error() {
+    let dir = make_temp_dir("n5");
+    let target = dir.join("store.json");
+    let tmp_ok = dir.join("store.tmp.ok");
+    fs::write(&target, b"old-good").unwrap();
+    fs::write(&tmp_ok, b"new-good").unwrap();
+    replace_file_via_backup(&tmp_ok, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"new-good");
+
+    // Non-existent tmp simulates second rename failure -> target must remain intact.
+    let tmp_missing = dir.join("store.tmp.missing");
+    assert!(replace_file_via_backup(&tmp_missing, &target).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"new-good");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// N7: by_model cardinality capped at 64 + _other; map_proxy_model rejects arbitrary suffixes.
+#[test]
+fn n7_by_model_cardinality_capped_and_model_regex_tightened() {
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("n7");
+    init_store_at(dir.clone());
+    reset_proxy_key_usage("k-n7");
+
+    let now = now_ms();
+    for i in 0..150usize {
+        record_key_usage(
+            "k-n7",
+            ProxyKeyUsageRecord {
+                at: now + i as i64,
+                model: format!("arbitrary-client-model-{i}-{}", "x".repeat(120)),
+                protocol: "anthropic".to_string(),
+                ok: true,
+                credits: 0.1,
+                input_tokens: 1,
+                output_tokens: 1,
+                duration_ms: 1,
+            },
+        );
+    }
+
+    let u = proxy_key_usage("k-n7");
+    assert_eq!(u.total.requests, 150);
+    assert!(u.by_model.len() <= 65, "by_model must be bounded, got {}", u.by_model.len());
+    assert!(u.by_model.contains_key("_other"));
+    assert!(u.by_model.keys().all(|k| k.chars().count() <= 96));
+
+    let mapped_bad = map_proxy_model("claude-sonnet-4-evil-garbage", "claude-sonnet-4.5", None);
+    assert!(mapped_bad.fallback, "arbitrary claude suffix must fall back");
+    let mapped_good = map_proxy_model("claude-sonnet-4-20250514", "claude-sonnet-4.5", None);
+    assert!(!mapped_good.fallback);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// N11: KMLR2 recovery key export, missing-key lock, wrong-key rejection, and restore flow.
+#[test]
+fn n11_recovery_key_export_restore_and_mismatch_rejection() {
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("n11");
+    init_store_at(dir.clone());
+
+    let mut acc = Account::default();
+    acc.id = "k-acc".to_string();
+    acc.email = "recover@example.com".to_string();
+    set_account_data(AccountStoreData {
+        version: 1,
+        accounts: vec![acc],
+        ..Default::default()
+    });
+    flush_store_result().unwrap();
+
+    let key_backup = dir.join("recovery.key");
+    export_local_key_to_path(&key_backup).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&key_backup).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // Wrong key must be rejected on an active unlocked KMLR2 store.
+    let wrong_hex = "00".repeat(32);
+    assert!(import_local_key_bytes_in_dir(&dir, wrong_hex.as_bytes()).is_err());
+    assert_eq!(export_local_key_hex_in_dir(&dir).unwrap().trim(), fs::read_to_string(&key_backup).unwrap().trim());
+
+    // Remove .store.key -> reload locks store -> wrong key rejected -> real key restores.
+    fs::remove_file(dir.join(".store.key")).unwrap();
+    init_store_at(dir.clone());
+    assert!(get_account_data().accounts.is_empty());
+    assert!(is_load_failed_locked());
+
+    let wrong_path = dir.join("wrong.key");
+    fs::write(&wrong_path, wrong_hex.as_bytes()).unwrap();
+    assert!(import_local_key_from_path(&wrong_path).is_err());
+    assert!(is_load_failed_locked());
+
+    import_local_key_from_path(&key_backup).unwrap();
+    assert!(!is_load_failed_locked());
+    assert_eq!(get_account_data().accounts[0].email, "recover@example.com");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// R1: settings/proxyConfig single-field corruption and non-NotFound read error lock the store;
+// valid legacy fields remain unlocked.
+#[test]
+fn r1_settings_proxy_field_corruption_and_read_error_lock() {
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1) Corrupt settings.backupKeep engages lock.
+    let d1 = make_temp_dir("r1-settings");
+    let bad_s = json!({ "accountData": { "version": 1, "accounts": [] }, "settings": { "backupKeep": "bad" } });
+    fs::write(
+        d1.join("kiro-account-lite.json"),
+        encrypt_store_bytes(&serde_json::to_vec(&bad_s).unwrap()).unwrap(),
+    )
+    .unwrap();
+    init_store_at(d1.clone());
+    let _ = get_account_data();
+    assert!(is_load_failed_locked());
+    let _ = fs::remove_dir_all(&d1);
+
+    // 2) Corrupt proxyConfig.port engages lock.
+    let d2 = make_temp_dir("r1-proxy");
+    let bad_p = json!({ "accountData": { "version": 1, "accounts": [] }, "proxyConfig": { "port": "not-a-port" } });
+    fs::write(
+        d2.join("kiro-account-lite.json"),
+        encrypt_store_bytes(&serde_json::to_vec(&bad_p).unwrap()).unwrap(),
+    )
+    .unwrap();
+    init_store_at(d2.clone());
+    let _ = get_account_data();
+    assert!(is_load_failed_locked());
+    let _ = fs::remove_dir_all(&d2);
+
+    // 3) Non-NotFound read error (directory at store path) engages lock.
+    let d3 = make_temp_dir("r1-read-err");
+    fs::create_dir_all(d3.join("kiro-account-lite.json")).unwrap();
+    init_store_at(d3.clone());
+    let _ = get_account_data();
+    assert!(is_load_failed_locked());
+    let _ = fs::remove_dir_all(&d3);
+
+    // 4) Valid legacy fields stay unlocked.
+    let d4 = make_temp_dir("r1-legacy-ok");
+    let ok = json!({
+        "accountData": { "version": 1, "accounts": [] },
+        "settings": { "darkMode": true, "primaryColor": "#7c3aed" },
+        "proxyConfig": { "payloadLimitKB": 1024, "accountId": "a1", "poolIds": ["p1", "p2"] }
+    });
+    fs::write(
+        d4.join("kiro-account-lite.json"),
+        encrypt_store_bytes(&serde_json::to_vec(&ok).unwrap()).unwrap(),
+    )
+    .unwrap();
+    init_store_at(d4.clone());
+    let _ = get_account_data();
+    assert!(!is_load_failed_locked());
+    assert_eq!(get_proxy_config().payload_limit_kb, 1024);
+    let _ = fs::remove_dir_all(&d4);
+}
+
+// R2: Failed scheduled flush clears flush_scheduled and automatically retries until disk is writable.
+#[tokio::test]
+async fn r2_failed_scheduled_flush_auto_retries() {
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("r2");
+    set_flush_retry_delay_ms_for_test(60);
+    init_store_at(dir.clone());
+    let _ = get_account_data(); // ensure initial load before blocking store path
+
+    let store_file = get_store_path();
+    fs::create_dir_all(&store_file).unwrap();
+
+    let mut acc = Account::default();
+    acc.id = "retry-me".to_string();
+    acc.email = "retry@example.com".to_string();
+    set_account_data(AccountStoreData {
+        version: 1,
+        accounts: vec![acc],
+        ..Default::default()
+    });
+
+    // Wait for first scheduled flush (300ms) to fail.
+    let mut saw_error = false;
+    for _ in 0..25 {
+        if last_store_flush_error().is_some() {
+            saw_error = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(saw_error, "scheduled flush must record error on blocked path");
+    assert!(is_store_dirty());
+
+    // Unblock disk and confirm automatic retry clears dirty without any manual flush call.
+    fs::remove_dir(&store_file).unwrap();
+    let mut auto_recovered = false;
+    for _ in 0..30 {
+        if !is_store_dirty() && last_store_flush_error().is_none() {
+            auto_recovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    set_flush_retry_delay_ms_for_test(3_000);
+    assert!(auto_recovered, "failed scheduled flush must auto-retry and succeed");
+    assert!(store_file.is_file());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// R3: apply_backup rejects bad container shapes, refuses locked store, and rolls back main store on aux error.
+#[test]
+fn r3_apply_backup_rejects_bad_shapes_and_rolls_back_on_aux_error() {
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("r3");
+    init_store_at(dir.clone());
+
+    let mut orig = Account::default();
+    orig.id = "keep-me".to_string();
+    orig.email = "keep@example.com".to_string();
+    set_account_data(AccountStoreData {
+        version: 1,
+        accounts: vec![orig],
+        ..Default::default()
+    });
+    flush_store_result().unwrap();
+
+    let bad_sections = [
+        json!({ "accounts": "bad" }),
+        json!({ "apiKeys": { "keys": {} } }),
+        json!({ "accountUsageHistory": [] }),
+        json!({ "proxyApiKeys": { "keys": "bad" } }),
+    ];
+    for sections in bad_sections {
+        let doc = json!({
+            "format": "kiro-manager-lite-data",
+            "schemaVersion": 1,
+            "sections": sections
+        });
+        assert!(parse_backup(&serde_json::to_string(&doc).unwrap()).is_err());
+        let file = DataFile {
+            format: "kiro-manager-lite-data".to_string(),
+            schema_version: 1,
+            app_version: String::new(),
+            exported_at: 0,
+            exported_at_text: String::new(),
+            platform: String::new(),
+            sections: sections.as_object().unwrap().clone(),
+            extra: Default::default(),
+        };
+        assert!(apply_backup(&file).is_err());
+    }
+    assert_eq!(get_account_data().accounts[0].id, "keep-me");
+
+    // Simulate aux write failure by making kiro-usage-history.json a directory.
+    let hist_path = aux_path("kiro-usage-history");
+    fs::create_dir_all(&hist_path).unwrap();
+    let rollback_doc = json!({
+        "format": "kiro-manager-lite-data",
+        "schemaVersion": 1,
+        "sections": {
+            "accounts": {
+                "accounts": [{
+                    "id": "should-rollback",
+                    "email": "rb@example.com",
+                    "credentials": { "accessToken": "a", "refreshToken": "r", "expiresAt": 1 }
+                }]
+            },
+            "accountUsageHistory": { "u1": [] }
+        }
+    });
+    let parsed_rb = parse_backup(&serde_json::to_string(&rollback_doc).unwrap()).unwrap();
+    assert!(apply_backup(&parsed_rb).is_err());
+    assert_eq!(get_account_data().accounts[0].id, "keep-me");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// R4: Concurrent update_account_by_id across 8 accounts loses zero updates.
+#[test]
+fn r4_concurrent_update_account_by_id_no_lost_updates() {
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = make_temp_dir("r4");
+    init_store_at(dir.clone());
+
+    let accounts: Vec<Account> = (0..8)
+        .map(|i| {
+            let mut a = Account::default();
+            a.id = format!("acc-{i}");
+            a.email = format!("u{i}@example.com");
+            a
+        })
+        .collect();
+    set_account_data(AccountStoreData {
+        version: 1,
+        accounts,
+        ..Default::default()
+    });
+
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        handles.push(thread::spawn(move || {
+            let id = format!("acc-{i}");
+            let tok = format!("tok-{i}");
+            let updated = update_account_by_id(&id, |a| {
+                a.credentials.access_token = tok;
+            });
+            assert!(updated.is_some());
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_data = get_account_data();
+    for i in 0..8 {
+        let a = final_data.accounts.iter().find(|a| a.id == format!("acc-{i}")).unwrap();
+        assert_eq!(a.credentials.access_token, format!("tok-{i}"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// R6: usage_store inner field corruption engages corrupt lock; failed scheduled flush auto-retries.
+#[tokio::test]
+async fn r6_usage_store_inner_corruption_locks_and_flush_retries() {
+    let _g = GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1) Corrupt inner "accounts" field engages corrupt_locked and refuses overwrite.
+    let d1 = make_temp_dir("r6-corrupt");
+    init_store_at(d1.clone());
+    reset_usage_runtime_for_test();
+    let usage_path = aux_path("kiro-proxy-usage");
+    let bad = br#"{"accounts":"not-an-array","keys":{}}"#;
+    fs::write(&usage_path, bad).unwrap();
+    with_account_usage(|list| {
+        list.push(ProxyAccountUsage {
+            account_id: "x".to_string(),
+            email: "x@example.com".to_string(),
+            requests: 1,
+            failed: 0,
+            credits: 1.0,
+            last_used_at: now_ms(),
+            input_tokens: None,
+            output_tokens: None,
+            total_response_ms: None,
+        });
+    });
+    assert!(is_usage_corrupt_locked());
+    assert!(is_aux_corrupted("kiro-proxy-usage"));
+    assert!(flush_usage_result().is_err());
+    assert_eq!(fs::read(&usage_path).unwrap(), bad);
+    let _ = fs::remove_dir_all(&d1);
+
+    // 2) Failed scheduled flush auto-retries once unblocked.
+    let d2 = make_temp_dir("r6-retry");
+    init_store_at(d2.clone());
+    set_usage_flush_retry_delay_ms_for_test(60);
+    reset_usage_runtime_for_test();
+    let up2 = aux_path("kiro-proxy-usage");
+    with_account_usage(|_| {}); // ensure clean initial load before blocking file path
+    let _ = fs::remove_file(&up2);
+    fs::create_dir_all(&up2).unwrap();
+    with_account_usage(|list| {
+        list.push(ProxyAccountUsage {
+            account_id: "ok".to_string(),
+            email: "ok@example.com".to_string(),
+            requests: 2,
+            failed: 0,
+            credits: 3.0,
+            last_used_at: now_ms(),
+            input_tokens: None,
+            output_tokens: None,
+            total_response_ms: None,
+        });
+    });
+    schedule_usage_flush();
+
+    let mut saw_err = false;
+    for _ in 0..45 {
+        if last_usage_flush_error().is_some() {
+            saw_err = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(saw_err);
+    assert!(is_usage_dirty());
+
+    fs::remove_dir(&up2).unwrap();
+    let mut recovered = false;
+    for _ in 0..30 {
+        if !is_usage_dirty() && last_usage_flush_error().is_none() {
+            recovered = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    set_usage_flush_retry_delay_ms_for_test(3_000);
+    assert!(recovered, "usage_store scheduled flush must auto-retry and succeed");
+    assert!(up2.is_file());
+
+    let _ = fs::remove_dir_all(&d2);
+}
+
+// R7: normalize_stop_reason preserves truncation & Responses items are marked incomplete.
+#[test]
+fn r7_normalize_stop_reason_and_responses_incomplete_items() {
+    assert_eq!(normalize_stop_reason("max_output_tokens", false), "max_tokens");
+    assert_eq!(normalize_stop_reason("max_tokens", true), "max_tokens");
+    assert_eq!(normalize_stop_reason("end_turn", true), "tool_use");
+
+    let usage = StreamUsage {
+        input_tokens: 10,
+        output_tokens: 50,
+    };
+    let tool = StreamToolCall {
+        tool_use_id: "call_1".to_string(),
+        name: "run_cmd".to_string(),
+        input: serde_json::json!({ "cmd": "ls" }).as_object().unwrap().clone(),
+    };
+    let truncated = CollectedResult {
+        search_blocks: Vec::new(),
+        text: "half".to_string(),
+        thinking: String::new(),
+        tool_calls: vec![tool.clone()],
+        stop_reason: "max_tokens".to_string(),
+        usage: usage.clone(),
+    };
+    let resp = build_responses_response("gpt-5", &truncated, None);
+    assert_eq!(resp["status"], "incomplete");
+    for item in resp["output"].as_array().unwrap() {
+        assert_eq!(item["status"], "incomplete");
+    }
+    let fn_item = resp["output"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call")
+        .unwrap();
+    assert_eq!(fn_item["arguments"].as_str().unwrap(), r#"{"cmd":"ls"}"#);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut writer = ResponsesSseState::new(tx, "gpt-5".to_string(), None);
+    writer.start();
+    writer.text("half");
+    writer.tool_call(&tool);
+    writer.finish("max_tokens", &usage);
+    let mut out = String::new();
+    while let Ok(chunk) = rx.try_recv() {
+        out.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(out.contains("response.incomplete"));
+    assert!(out.contains(r#""status":"incomplete""#));
+}
+
+// R8: OS-backed single-instance lock contention, slow primary safety, and legacy lock handling.
+#[test]
+fn r8_single_instance_flock_contention_and_legacy_lock() {
+    let dir = make_temp_dir("r8");
+
+    // 1) Concurrent acquisition yields exactly 1 winner and leaves .instance.lock intact.
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let d = dir.clone();
+        handles.push(thread::spawn(move || try_acquire_single_instance_in_dir(&d, "SHOW")));
+    }
+    let mut winners = Vec::new();
+    for h in handles {
+        if let Some(g) = h.join().unwrap().unwrap() {
+            winners.push(g);
+        }
+    }
+    assert_eq!(winners.len(), 1);
+    let winner_lock = fs::read_to_string(dir.join(".instance.lock")).unwrap();
+    assert!(!winner_lock.trim().is_empty());
+
+    // 2) While winner holds guard, another caller never deletes or replaces its lock.
+    let second = try_acquire_single_instance_in_dir(&dir, "SHOW").unwrap();
+    assert!(second.is_none());
+    assert_eq!(fs::read_to_string(dir.join(".instance.lock")).unwrap(), winner_lock);
+    drop(winners);
+
+    // 3) Live legacy loopback address-only lock returns None; stale legacy lock is replaced.
+    let legacy_dir = make_temp_dir("r8-legacy");
+    let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live_listener.local_addr().unwrap();
+    let legacy_srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = live_listener.accept() {
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+        }
+    });
+    fs::write(legacy_dir.join(".instance.lock"), format!("{live_addr}\n")).unwrap();
+    assert!(try_acquire_single_instance_in_dir(&legacy_dir, "SHOW").unwrap().is_none());
+    let _ = legacy_srv.join();
+
+    // After legacy listener closes, lock is stale and can be replaced cleanly.
+    let replaced = try_acquire_single_instance_in_dir(&legacy_dir, "SHOW").unwrap();
+    assert!(replaced.is_some());
+    drop(replaced);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&legacy_dir);
 }

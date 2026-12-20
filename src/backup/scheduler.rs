@@ -1,5 +1,5 @@
 // 备份计划：按设置周期静默导出全部数据到备份目录，只保留最新 N 份
-use crate::backup::{build_backup, encrypt_backup_bytes};
+use crate::backup::{build_backup_result, encrypt_backup_bytes};
 use crate::events::{emit, AppEvent};
 use crate::logging::log;
 use crate::runtime::spawn;
@@ -124,7 +124,7 @@ pub async fn run_backup_now() -> BackupScheduleStatus {
     let result: Result<u64, String> = async {
         ensure_private_dir(&dir).map_err(|e| e.to_string())?;
         let encrypted = tokio::task::spawn_blocking(|| {
-            let data = build_backup();
+            let data = build_backup_result()?;
             encrypt_backup_bytes(&data)
         })
         .await

@@ -73,6 +73,37 @@ pub fn is_aux_corrupted(name: &str) -> bool {
     is_key_corrupted(&key)
 }
 
+pub fn mark_aux_corrupted(name: &str) {
+    let path = aux_path(name);
+    let key = lock_key(&path);
+    let lock = aux_mutex(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    mark_corrupted(&key);
+}
+
+pub fn restore_aux_raw_bytes(name: &str, previous: Option<&[u8]>) -> Result<(), String> {
+    let path = aux_path(name);
+    let key = lock_key(&path);
+    let lock = aux_mutex(&path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    match previous {
+        Some(bytes) => {
+            write_file_atomic_sync_with_mode(&path, bytes, Some(0o600))
+                .map_err(|e| e.to_string())?;
+            let _ = read_aux_checked_unlocked(&path, &key, name);
+        }
+        None => {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            clear_corrupted(&key);
+        }
+    }
+    Ok(())
+}
+
 fn read_aux_checked_unlocked(path: &Path, key: &Path, name: &str) -> AuxReadResult {
     let raw = match std::fs::read_to_string(path) {
         Ok(text) => text,

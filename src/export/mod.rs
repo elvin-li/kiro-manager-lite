@@ -98,6 +98,21 @@ pub async fn export_to_file(content: &str, filename: &str) -> Result<Value, Stri
     Ok(json!({ "saved": true, "path": path.to_string_lossy() }))
 }
 
+/// 打包导出 zip 到指定路径（原子写入，权限 0600）
+pub async fn export_zip_to_path(bundle: &ExportBundle, path: &Path) -> Result<(), String> {
+    if bundle.files.is_empty() {
+        return Err("没有可打包的内容".to_string());
+    }
+    let files = bundle.files.clone();
+    let bytes = spawn_blocking(move || xlsx::build_zip(&files))
+        .await
+        .map_err(|e| e.to_string())??;
+    crate::utils::write_file_atomic(path, &bytes, Some(0o600))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// 打包导出：把多个文件塞进一个 zip 再落盘
 pub async fn export_to_zip(bundle: &ExportBundle, filename: &str) -> Result<Value, String> {
     if bundle.files.is_empty() {
@@ -107,16 +122,22 @@ pub async fn export_to_zip(bundle: &ExportBundle, filename: &str) -> Result<Valu
     let Some(path) = pick_save_path("导出压缩包", filename, filters).await? else {
         return Ok(json!({ "saved": false }));
     };
-    let files = bundle.files.clone();
-    let count = files.len();
-    let bytes = spawn_blocking(move || xlsx::build_zip(&files))
-        .await
-        .map_err(|e| e.to_string())??;
-    tokio::fs::write(&path, &bytes)
-        .await
-        .map_err(|e| e.to_string())?;
+    let count = bundle.files.len();
+    export_zip_to_path(bundle, &path).await?;
     reveal_exported(&path);
     Ok(json!({ "saved": true, "path": path.to_string_lossy(), "count": count }))
+}
+
+/// 导出 Excel 工作簿（.xlsx）到指定路径（原子写入，权限 0600）
+pub async fn export_xlsx_to_path(sheet: &XlsxSheet, path: &Path) -> Result<(), String> {
+    let sheet_owned = sheet.clone();
+    let bytes = spawn_blocking(move || xlsx::build_xlsx(&sheet_owned))
+        .await
+        .map_err(|e| e.to_string())??;
+    crate::utils::write_file_atomic(path, &bytes, Some(0o600))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// 导出 Excel 工作簿（.xlsx）
@@ -125,13 +146,7 @@ pub async fn export_to_xlsx(sheet: &XlsxSheet, filename: &str) -> Result<Value, 
     else {
         return Ok(json!({ "saved": false }));
     };
-    let sheet_owned = sheet.clone();
-    let bytes = spawn_blocking(move || xlsx::build_xlsx(&sheet_owned))
-        .await
-        .map_err(|e| e.to_string())??;
-    tokio::fs::write(&path, &bytes)
-        .await
-        .map_err(|e| e.to_string())?;
+    export_xlsx_to_path(sheet, &path).await?;
     reveal_exported(&path);
     Ok(json!({ "saved": true, "path": path.to_string_lossy() }))
 }

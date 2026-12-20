@@ -161,23 +161,91 @@ pub fn write_file_atomic_sync_with_mode(
             return Err(err);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        if let Err(err) = std::fs::rename(&tmp, file) {
-            if file.exists() {
-                let _ = std::fs::remove_file(file);
-                if let Err(err2) = std::fs::rename(&tmp, file) {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(err2);
-                }
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(err);
-            }
+        if let Err(err) = replace_file_windows(&tmp, file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if let Err(err) = replace_file_via_backup(&tmp, file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
         }
     }
 
     Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_windows(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let tmp_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let target_w: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            target_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// Safe non-atomic fallback for platforms without POSIX atomic rename or Win32 `MoveFileExW`:
+/// moves `target` to a sibling backup first and restores it if moving `tmp -> target` fails.
+pub fn replace_file_via_backup(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    static BAK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    if std::fs::rename(tmp, target).is_ok() {
+        return Ok(());
+    }
+    if !target.exists() {
+        return std::fs::rename(tmp, target);
+    }
+
+    let seq = BAK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("target");
+    let bak = target.with_file_name(format!(".{file_name}.bak.{pid}.{seq}"));
+
+    std::fs::rename(target, &bak)?;
+    match std::fs::rename(tmp, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&bak);
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::rename(&bak, target);
+            Err(err)
+        }
+    }
 }
 
 pub fn write_file_atomic_sync(file: &Path, content: &[u8]) -> std::io::Result<()> {

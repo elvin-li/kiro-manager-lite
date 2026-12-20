@@ -44,6 +44,7 @@ use axum::Router;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures_util::Stream;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1643,6 +1644,7 @@ struct AttemptBuffer {
     tool_calls: Vec<StreamToolCall>,
     search_calls: Vec<StreamToolCall>,
     events: ProxyStreamEvents,
+    first_token_at: Option<i64>,
 }
 
 impl AttemptBuffer {
@@ -1652,6 +1654,7 @@ impl AttemptBuffer {
         self.tool_calls.clear();
         self.search_calls.clear();
         self.events = ProxyStreamEvents::default();
+        self.first_token_at = None;
     }
 }
 
@@ -1672,6 +1675,7 @@ fn commit_non_stream_attempt(
     staging.clear();
 }
 
+#[derive(Clone)]
 struct RoundUsage {
     account: PoolIdentity,
     credits: f64,
@@ -1680,6 +1684,72 @@ struct RoundUsage {
     cache_read: u64,
     cache_write: u64,
     cache_estimated: bool,
+    pub(crate) duration_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct AggregatedAccountUsage {
+    account_id: String,
+    email: String,
+    credits: f64,
+    input_tokens: u64,
+    output_tokens: u64,
+    duration_ms: i64,
+    failed: bool,
+}
+
+fn aggregate_account_usages(
+    rounds: &[RoundUsage],
+    failed_account: Option<(&str, &str)>,
+    total_duration_ms: i64,
+) -> Vec<AggregatedAccountUsage> {
+    let mut out: Vec<AggregatedAccountUsage> = Vec::new();
+    let mut sum_round_durations: i64 = 0;
+
+    for ru in rounds {
+        let round_ms = ru.duration_ms.max(0);
+        sum_round_durations += round_ms;
+        if let Some(existing) = out.iter_mut().find(|u| u.account_id == ru.account.id) {
+            existing.email = ru.account.email.clone();
+            existing.credits += ru.credits;
+            existing.input_tokens += ru.input_tokens;
+            existing.output_tokens += ru.output_tokens;
+            existing.duration_ms += round_ms;
+        } else {
+            out.push(AggregatedAccountUsage {
+                account_id: ru.account.id.clone(),
+                email: ru.account.email.clone(),
+                credits: ru.credits,
+                input_tokens: ru.input_tokens,
+                output_tokens: ru.output_tokens,
+                duration_ms: round_ms,
+                failed: false,
+            });
+        }
+    }
+
+    if let Some((fail_id, fail_email)) = failed_account {
+        let residual = (total_duration_ms - sum_round_durations).max(0);
+        if let Some(existing) = out.iter_mut().find(|u| u.account_id == fail_id) {
+            existing.email = fail_email.to_string();
+            existing.failed = true;
+            existing.duration_ms += residual;
+        } else {
+            out.push(AggregatedAccountUsage {
+                account_id: fail_id.to_string(),
+                email: fail_email.to_string(),
+                credits: 0.0,
+                input_tokens: 0,
+                output_tokens: 0,
+                duration_ms: residual,
+                failed: true,
+            });
+        }
+    } else if out.len() == 1 {
+        out[0].duration_ms = total_duration_ms.max(0);
+    }
+
+    out
 }
 
 fn estimate_output_tokens(text: &str, thinking: &str, tool_calls: &[StreamToolCall]) -> u64 {
@@ -1701,6 +1771,7 @@ fn build_round_usage(
     fallback_input_tokens: u64,
     estimated_output_tokens: u64,
     prompt_cache: &PromptPrefixes,
+    duration_ms: i64,
 ) -> RoundUsage {
     let mut input_tokens = if res.input_tokens > 0 {
         res.input_tokens
@@ -1736,6 +1807,7 @@ fn build_round_usage(
         cache_read,
         cache_write,
         cache_estimated,
+        duration_ms: duration_ms.max(0),
     }
 }
 
@@ -1848,16 +1920,17 @@ async fn run_chat_task(
         ctx.request.web_search_max_uses.is_some() && name == WEB_SEARCH_TOOL
     };
 
-    let result_or_err: Result<(UpstreamResult, Vec<RoundUsage>, u32, Vec<String>, u64), UpstreamError> =
-        'outer: {
-            let mut round_usages: Vec<RoundUsage> = Vec::new();
-            let mut total_attempts: u32 = 0;
-            let mut all_retries: Vec<String> = Vec::new();
-            let mut total_tool_calls: u64 = 0;
-            let is_non_stream = writer_arc.is_none();
+    let mut round_usages: Vec<RoundUsage> = Vec::new();
+    let mut total_attempts: u32 = 0;
+    let mut all_retries: Vec<String> = Vec::new();
+    let mut total_tool_calls: u64 = 0;
 
-            // 首轮请求
-            let first_res = {
+    let result_or_err: Result<UpstreamResult, UpstreamError> = 'outer: {
+        let is_non_stream = writer_arc.is_none();
+
+        // 首轮请求
+        let first_round_started = now_ms();
+        let first_res = {
                 let staging = Arc::new(Mutex::new(AttemptBuffer::default()));
                 let staging_text = staging.clone();
                 let staging_thinking = staging.clone();
@@ -1871,6 +1944,9 @@ async fn run_chat_task(
                 let mut on_text_cb = |delta: &str| {
                     if is_non_stream {
                         let mut st = staging_text.lock().unwrap();
+                        if st.first_token_at.is_none() {
+                            st.first_token_at = Some(now_ms());
+                        }
                         st.text.push_str(delta);
                         st.events.text += 1;
                         return;
@@ -1912,6 +1988,9 @@ async fn run_chat_task(
                 let mut on_thinking_cb = |delta: &str| {
                     if is_non_stream {
                         let mut st = staging_thinking.lock().unwrap();
+                        if st.first_token_at.is_none() {
+                            st.first_token_at = Some(now_ms());
+                        }
                         st.thinking.push_str(delta);
                         st.events.thinking += 1;
                         return;
@@ -1955,6 +2034,9 @@ async fn run_chat_task(
                 let mut on_tool_call_cb = |call: StreamToolCall| {
                     if is_non_stream {
                         let mut st = staging_tool.lock().unwrap();
+                        if st.first_token_at.is_none() {
+                            st.first_token_at = Some(now_ms());
+                        }
                         if is_managed_search(&call.name) {
                             st.events.search_calls += 1;
                             st.search_calls.push(call);
@@ -1976,14 +2058,9 @@ async fn run_chat_task(
                         }
                     }
                     if is_managed_search(&call.name) {
-                        events.lock().unwrap().search_calls += 1;
-                        search_calls.lock().unwrap().push(call);
-                        {
-                            let ev_snap = events.lock().unwrap().clone();
-                            let mut e = entry.lock().unwrap();
-                            e.stream_events = Some(ev_snap);
-                        }
-                        touch_log(&entry, tracked, false);
+                        let mut st = staging_tool.lock().unwrap();
+                        st.events.search_calls += 1;
+                        st.search_calls.push(call);
                         return;
                     }
                     {
@@ -2020,9 +2097,7 @@ async fn run_chat_task(
                     touch_log(&entry, tracked, true);
                 };
                 let mut on_reset_cb = || {
-                    if is_non_stream {
-                        staging_reset.lock().unwrap().clear();
-                    }
+                    staging_reset.lock().unwrap().clear();
                 };
                 let mut on_timing_cb = |phase: &'static str| {
                     if first_token_at.load(Ordering::SeqCst) != 0 {
@@ -2072,10 +2147,12 @@ async fn run_chat_task(
                 drop(opts);
                 drop(cbs);
                 res.map(|r| {
+                    let round_duration_ms = (now_ms() - first_round_started).max(0);
                     let round_output_est = if is_non_stream {
-                        let (est, had_text, had_thinking, had_tool, ev_snap) = {
+                        let (est, attempt_ft, had_text, had_thinking, had_tool, ev_snap) = {
                             let mut st = staging.lock().unwrap();
                             let est = estimate_output_tokens(&st.text, &st.thinking, &st.tool_calls);
+                            let attempt_ft = st.first_token_at;
                             let had_text = !st.text.is_empty();
                             let had_thinking = !st.thinking.is_empty();
                             let had_tool = !st.tool_calls.is_empty();
@@ -2083,10 +2160,18 @@ async fn run_chat_task(
                             let mut sc = search_calls.lock().unwrap();
                             let mut ev = events.lock().unwrap();
                             commit_non_stream_attempt(&mut st, &mut c, &mut sc, &mut ev);
-                            (est, had_text, had_thinking, had_tool, ev.clone())
+                            (est, attempt_ft, had_text, had_thinking, had_tool, ev.clone())
                         };
                         {
                             let mut e = entry.lock().unwrap();
+                            if let Some(ft) = attempt_ft {
+                                if first_token_at
+                                    .compare_exchange(0, ft, Ordering::SeqCst, Ordering::SeqCst)
+                                    .is_ok()
+                                {
+                                    e.first_token_ms = Some((ft - started_at_ms).max(0));
+                                }
+                            }
                             if had_text {
                                 mark_output(&mut e, "text");
                             }
@@ -2101,6 +2186,25 @@ async fn run_chat_task(
                         touch_log(&entry, tracked, false);
                         est
                     } else {
+                        let (staged_searches, ev_snap) = {
+                            let mut st = staging.lock().unwrap();
+                            let had_searches =
+                                !st.search_calls.is_empty() || st.events.search_calls > 0;
+                            let mut ev = events.lock().unwrap();
+                            if had_searches {
+                                search_calls.lock().unwrap().append(&mut st.search_calls);
+                                ev.search_calls += st.events.search_calls;
+                            }
+                            st.clear();
+                            (had_searches, ev.clone())
+                        };
+                        if staged_searches {
+                            {
+                                let mut e = entry.lock().unwrap();
+                                e.stream_events = Some(ev_snap);
+                            }
+                            touch_log(&entry, tracked, false);
+                        }
                         let c = collected.lock().unwrap();
                         estimate_output_tokens(
                             &c.text[before_text_len..],
@@ -2108,12 +2212,12 @@ async fn run_chat_task(
                             &c.tool_calls[before_tc_len..],
                         )
                     };
-                    (r, round_output_est)
+                    (r, round_output_est, round_duration_ms)
                 })
             };
 
-            let (first_upstream, first_out_est) = match first_res {
-                Ok(pair) => pair,
+            let (first_upstream, first_out_est, first_duration_ms) = match first_res {
+                Ok(triple) => triple,
                 Err(e) => break 'outer Err(e),
             };
             total_attempts += first_upstream.attempts;
@@ -2125,6 +2229,7 @@ async fn run_chat_task(
                 estimated_input_tokens,
                 first_out_est,
                 &prompt_cache,
+                first_duration_ms,
             ));
             let mut latest_res = first_upstream;
 
@@ -2274,6 +2379,7 @@ async fn run_chat_task(
                 let round_estimated_in = next_built.estimated_input_tokens;
                 let attempts_before = total_attempts;
 
+                let round_started = now_ms();
                 let round_res = {
                     let staging = Arc::new(Mutex::new(AttemptBuffer::default()));
                     let staging_text = staging.clone();
@@ -2288,6 +2394,9 @@ async fn run_chat_task(
                     let mut on_text_cb = |delta: &str| {
                         if is_non_stream {
                             let mut st = staging_text.lock().unwrap();
+                            if st.first_token_at.is_none() {
+                                st.first_token_at = Some(now_ms());
+                            }
                             st.text.push_str(delta);
                             st.events.text += 1;
                             return;
@@ -2329,6 +2438,9 @@ async fn run_chat_task(
                     let mut on_thinking_cb = |delta: &str| {
                         if is_non_stream {
                             let mut st = staging_thinking.lock().unwrap();
+                            if st.first_token_at.is_none() {
+                                st.first_token_at = Some(now_ms());
+                            }
                             st.thinking.push_str(delta);
                             st.events.thinking += 1;
                             return;
@@ -2372,6 +2484,9 @@ async fn run_chat_task(
                     let mut on_tool_call_cb = |call: StreamToolCall| {
                         if is_non_stream {
                             let mut st = staging_tool.lock().unwrap();
+                            if st.first_token_at.is_none() {
+                                st.first_token_at = Some(now_ms());
+                            }
                             if is_managed_search(&call.name) {
                                 st.events.search_calls += 1;
                                 st.search_calls.push(call);
@@ -2393,14 +2508,9 @@ async fn run_chat_task(
                             }
                         }
                         if is_managed_search(&call.name) {
-                            events.lock().unwrap().search_calls += 1;
-                            search_calls.lock().unwrap().push(call);
-                            {
-                                let ev_snap = events.lock().unwrap().clone();
-                                let mut e = entry.lock().unwrap();
-                                e.stream_events = Some(ev_snap);
-                            }
-                            touch_log(&entry, tracked, false);
+                            let mut st = staging_tool.lock().unwrap();
+                            st.events.search_calls += 1;
+                            st.search_calls.push(call);
                             return;
                         }
                         {
@@ -2436,9 +2546,7 @@ async fn run_chat_task(
                         touch_log(&entry, tracked, true);
                     };
                     let mut on_reset_cb = || {
-                        if is_non_stream {
-                            staging_reset.lock().unwrap().clear();
-                        }
+                        staging_reset.lock().unwrap().clear();
                     };
                     let flushed_clone = flushed_flag.clone();
                     let can_retry_fn = move || !flushed_clone.load(Ordering::SeqCst);
@@ -2470,11 +2578,13 @@ async fn run_chat_task(
                     drop(opts);
                     drop(cbs);
                     res.map(|r| {
+                        let round_duration_ms = (now_ms() - round_started).max(0);
                         let round_output_est = if is_non_stream {
-                            let (est, had_text, had_thinking, had_tool, ev_snap) = {
+                            let (est, attempt_ft, had_text, had_thinking, had_tool, ev_snap) = {
                                 let mut st = staging.lock().unwrap();
                                 let est =
                                     estimate_output_tokens(&st.text, &st.thinking, &st.tool_calls);
+                                let attempt_ft = st.first_token_at;
                                 let had_text = !st.text.is_empty();
                                 let had_thinking = !st.thinking.is_empty();
                                 let had_tool = !st.tool_calls.is_empty();
@@ -2482,10 +2592,18 @@ async fn run_chat_task(
                                 let mut sc = search_calls.lock().unwrap();
                                 let mut ev = events.lock().unwrap();
                                 commit_non_stream_attempt(&mut st, &mut c, &mut sc, &mut ev);
-                                (est, had_text, had_thinking, had_tool, ev.clone())
+                                (est, attempt_ft, had_text, had_thinking, had_tool, ev.clone())
                             };
                             {
                                 let mut e = entry.lock().unwrap();
+                                if let Some(ft) = attempt_ft {
+                                    if first_token_at
+                                        .compare_exchange(0, ft, Ordering::SeqCst, Ordering::SeqCst)
+                                        .is_ok()
+                                    {
+                                        e.first_token_ms = Some((ft - started_at_ms).max(0));
+                                    }
+                                }
                                 if had_text {
                                     mark_output(&mut e, "text");
                                 }
@@ -2500,6 +2618,25 @@ async fn run_chat_task(
                             touch_log(&entry, tracked, false);
                             est
                         } else {
+                            let (staged_searches, ev_snap) = {
+                                let mut st = staging.lock().unwrap();
+                                let had_searches =
+                                    !st.search_calls.is_empty() || st.events.search_calls > 0;
+                                let mut ev = events.lock().unwrap();
+                                if had_searches {
+                                    search_calls.lock().unwrap().append(&mut st.search_calls);
+                                    ev.search_calls += st.events.search_calls;
+                                }
+                                st.clear();
+                                (had_searches, ev.clone())
+                            };
+                            if staged_searches {
+                                {
+                                    let mut e = entry.lock().unwrap();
+                                    e.stream_events = Some(ev_snap);
+                                }
+                                touch_log(&entry, tracked, false);
+                            }
                             let c = collected.lock().unwrap();
                             estimate_output_tokens(
                                 &c.text[before_text_len..],
@@ -2507,12 +2644,12 @@ async fn run_chat_task(
                                 &c.tool_calls[before_tc_len..],
                             )
                         };
-                        (r, round_output_est)
+                        (r, round_output_est, round_duration_ms)
                     })
                 };
 
-                let (round_upstream, round_out_est) = match round_res {
-                    Ok(pair) => pair,
+                let (round_upstream, round_out_est, round_duration_ms) = match round_res {
+                    Ok(triple) => triple,
                     Err(e) => break 'outer Err(e),
                 };
                 total_attempts += round_upstream.attempts;
@@ -2524,17 +2661,12 @@ async fn run_chat_task(
                     round_estimated_in,
                     round_out_est,
                     &round_prompt_cache,
+                    round_duration_ms,
                 ));
                 latest_res = round_upstream;
             }
 
-            Ok((
-                latest_res,
-                round_usages,
-                total_attempts,
-                all_retries,
-                total_tool_calls,
-            ))
+            Ok(latest_res)
         };
 
     heartbeat_stop.cancel();
@@ -2583,7 +2715,7 @@ async fn run_chat_task(
     };
 
     match result_or_err {
-        Ok((result, round_usages, total_attempts, all_retries, total_tool_calls)) => {
+        Ok(result) => {
             if searches_done > 0 {
                 let mut e = entry.lock().unwrap();
                 e.web_searches = Some(searches_done as u64);
@@ -2651,16 +2783,15 @@ async fn run_chat_task(
                 g.stats.cache_read_tokens += total_cache_read;
                 g.stats.cache_creation_tokens += total_cache_write;
             }
-            let last_round_idx = round_usages.len().saturating_sub(1);
-            for (idx, ru) in round_usages.iter().enumerate() {
+            for au in aggregate_account_usages(&round_usages, None, duration_ms) {
                 record_usage(
-                    &ru.account.id,
-                    &ru.account.email,
-                    ru.credits,
-                    false,
-                    ru.input_tokens,
-                    ru.output_tokens,
-                    if idx == last_round_idx { duration_ms } else { 0 },
+                    &au.account_id,
+                    &au.email,
+                    au.credits,
+                    au.failed,
+                    au.input_tokens,
+                    au.output_tokens,
+                    au.duration_ms,
                 );
             }
             if let Some(ref kid) = ctx.key_id {
@@ -2727,11 +2858,26 @@ async fn run_chat_task(
             let message = err.message;
             let duration_ms = now_ms() - started_at_ms;
 
+            let has_confirmed = !round_usages.is_empty();
+            let prior_credits: f64 = round_usages.iter().map(|r| r.credits).sum();
+            let prior_in: u64 = round_usages.iter().map(|r| r.input_tokens).sum();
+            let prior_out: u64 = round_usages.iter().map(|r| r.output_tokens).sum();
+            let prior_cache_read: u64 = round_usages.iter().map(|r| r.cache_read).sum();
+            let prior_cache_write: u64 = round_usages.iter().map(|r| r.cache_write).sum();
+            let prior_cache_est = round_usages.iter().any(|r| r.cache_estimated);
+
             {
                 let mut g = state().lock().unwrap();
                 g.stats.failed += 1;
+                if has_confirmed {
+                    g.stats.credits += prior_credits;
+                    g.stats.input_tokens += prior_in;
+                    g.stats.output_tokens += prior_out;
+                    g.stats.cache_read_tokens += prior_cache_read;
+                    g.stats.cache_creation_tokens += prior_cache_write;
+                }
             }
-            if status != 499 {
+            if status != 499 || has_confirmed {
                 if let Some(ref kid) = ctx.key_id {
                     record_key_usage(
                         kid,
@@ -2740,20 +2886,35 @@ async fn run_chat_task(
                             model: kiro_model_id.clone(),
                             protocol: ctx.protocol.clone(),
                             ok: false,
-                            credits: 0.0,
-                            input_tokens: 0,
-                            output_tokens: 0,
+                            credits: prior_credits,
+                            input_tokens: prior_in,
+                            output_tokens: prior_out,
                             duration_ms,
                         },
                     );
                 }
-                let (acc_id, acc_email) = {
-                    let e = entry.lock().unwrap();
-                    (e.account_id.clone(), e.account_email.clone())
-                };
-                if let (Some(id), Some(email)) = (acc_id, acc_email) {
-                    record_usage(&id, &email, 0.0, true, 0, 0, duration_ms);
-                }
+            }
+            let (acc_id, acc_email) = {
+                let e = entry.lock().unwrap();
+                (e.account_id.clone(), e.account_email.clone())
+            };
+            let failed_acc = if status == 499 {
+                None
+            } else {
+                acc_id.as_deref().zip(acc_email.as_deref())
+            };
+            for au in aggregate_account_usages(&round_usages, failed_acc, duration_ms) {
+                record_usage(
+                    &au.account_id,
+                    &au.email,
+                    au.credits,
+                    au.failed,
+                    au.input_tokens,
+                    au.output_tokens,
+                    au.duration_ms,
+                );
+            }
+            if status != 499 {
                 log("warn", &format!("[Proxy] {} 失败：{message}", ctx.path));
             }
 
@@ -2763,6 +2924,22 @@ async fn run_chat_task(
                 e.error = Some(message.clone());
                 e.http_status = Some(status);
                 e.duration_ms = Some(duration_ms);
+                if has_confirmed {
+                    e.credits = Some(prior_credits);
+                    e.input_tokens = Some(prior_in);
+                    e.output_tokens = Some(prior_out);
+                    e.cache_read_tokens = Some(prior_cache_read);
+                    e.cache_write_tokens = Some(prior_cache_write);
+                    e.cache_estimated = Some(prior_cache_est);
+                    if searches_done > 0 {
+                        e.web_searches = Some(searches_done as u64);
+                    }
+                    e.attempts = e.attempts.max(total_attempts);
+                    if !all_retries.is_empty() {
+                        e.retries = all_retries;
+                    }
+                    e.tool_calls = Some(total_tool_calls);
+                }
                 e.stream_events = Some(events.lock().unwrap().clone());
             }
             touch_log(&entry, tracked, true);
@@ -2812,12 +2989,76 @@ fn handle_count_tokens(request: &NormalizedRequest) -> Response {
 
 // ============ Axum 路由分发 ============
 
-async fn handle_http_request(
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body_bytes: Bytes,
+enum BodyLimitError {
+    TooLarge(Option<usize>),
+    ReadFailed(String),
+}
+
+async fn read_body_limited(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<Bytes, BodyLimitError> {
+    if let Some(raw_len) = headers.get(axum::http::header::CONTENT_LENGTH) {
+        if let Ok(len_str) = raw_len.to_str() {
+            if let Ok(parsed) = len_str.trim().parse::<usize>() {
+                if parsed > limit {
+                    return Err(BodyLimitError::TooLarge(Some(parsed)));
+                }
+            }
+        }
+    }
+    match Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) => {
+            if err.is::<LengthLimitError>() {
+                return Err(BodyLimitError::TooLarge(None));
+            }
+            let mut src = err.as_ref().source();
+            while let Some(s) = src {
+                if s.downcast_ref::<LengthLimitError>().is_some() {
+                    return Err(BodyLimitError::TooLarge(None));
+                }
+                src = s.source();
+            }
+            Err(BodyLimitError::ReadFailed(err.to_string()))
+        }
+    }
+}
+
+fn body_limit_error_response(
+    protocol: &str,
+    err: BodyLimitError,
+    payload_limit: usize,
 ) -> Response {
+    match err {
+        BodyLimitError::TooLarge(Some(len)) => error_response(
+            protocol,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            &format!(
+                "请求体过大（{} KB），超过当前上限 {} KB",
+                len.div_ceil(1024),
+                payload_limit / 1024
+            ),
+        ),
+        BodyLimitError::TooLarge(None) => error_response(
+            protocol,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            &format!("请求体过大，超过当前上限 {} KB", payload_limit / 1024),
+        ),
+        BodyLimitError::ReadFailed(msg) => error_response(
+            protocol,
+            StatusCode::BAD_REQUEST.as_u16(),
+            &format!("读取请求体失败：{msg}"),
+        ),
+    }
+}
+
+async fn handle_http_request(req: axum::extract::Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let method = parts.method;
+    let uri = parts.uri;
+    let headers = parts.headers;
     static ANTHROPIC_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(/anthropic)?(/v1)?/messages$").unwrap());
     static ANTHROPIC_COUNT_RE: LazyLock<Regex> =
@@ -2874,16 +3115,36 @@ async fn handle_http_request(
     }
 
     if path == "/internal/web-search" {
-        if let Err((status, message)) = authorized(&headers, &uri, cfg.require_api_key) {
-            return json_response(status, json!({ "error": message }));
-        }
+        let key_id = match authorize(&headers, &uri, cfg.require_api_key) {
+            KeyCheck::Ok { key_id, .. } => key_id,
+            KeyCheck::Err { status, message } => {
+                return json_response(status, json!({ "error": message }));
+            }
+        };
         let query = query_param(&uri, "q")
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
         if query.is_empty() {
             return json_response(400, json!({ "error": "缺少查询参数 q" }));
         }
-        return match search_with_pool(&query, &cfg).await {
+        let started = now_ms();
+        let res = search_with_pool(&query, &cfg).await;
+        if let Some(ref kid) = key_id {
+            record_key_usage(
+                kid,
+                crate::types::ProxyKeyUsageRecord {
+                    at: now_ms(),
+                    model: "web_search".to_string(),
+                    protocol: "web_search".to_string(),
+                    ok: res.is_ok(),
+                    credits: 0.0,
+                    input_tokens: estimate_tokens(&query),
+                    output_tokens: 0,
+                    duration_ms: now_ms() - started,
+                },
+            );
+        }
+        return match res {
             Ok(results) => {
                 json_response(200, json!({ "query": query, "count": results.len(), "results": results }))
             }
@@ -2892,24 +3153,20 @@ async fn handle_http_request(
     }
 
     if path == "/kimi/search" {
-        if let Err((status, message)) = authorized(&headers, &uri, cfg.require_api_key) {
-            return json_response(status, json!({ "error": message }));
-        }
+        let key_id = match authorize(&headers, &uri, cfg.require_api_key) {
+            KeyCheck::Ok { key_id, .. } => key_id,
+            KeyCheck::Err { status, message } => {
+                return json_response(status, json!({ "error": message }));
+            }
+        };
         if method != Method::POST {
             return json_response(405, json!({ "error": "只接受 POST" }));
         }
         let payload_limit = payload_limit_bytes(&cfg);
-        if body_bytes.len() > payload_limit {
-            return error_response(
-                protocol,
-                StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-                &format!(
-                    "请求体过大（{} KB），超过当前上限 {} KB",
-                    body_bytes.len().div_ceil(1024),
-                    payload_limit / 1024
-                ),
-            );
-        }
+        let body_bytes = match read_body_limited(&headers, body, payload_limit).await {
+            Ok(b) => b,
+            Err(err) => return body_limit_error_response(protocol, err, payload_limit),
+        };
         let query = if body_bytes.is_empty() {
             String::new()
         } else {
@@ -2925,7 +3182,23 @@ async fn handle_http_request(
             return json_response(400, json!({ "error": "缺少 text_query" }));
         }
         let started = now_ms();
-        return match search_with_pool(&query, &cfg).await {
+        let res = search_with_pool(&query, &cfg).await;
+        if let Some(ref kid) = key_id {
+            record_key_usage(
+                kid,
+                crate::types::ProxyKeyUsageRecord {
+                    at: now_ms(),
+                    model: "web_search".to_string(),
+                    protocol: "kimi_search".to_string(),
+                    ok: res.is_ok(),
+                    credits: 0.0,
+                    input_tokens: estimate_tokens(&query),
+                    output_tokens: 0,
+                    duration_ms: now_ms() - started,
+                },
+            );
+        }
+        return match res {
             Ok(results) => {
                 if cfg.log_requests {
                     log(
@@ -3028,17 +3301,10 @@ async fn handle_http_request(
     };
 
     let payload_limit = payload_limit_bytes(&cfg);
-    if body_bytes.len() > payload_limit {
-        return error_response(
-            protocol,
-            StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
-            &format!(
-                "请求体过大（{} KB），超过当前上限 {} KB",
-                body_bytes.len().div_ceil(1024),
-                payload_limit / 1024
-            ),
-        );
-    }
+    let body_bytes = match read_body_limited(&headers, body, payload_limit).await {
+        Ok(b) => b,
+        Err(err) => return body_limit_error_response(protocol, err, payload_limit),
+    };
 
     let body_obj: Map<String, Value> = if body_bytes.is_empty() {
         Map::new()
@@ -3220,6 +3486,20 @@ async fn handle_kiro_ide_route(req: axum::extract::Request) -> Response {
     crate::kiro::ide::handle_ide_http("local", req).await
 }
 
+pub fn build_proxy_router() -> Router {
+    Router::new()
+        .route("/kiro-ide/{*rest}", axum::routing::any(handle_kiro_ide_route))
+        .route("/kiro-ide", axum::routing::any(handle_kiro_ide_route))
+        .fallback(handle_http_request)
+        .layer(DefaultBodyLimit::disable())
+}
+
+#[doc(hidden)]
+pub fn set_proxy_config_for_test(cfg: ProxyConfig) {
+    let mut g = state().lock().unwrap();
+    g.config = cfg;
+}
+
 pub async fn start_proxy() -> Result<ProxyStatus, String> {
     ensure_persisted_loaded();
     let lock = START_STOP_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
@@ -3256,11 +3536,7 @@ pub async fn start_proxy() -> Result<ProxyStatus, String> {
     let shutdown = CancellationToken::new();
     let shutdown_clone = shutdown.clone();
 
-    let app = Router::new()
-        .route("/kiro-ide/{*rest}", axum::routing::any(handle_kiro_ide_route))
-        .route("/kiro-ide", axum::routing::any(handle_kiro_ide_route))
-        .fallback(handle_http_request)
-        .layer(DefaultBodyLimit::max((PAYLOAD_LIMIT_MAX_KB as usize) * 1024));
+    let app = build_proxy_router();
 
     let handle = tokio::runtime::Handle::current();
     handle.spawn(async move {
@@ -3422,5 +3698,229 @@ mod tests {
         assert_eq!(events.thinking, 0);
         assert_eq!(events.tool_calls, 1);
         assert_eq!(events.search_calls, 0);
+    }
+
+    // N10 + N4: AttemptBuffer records non-stream first_token_at and resets it on retry.
+    #[test]
+    fn non_stream_attempt_buffer_records_and_resets_first_token_at() {
+        let mut staging = AttemptBuffer::default();
+        assert!(staging.first_token_at.is_none());
+        staging.first_token_at = Some(12345);
+        staging.search_calls.push(StreamToolCall {
+            tool_use_id: "s1".to_string(),
+            name: WEB_SEARCH_TOOL.to_string(),
+            input: serde_json::Map::new(),
+        });
+        staging.events.search_calls = 1;
+        staging.clear();
+        assert!(staging.first_token_at.is_none());
+        assert!(staging.search_calls.is_empty());
+        assert_eq!(staging.events.search_calls, 0);
+    }
+
+    // R5 + N9: aggregate_account_usages merges multi-round usage per account and preserves earlier rounds on failure.
+    #[test]
+    fn aggregate_account_usages_merges_rounds_and_preserves_failures() {
+        let r1_a = RoundUsage {
+            account: PoolIdentity {
+                id: "acc-a".to_string(),
+                email: "a@example.com".to_string(),
+            },
+            credits: 1.5,
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read: 0,
+            cache_write: 0,
+            cache_estimated: false,
+            duration_ms: 120,
+        };
+        let r2_a = RoundUsage {
+            account: PoolIdentity {
+                id: "acc-a".to_string(),
+                email: "a@example.com".to_string(),
+            },
+            credits: 2.5,
+            input_tokens: 200,
+            output_tokens: 30,
+            cache_read: 0,
+            cache_write: 0,
+            cache_estimated: false,
+            duration_ms: 180,
+        };
+
+        // 2-round same-account success -> 1 entry, full total duration, summed credits/tokens.
+        let ok_same = aggregate_account_usages(&[r1_a.clone(), r2_a.clone()], None, 350);
+        assert_eq!(ok_same.len(), 1);
+        assert_eq!(ok_same[0].account_id, "acc-a");
+        assert!(!ok_same[0].failed);
+        assert!((ok_same[0].credits - 4.0).abs() < 1e-9);
+        assert_eq!(ok_same[0].input_tokens, 300);
+        assert_eq!(ok_same[0].output_tokens, 50);
+        assert_eq!(ok_same[0].duration_ms, 350);
+
+        // Round 1 ok (A) + Round 2 fail (A) -> 1 failed entry preserving Round 1 credits/tokens & full duration.
+        let fail_same = aggregate_account_usages(
+            &[r1_a.clone()],
+            Some(("acc-a", "a@example.com")),
+            300,
+        );
+        assert_eq!(fail_same.len(), 1);
+        assert_eq!(fail_same[0].account_id, "acc-a");
+        assert!(fail_same[0].failed);
+        assert!((fail_same[0].credits - 1.5).abs() < 1e-9);
+        assert_eq!(fail_same[0].input_tokens, 100);
+        assert_eq!(fail_same[0].duration_ms, 300);
+
+        // Round 1 ok (A) + Round 2 fail (B) -> both preserved cleanly.
+        let fail_diff = aggregate_account_usages(
+            &[r1_a],
+            Some(("acc-b", "b@example.com")),
+            320,
+        );
+        assert_eq!(fail_diff.len(), 2);
+        assert_eq!(fail_diff[0].account_id, "acc-a");
+        assert!(!fail_diff[0].failed);
+        assert!((fail_diff[0].credits - 1.5).abs() < 1e-9);
+        assert_eq!(fail_diff[0].duration_ms, 120);
+        assert_eq!(fail_diff[1].account_id, "acc-b");
+        assert!(fail_diff[1].failed);
+        assert_eq!(fail_diff[1].duration_ms, 200);
+    }
+
+    static SERVER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn make_server_test_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kiro-server-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // N8: Streaming Limited body check rejects both Content-Length and chunked > limit with 413.
+    #[tokio::test]
+    async fn streaming_body_limit_rejects_content_length_and_chunked_413() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _g = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = make_server_test_dir("n8");
+        crate::store::init_store_at(dir.clone());
+        crate::store::set_proxy_api_keys(Vec::new());
+        let cfg = crate::store::save_proxy_config(json!({
+            "apiKey": "sk-test-n8",
+            "requireApiKey": true,
+            "payloadLimitKB": 256
+        }));
+        set_proxy_config_for_test(cfg);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_proxy_router();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1) Content-Length header larger than 256 KiB rejected without sending body.
+        {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let req = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: sk-test-n8\r\nContent-Type: application/json\r\nContent-Length: 300000\r\nConnection: close\r\n\r\n";
+            s.write_all(req.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
+            let mut resp = vec![0u8; 4096];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), s.read(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            let head = String::from_utf8_lossy(&resp[..n]);
+            assert!(head.starts_with("HTTP/1.1 413"), "expected 413 for Content-Length, got: {head}");
+        }
+
+        // 2) Chunked body exceeding 256 KiB rejected mid-stream with 413.
+        {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let head = "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: sk-test-n8\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            s.write_all(head.as_bytes()).await.unwrap();
+            let chunk = "a".repeat(40 * 1024);
+            let framed = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+            for _ in 0..8 {
+                if s.write_all(framed.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            let _ = s.write_all(b"0\r\n\r\n").await;
+            let _ = s.flush().await;
+            let mut resp = vec![0u8; 4096];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), s.read(&mut resp))
+                .await
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8_lossy(&resp[..n]);
+            assert!(text.starts_with("HTTP/1.1 413"), "expected 413 for chunked stream, got: {text}");
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // N6: Direct search endpoints (/internal/web-search and /kimi/search) record local key usage.
+    #[tokio::test]
+    async fn direct_search_endpoints_record_key_usage() {
+        let _g = SERVER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = make_server_test_dir("n6");
+        crate::store::init_store_at(dir.clone());
+        crate::store::set_account_data(crate::types::AccountStoreData::default());
+        crate::store::set_key_data(crate::types::KeyGatewayData::default());
+        crate::store::set_proxy_api_keys(vec![crate::types::ProxyApiKey {
+            id: "k-search-n6".to_string(),
+            name: "search".to_string(),
+            key: "sk-search-n6".to_string(),
+            credit_limit: 0.0,
+            enabled: true,
+            created_at: now_ms(),
+            is_default: None,
+            extra: Default::default(),
+        }]);
+        crate::proxy::keys::reset_proxy_key_usage("k-search-n6");
+
+        let mut cfg = ProxyConfig::default();
+        cfg.require_api_key = true;
+        set_proxy_config_for_test(cfg);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_proxy_router();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().http1_only().build().unwrap();
+        let r1 = client
+            .get(format!("http://{addr}/internal/web-search?q=rust+lang"))
+            .header("Authorization", "Bearer sk-search-n6")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 502); // empty pool
+
+        let r2 = client
+            .post(format!("http://{addr}/kimi/search"))
+            .header("Authorization", "Bearer sk-search-n6")
+            .json(&json!({ "text_query": "axum router" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status().as_u16(), 502); // empty pool
+
+        let u = crate::proxy::keys::proxy_key_usage("k-search-n6");
+        assert_eq!(u.total.requests, 2);
+        assert_eq!(u.total.failed, 2);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

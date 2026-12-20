@@ -4,12 +4,12 @@ use crate::events::{emit, AppEvent};
 use crate::logging::log;
 use crate::runtime::spawn;
 use crate::types::{
-    normalize_subscription_type, AccountStoreData, AppSettings, CloudConfirmation, CloudConsent,
-    KeyGatewayData, MachineIdBackup, ProxyAccountUsage, ProxyApiKey, ProxyClientConnection,
-    ProxyConfig, ProxyKeyUsage, ProxyModelCache, RelayProvider, RelayServerConfig, RelayState,
-    CLOUD_PRESETS, DEFAULT_AWS_SDK_VERSION, DEFAULT_CLOUD_URL, DEFAULT_KIRO_IDE_VERSION,
-    DEFAULT_PRIMARY_COLOR, DEFAULT_REGION, LEGACY_DEFAULT_AWS_SDK_VERSION,
-    LEGACY_DEFAULT_KIRO_IDE_VERSION,
+    normalize_subscription_type, Account, AccountStoreData, AppSettings, CloudConfirmation,
+    CloudConsent, KeyGatewayData, MachineIdBackup, ProxyAccountUsage, ProxyApiKey,
+    ProxyClientConnection, ProxyConfig, ProxyKeyUsage, ProxyModelCache, RelayProvider,
+    RelayServerConfig, RelayState, CLOUD_PRESETS, DEFAULT_AWS_SDK_VERSION, DEFAULT_CLOUD_URL,
+    DEFAULT_KIRO_IDE_VERSION, DEFAULT_PRIMARY_COLOR, DEFAULT_REGION,
+    LEGACY_DEFAULT_AWS_SDK_VERSION, LEGACY_DEFAULT_KIRO_IDE_VERSION,
 };
 use crate::utils::{
     ensure_private_dir, set_private_file_permissions, write_file_atomic_sync_with_mode,
@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const STORE_NAME: &str = "kiro-account-lite";
@@ -43,9 +44,15 @@ const STORE_FLUSH_MS: u64 = 300;
 const STORE_RETRY_FLUSH_MS: u64 = 3_000;
 
 static FLUSH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static FLUSH_RETRY_DELAY_MS: AtomicU64 = AtomicU64::new(STORE_RETRY_FLUSH_MS);
 
 fn flush_lock() -> &'static Mutex<()> {
     FLUSH_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+#[doc(hidden)]
+pub fn set_flush_retry_delay_ms_for_test(ms: u64) {
+    FLUSH_RETRY_DELAY_MS.store(ms.max(10), Ordering::Relaxed);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -206,6 +213,7 @@ struct StoreRuntime {
     flush_scheduled: bool,
     revision: u64,
     persisted_revision: u64,
+    generation: u64,
     last_flush_error: Option<String>,
     /// Fail-safe lock: if an existing non-empty store file failed decryption or JSON parsing,
     /// NEVER overwrite it on disk with empty defaults.
@@ -252,6 +260,7 @@ fn runtime() -> &'static Arc<RwLock<StoreRuntime>> {
             flush_scheduled: false,
             revision: 0,
             persisted_revision: 0,
+            generation: 0,
             last_flush_error: None,
             load_failed_lock: false,
         }))
@@ -264,6 +273,7 @@ pub fn init_store() {
     let dir = default_electron_user_data_dir();
     let _ = ensure_private_dir(&dir);
     {
+        let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut g = runtime().write().unwrap();
         g.data_dir = dir;
         g.snapshot = None;
@@ -273,6 +283,7 @@ pub fn init_store() {
         g.flush_scheduled = false;
         g.revision = 0;
         g.persisted_revision = 0;
+        g.generation = g.generation.wrapping_add(1);
         g.last_flush_error = None;
         g.load_failed_lock = false;
     }
@@ -283,6 +294,7 @@ pub fn init_store() {
 pub fn init_store_at(dir: PathBuf) {
     let _ = ensure_private_dir(&dir);
     {
+        let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
         let mut g = runtime().write().unwrap();
         g.data_dir = dir;
         g.snapshot = None;
@@ -292,6 +304,7 @@ pub fn init_store_at(dir: PathBuf) {
         g.flush_scheduled = false;
         g.revision = 0;
         g.persisted_revision = 0;
+        g.generation = g.generation.wrapping_add(1);
         g.last_flush_error = None;
         g.load_failed_lock = false;
     }
@@ -411,24 +424,113 @@ pub fn encrypt_store_bytes_in_dir(data_dir: &Path, plain: &[u8]) -> Result<Vec<u
     Ok(out)
 }
 
+fn decrypt_kmlr2_with_key(master: &[u8; 32], raw: &[u8]) -> Result<String, String> {
+    if !raw.starts_with(MAGIC_LOCAL_GCM) || raw.len() <= MAGIC_LOCAL_GCM.len() + 16 + 12 {
+        return Err("不是有效的 KMLR2 加密数据".to_string());
+    }
+    let rest = &raw[MAGIC_LOCAL_GCM.len()..];
+    let salt = &rest[..16];
+    let nonce = &rest[16..28];
+    let ct = &rest[28..];
+    let hk = Hkdf::<Sha256>::new(Some(salt), master);
+    let mut key = [0u8; 32];
+    hk.expand(STORE_KEY_HKDF_INFO, &mut key)
+        .map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let plain = cipher
+        .decrypt(Nonce::from_slice(nonce), ct)
+        .map_err(|e| e.to_string())?;
+    String::from_utf8(plain).map_err(|e| e.to_string())
+}
+
 pub fn decrypt_store_bytes_in_dir(data_dir: &Path, raw: &[u8]) -> Result<String, String> {
     if raw.starts_with(MAGIC_LOCAL_GCM) && raw.len() > MAGIC_LOCAL_GCM.len() + 16 + 12 {
         let master = load_local_key(data_dir)?;
-        let rest = &raw[MAGIC_LOCAL_GCM.len()..];
-        let salt = &rest[..16];
-        let nonce = &rest[16..28];
-        let ct = &rest[28..];
-        let hk = Hkdf::<Sha256>::new(Some(salt), &master);
-        let mut key = [0u8; 32];
-        hk.expand(STORE_KEY_HKDF_INFO, &mut key)
-            .map_err(|e| e.to_string())?;
-        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
-        let plain = cipher
-            .decrypt(Nonce::from_slice(nonce), ct)
-            .map_err(|e| e.to_string())?;
-        return String::from_utf8(plain).map_err(|e| e.to_string());
+        return decrypt_kmlr2_with_key(&master, raw);
     }
     decrypt_store_bytes(raw)
+}
+
+pub fn export_local_key_hex_in_dir(data_dir: &Path) -> Result<String, String> {
+    let key = load_local_key(data_dir)?;
+    let mut out = hex::encode(key);
+    out.push('\n');
+    Ok(out)
+}
+
+pub fn export_local_key_hex() -> Result<String, String> {
+    if is_load_failed_locked() {
+        return Err("主库处于加载失败只读锁定状态，拒绝导出恢复密钥".to_string());
+    }
+    let key = load_or_create_local_key(&get_data_dir())?;
+    let mut out = hex::encode(key);
+    out.push('\n');
+    Ok(out)
+}
+
+pub fn export_local_key_to_path(dest: &Path) -> Result<(), String> {
+    let hex_text = export_local_key_hex()?;
+    write_file_atomic_sync_with_mode(dest, hex_text.as_bytes(), Some(0o600))
+        .map_err(|e| format!("写入恢复密钥文件失败: {e}"))
+}
+
+pub fn import_local_key_bytes_in_dir(data_dir: &Path, raw: &[u8]) -> Result<(), String> {
+    let candidate = parse_key_bytes(raw)?;
+    let store_path = data_dir.join(format!("{STORE_NAME}.json"));
+    match std::fs::read(&store_path) {
+        Ok(store_raw) if store_raw.starts_with(MAGIC_LOCAL_GCM) => {
+            let text = decrypt_kmlr2_with_key(&candidate, &store_raw)
+                .map_err(|_| "恢复密钥与当前加密主库不匹配，已拒绝覆盖".to_string())?;
+            serde_json::from_str::<Value>(&text)
+                .map_err(|_| "恢复密钥解密后的主库内容不是合法 JSON，已拒绝覆盖".to_string())?;
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("读取当前主库以校验恢复密钥失败: {e}")),
+    }
+    ensure_private_dir(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let key_path = data_dir.join(STORE_KEY_FILE);
+    write_file_atomic_sync_with_mode(&key_path, &candidate, Some(0o600))
+        .map_err(|e| format!("写入主库密钥文件失败: {e}"))
+}
+
+pub fn import_local_key_from_path(src: &Path) -> Result<(), String> {
+    let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let raw = std::fs::read(src).map_err(|e| format!("读取恢复密钥文件失败: {e}"))?;
+    let dir = get_data_dir();
+    import_local_key_bytes_in_dir(&dir, &raw)?;
+    {
+        let mut g = runtime().write().unwrap();
+        g.generation = g.generation.wrapping_add(1);
+        g.snapshot = None;
+        g.account_arc = None;
+        g.key_arc = None;
+        g.dirty = false;
+        g.flush_scheduled = false;
+        g.revision = 0;
+        g.persisted_revision = 0;
+        g.last_flush_error = None;
+        g.load_failed_lock = false;
+        ensure_loaded_locked(&mut g);
+    }
+    emit(AppEvent::AccountsChanged);
+    Ok(())
+}
+
+pub fn has_pre_rust_backup() -> bool {
+    get_data_dir()
+        .join(format!("{PRE_RUST_STORE_COPY}.json"))
+        .exists()
+}
+
+pub fn remove_pre_rust_backup() -> Result<bool, String> {
+    let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let backup = get_data_dir().join(format!("{PRE_RUST_STORE_COPY}.json"));
+    match std::fs::remove_file(&backup) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("删除旧版迁移快照失败: {e}")),
+    }
 }
 
 /// Encrypt using Electron `conf` v16 compatible format:
@@ -548,6 +650,74 @@ fn parse_opt_section_tracked<T: serde::de::DeserializeOwned>(
     }
 }
 
+fn validate_settings_value(val: &Value) -> Result<(), String> {
+    if val.is_null() {
+        return Ok(());
+    }
+    let Some(mut obj) = val.as_object().cloned() else {
+        return Err("settings 不是 JSON 对象".to_string());
+    };
+    if let Some(dm) = obj.remove("darkMode") {
+        if !dm.is_null() && !dm.is_boolean() {
+            return Err("settings.darkMode 必须是布尔值".to_string());
+        }
+    }
+    let mut base = serde_json::to_value(AppSettings::default())
+        .map_err(|e| e.to_string())?
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in obj {
+        if !v.is_null() {
+            base.insert(k, v);
+        }
+    }
+    serde_json::from_value::<AppSettings>(Value::Object(base))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn validate_proxy_config_value(val: &Value) -> Result<(), String> {
+    if val.is_null() {
+        return Ok(());
+    }
+    let Some(mut obj) = val.as_object().cloned() else {
+        return Err("proxyConfig 不是 JSON 对象".to_string());
+    };
+    if let Some(acc_id) = obj.remove("accountId") {
+        if !acc_id.is_null() && !acc_id.is_string() {
+            return Err("proxyConfig.accountId 必须是字符串".to_string());
+        }
+    }
+    if let Some(pool_ids) = obj.remove("poolIds") {
+        if !pool_ids.is_null() {
+            let Some(arr) = pool_ids.as_array() else {
+                return Err("proxyConfig.poolIds 必须是字符串数组".to_string());
+            };
+            if !arr.iter().all(|v| v.is_string()) {
+                return Err("proxyConfig.poolIds 元素必须是字符串".to_string());
+            }
+        }
+    }
+    let mut base = serde_json::to_value(ProxyConfig::default())
+        .map_err(|e| e.to_string())?
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for (k, v) in obj {
+        if !v.is_null() {
+            if k == "payloadLimitKB" {
+                base.insert("payloadLimitKb".to_string(), v);
+            } else {
+                base.insert(k, v);
+            }
+        }
+    }
+    serde_json::from_value::<ProxyConfig>(Value::Object(base))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Section-by-section parsing that tracks any present non-null section failing deserialization,
 /// so the caller can engage `load_failed_lock` without discarding original disk data.
 pub fn parse_schema_with_diagnostics(text: &str) -> Result<(StoreSchema, Vec<String>), String> {
@@ -558,12 +728,26 @@ pub fn parse_schema_with_diagnostics(text: &str) -> Result<(StoreSchema, Vec<Str
     let mut schema = StoreSchema::default();
     schema.account_data = parse_section_tracked(&mut root, "accountData", &mut corrupted);
     if let Some(v) = root.remove("settings") {
+        if let Err(e) = validate_settings_value(&v) {
+            log(
+                "error",
+                &format!("[Store] 解析分区 settings 失败，已标记损坏并锁定写入: {e}"),
+            );
+            corrupted.push("settings".to_string());
+        }
         schema.settings = v;
     }
     schema.key_data = parse_section_tracked(&mut root, "keyData", &mut corrupted);
     schema.shell_approve_backup = root.remove("shellApproveBackup").filter(|v| !v.is_null());
     schema.machine_id_backup = parse_opt_section_tracked(&mut root, "machineIdBackup", &mut corrupted);
     if let Some(v) = root.remove("proxyConfig") {
+        if let Err(e) = validate_proxy_config_value(&v) {
+            log(
+                "error",
+                &format!("[Store] 解析分区 proxyConfig 失败，已标记损坏并锁定写入: {e}"),
+            );
+            corrupted.push("proxyConfig".to_string());
+        }
         schema.proxy_config = v;
     }
     schema.proxy_usage = parse_opt_section_tracked(&mut root, "proxyUsage", &mut corrupted);
@@ -599,8 +783,21 @@ pub fn parse_schema_resilient(text: &str) -> Result<StoreSchema, String> {
 
 fn load_schema_from_disk(data_dir: &PathBuf) -> (StoreSchema, bool) {
     let file = data_dir.join(format!("{STORE_NAME}.json"));
-    let Ok(bytes) = std::fs::read(&file) else {
-        return (StoreSchema::default(), false);
+    let bytes = match std::fs::read(&file) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (StoreSchema::default(), false);
+        }
+        Err(e) => {
+            log(
+                "error",
+                &format!(
+                    "[Store] 读取主库文件失败，已锁定只读防止覆盖现有数据 ({}): {e}",
+                    file.display()
+                ),
+            );
+            return (StoreSchema::default(), true);
+        }
     };
     if bytes.is_empty() {
         return (StoreSchema::default(), false);
@@ -676,74 +873,94 @@ fn write_snapshot_to_disk(data_dir: &PathBuf, schema: &StoreSchema) -> Result<()
     Ok(())
 }
 
-fn schedule_flush_after(delay_ms: u64) {
+fn schedule_flush_after(delay_ms: u64, gen: u64) {
     spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-        let _ = flush_store_result();
+        let should_run = {
+            let mut g = runtime().write().unwrap();
+            if g.generation != gen {
+                false
+            } else {
+                g.flush_scheduled = false;
+                g.dirty && !g.load_failed_lock
+            }
+        };
+        if should_run {
+            let _ = crate::runtime::spawn_blocking(flush_store_result).await;
+        }
     });
 }
 
 pub fn flush_store_result() -> Result<(), String> {
-    let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let (data_dir, rev, to_write) = {
-        let mut g = runtime().write().unwrap();
-        if g.load_failed_lock {
-            g.dirty = false;
-            g.flush_scheduled = false;
-            return Err("主库已因读取/解析失败而锁定只读，拒绝写回".to_string());
-        }
-        if !g.dirty && g.revision == g.persisted_revision {
-            g.flush_scheduled = false;
+    let (res, next_schedule) = {
+        let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (data_dir, rev, gen, to_write) = {
+            let mut g = runtime().write().unwrap();
+            if g.load_failed_lock {
+                g.dirty = false;
+                g.flush_scheduled = false;
+                return Err("主库已因读取/解析失败而锁定只读，拒绝写回".to_string());
+            }
+            if !g.dirty && g.revision == g.persisted_revision {
+                g.flush_scheduled = false;
+                return Ok(());
+            }
+            (g.data_dir.clone(), g.revision, g.generation, g.snapshot.clone())
+        };
+
+        let Some(schema) = to_write else {
             return Ok(());
-        }
-        (g.data_dir.clone(), g.revision, g.snapshot.clone())
-    };
+        };
 
-    let Some(schema) = to_write else {
-        return Ok(());
+        match write_snapshot_to_disk(&data_dir, &schema) {
+            Ok(()) => {
+                let next = {
+                    let mut g = runtime().write().unwrap();
+                    if g.generation != gen {
+                        None
+                    } else {
+                        if g.revision >= rev {
+                            g.persisted_revision = rev;
+                        }
+                        g.dirty = g.revision != g.persisted_revision;
+                        g.last_flush_error = None;
+                        if g.dirty && !g.flush_scheduled {
+                            g.flush_scheduled = true;
+                            Some((STORE_FLUSH_MS, gen))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                (Ok(()), next)
+            }
+            Err(err) => {
+                log("error", &format!("[Store] 主库落盘失败，保留脏标记并稍后重试: {err}"));
+                let next = {
+                    let mut g = runtime().write().unwrap();
+                    if g.generation != gen {
+                        None
+                    } else {
+                        g.dirty = true;
+                        g.last_flush_error = Some(err.clone());
+                        if !g.flush_scheduled
+                            && !crate::IS_QUITTING.load(Ordering::SeqCst)
+                        {
+                            g.flush_scheduled = true;
+                            Some((FLUSH_RETRY_DELAY_MS.load(Ordering::Relaxed), gen))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                (Err(err), next)
+            }
+        }
     };
-
-    match write_snapshot_to_disk(&data_dir, &schema) {
-        Ok(()) => {
-            let need_reschedule = {
-                let mut g = runtime().write().unwrap();
-                if g.revision >= rev {
-                    g.persisted_revision = rev;
-                }
-                g.dirty = g.revision != g.persisted_revision;
-                g.last_flush_error = None;
-                if g.dirty {
-                    g.flush_scheduled = true;
-                    true
-                } else {
-                    g.flush_scheduled = false;
-                    false
-                }
-            };
-            if need_reschedule {
-                schedule_flush_after(STORE_FLUSH_MS);
-            }
-            Ok(())
-        }
-        Err(err) => {
-            log("error", &format!("[Store] 主库落盘失败，保留脏标记并稍后重试: {err}"));
-            let need_retry = {
-                let mut g = runtime().write().unwrap();
-                g.dirty = true;
-                g.last_flush_error = Some(err.clone());
-                if g.flush_scheduled {
-                    false
-                } else {
-                    g.flush_scheduled = true;
-                    true
-                }
-            };
-            if need_retry && !crate::IS_QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
-                schedule_flush_after(STORE_RETRY_FLUSH_MS);
-            }
-            Err(err)
-        }
+    if let Some((delay_ms, gen)) = next_schedule {
+        schedule_flush_after(delay_ms, gen);
     }
+    res
 }
 
 pub fn flush_store() {
@@ -751,7 +968,7 @@ pub fn flush_store() {
 }
 
 fn mark_dirty_and_schedule() {
-    let should_spawn = {
+    let spawn_args = {
         let mut g = runtime().write().unwrap();
         if g.load_failed_lock {
             return;
@@ -759,35 +976,92 @@ fn mark_dirty_and_schedule() {
         g.revision = g.revision.wrapping_add(1);
         g.dirty = true;
         if g.flush_scheduled {
-            false
+            None
         } else {
             g.flush_scheduled = true;
-            true
+            Some((STORE_FLUSH_MS, g.generation))
         }
     };
-    if should_spawn {
-        schedule_flush_after(STORE_FLUSH_MS);
+    if let Some((delay_ms, gen)) = spawn_args {
+        schedule_flush_after(delay_ms, gen);
     }
 }
 
 pub fn reset_store_data() {
-    let file = get_store_path();
     {
-        let mut g = runtime().write().unwrap();
-        g.dirty = false;
-        g.flush_scheduled = false;
-        g.revision = 0;
-        g.persisted_revision = 0;
-        g.last_flush_error = None;
-        g.load_failed_lock = false;
-        g.snapshot = Some(StoreSchema::default());
-        g.account_arc = None;
-        g.key_arc = None;
-    }
-    if file.exists() {
-        let _ = std::fs::remove_file(file);
+        let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = {
+            let mut g = runtime().write().unwrap();
+            g.dirty = false;
+            g.flush_scheduled = false;
+            g.revision = 0;
+            g.persisted_revision = 0;
+            g.generation = g.generation.wrapping_add(1);
+            g.last_flush_error = None;
+            g.load_failed_lock = false;
+            g.snapshot = Some(StoreSchema::default());
+            g.account_arc = None;
+            g.key_arc = None;
+            g.data_dir.clone()
+        };
+        for name in [
+            format!("{STORE_NAME}.json"),
+            format!("{PRE_RUST_STORE_COPY}.json"),
+            STORE_KEY_FILE.to_string(),
+        ] {
+            let path = dir.join(name);
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
     emit(AppEvent::AccountsChanged);
+}
+
+pub fn snapshot_store_schema() -> Result<StoreSchema, String> {
+    let mut g = runtime().write().unwrap();
+    ensure_loaded_locked(&mut g);
+    if g.load_failed_lock {
+        return Err("主库处于加载失败只读锁定状态".to_string());
+    }
+    Ok(g.snapshot.as_ref().unwrap().clone())
+}
+
+pub fn apply_store_mutation_atomic<F>(f: F) -> Result<(), String>
+where
+    F: FnOnce(&mut StoreSchema),
+{
+    {
+        let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (dir, gen, mut next) = {
+            let mut g = runtime().write().unwrap();
+            ensure_loaded_locked(&mut g);
+            if g.load_failed_lock {
+                return Err("主库已因读取/解析失败而锁定只读，拒绝写回".to_string());
+            }
+            (
+                g.data_dir.clone(),
+                g.generation,
+                g.snapshot.as_ref().unwrap().clone(),
+            )
+        };
+        f(&mut next);
+        write_snapshot_to_disk(&dir, &next)?;
+        {
+            let mut g = runtime().write().unwrap();
+            if g.generation == gen {
+                g.snapshot = Some(next);
+                g.account_arc = None;
+                g.key_arc = None;
+                g.revision = g.revision.wrapping_add(1);
+                g.persisted_revision = g.revision;
+                g.dirty = false;
+                g.last_flush_error = None;
+            }
+        }
+    }
+    emit(AppEvent::AccountsChanged);
+    Ok(())
 }
 
 // ============ Account Data ============
@@ -864,6 +1138,29 @@ pub fn set_account_data(data: AccountStoreData) {
     }
     mark_dirty_and_schedule();
     emit(AppEvent::AccountsChanged);
+}
+
+pub fn update_account_by_id<F>(account_id: &str, f: F) -> Option<Account>
+where
+    F: FnOnce(&mut Account),
+{
+    let updated = {
+        let mut g = runtime().write().unwrap();
+        ensure_loaded_locked(&mut g);
+        if g.load_failed_lock {
+            return None;
+        }
+        let schema = g.snapshot.as_mut().unwrap();
+        let acc = schema.account_data.accounts.iter_mut().find(|a| a.id == account_id)?;
+        f(acc);
+        let cloned = acc.clone();
+        let arc = Arc::new(schema.account_data.clone());
+        g.account_arc = Some(arc);
+        cloned
+    };
+    mark_dirty_and_schedule();
+    emit(AppEvent::AccountsChanged);
+    Some(updated)
 }
 
 pub fn delete_account_data(ids: &[String]) -> (AccountStoreData, usize) {

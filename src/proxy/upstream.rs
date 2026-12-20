@@ -8,10 +8,7 @@ use crate::logging::log;
 use crate::net::event_stream::{json_of, take_frames};
 use crate::net::http_stream;
 use crate::proxy::convert::{repair_patch_call, StreamToolCall, ToolNameMap};
-use crate::store::{
-    get_account_data, get_proxy_models, set_account_data, set_proxy_models, view_account_data,
-    view_key_data,
-};
+use crate::store::{get_proxy_models, set_proxy_models, view_account_data, view_key_data};
 use crate::types::{
     group_ids_of_account, group_ids_of_key, is_account_trashed, is_key_trashed, Account, KeyEntry,
     KiroModelInfo, ProxyConfig, ProxyModelCache,
@@ -444,22 +441,22 @@ async fn refresh_once(account: Account) -> Result<Account, String> {
 async fn do_refresh(account: &Account) -> Result<Account, String> {
     let result = refresh_account_token(account).await?;
     let expires_at = now_ms() + result.expires_in * 1000;
-    let mut data = get_account_data();
+    let access_token = result.access_token;
+    let refresh_token = result.refresh_token;
 
-    if let Some(existing) = data.accounts.iter_mut().find(|a| a.id == account.id) {
-        existing.credentials.access_token = result.access_token;
-        existing.credentials.refresh_token = result.refresh_token;
+    if let Some(updated) = crate::store::update_account_by_id(&account.id, |existing| {
+        existing.credentials.access_token = access_token.clone();
+        existing.credentials.refresh_token = refresh_token.clone();
         existing.credentials.expires_at = expires_at;
         existing.status = "active".to_string();
         existing.last_error = None;
-        let updated = existing.clone();
-        set_account_data(data);
+    }) {
         return Ok(updated);
     }
 
     let mut updated = account.clone();
-    updated.credentials.access_token = result.access_token;
-    updated.credentials.refresh_token = result.refresh_token;
+    updated.credentials.access_token = access_token;
+    updated.credentials.refresh_token = refresh_token;
     updated.credentials.expires_at = expires_at;
     updated.status = "active".to_string();
     updated.last_error = None;
@@ -1432,4 +1429,238 @@ pub async fn call_upstream(
 
 fn prepared_ref(p: &PreparedMember) -> &PreparedMember {
     p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn encode_string_header(buf: &mut Vec<u8>, name: &str, value: &str) {
+        buf.push(name.len() as u8);
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(7); // string header type
+        buf.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        buf.extend_from_slice(value.as_bytes());
+    }
+
+    fn encode_event_frame(headers: &[(&str, &str)], payload: &Value) -> Vec<u8> {
+        let mut h = Vec::new();
+        for (k, v) in headers {
+            encode_string_header(&mut h, k, v);
+        }
+        let body = serde_json::to_vec(payload).unwrap();
+        let total_len = 12 + h.len() + body.len() + 4;
+        let mut frame = Vec::with_capacity(total_len);
+        frame.extend_from_slice(&(total_len as u32).to_be_bytes());
+        frame.extend_from_slice(&(h.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&0u32.to_be_bytes()); // prelude CRC (ignored by parser)
+        frame.extend_from_slice(&h);
+        frame.extend_from_slice(&body);
+        frame.extend_from_slice(&0u32.to_be_bytes()); // message CRC (ignored by parser)
+        frame
+    }
+
+    async fn serve_event_stream(frames: Vec<u8>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = vec![0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let resp_head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    frames.len()
+                );
+                let _ = stream.write_all(resp_head.as_bytes()).await;
+                let _ = stream.write_all(&frames).await;
+                let _ = stream.flush().await;
+            }
+        });
+        format!("http://{addr}/generateAssistantResponse")
+    }
+
+    // P1-03 + N4: Real HTTP EventStream mock where attempt 1 emits partial text + managed search
+    // then fails with an exception frame; attempt 2 succeeds cleanly after on_reset_attempt.
+    #[tokio::test]
+    async fn attempt_once_resets_partial_output_and_search_calls_on_retry() {
+        let mut bad_frames = Vec::new();
+        bad_frames.extend_from_slice(&encode_event_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", "assistantResponseEvent"),
+            ],
+            &serde_json::json!({ "content": "partial-draft-" }),
+        ));
+        bad_frames.extend_from_slice(&encode_event_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", "toolUseEvent"),
+            ],
+            &serde_json::json!({
+                "toolUseId": "ws_stale",
+                "name": "web_search",
+                "input": r#"{"query":"stale"}"#,
+                "stop": true
+            }),
+        ));
+        bad_frames.extend_from_slice(&encode_event_frame(
+            &[
+                (":message-type", "exception"),
+                (":exception-type", "InternalServerException"),
+            ],
+            &serde_json::json!({ "message": "upstream boom" }),
+        ));
+
+        let mut ok_frames = Vec::new();
+        ok_frames.extend_from_slice(&encode_event_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", "assistantResponseEvent"),
+            ],
+            &serde_json::json!({ "content": "clean-final" }),
+        ));
+        ok_frames.extend_from_slice(&encode_event_frame(
+            &[
+                (":message-type", "event"),
+                (":event-type", "metadataEvent"),
+            ],
+            &serde_json::json!({ "stopReason": "end_turn" }),
+        ));
+
+        let url1 = serve_event_stream(bad_frames).await;
+        let url2 = serve_event_stream(ok_frames).await;
+
+        let prepared = PreparedMember {
+            identity: PoolIdentity {
+                id: "acc-1".to_string(),
+                email: "a@example.com".to_string(),
+            },
+            auth: MemberAuth::OAuth {
+                access_token: "tok".to_string(),
+            },
+            arn_list: vec![None],
+            endpoints: vec![
+                EndpointSpec {
+                    name: "mock-fail".to_string(),
+                    url: url1,
+                },
+                EndpointSpec {
+                    name: "mock-ok".to_string(),
+                    url: url2,
+                },
+            ],
+            direct_session: None,
+        };
+
+        let staged_text = Arc::new(Mutex::new(String::new()));
+        let staged_searches = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reset_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let st_t = staged_text.clone();
+        let st_s = staged_searches.clone();
+        let rc = reset_count.clone();
+        let st_t_reset = staged_text.clone();
+        let st_s_reset = staged_searches.clone();
+
+        let mut on_text = move |delta: &str| {
+            st_t.lock().unwrap().push_str(delta);
+        };
+        let mut on_thinking = |_delta: &str| {};
+        let mut on_tool_call = move |call: StreamToolCall| {
+            if call.name == "web_search" {
+                st_s.lock().unwrap().push(call.tool_use_id);
+            }
+        };
+        let mut on_reset = move || {
+            rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            st_t_reset.lock().unwrap().clear();
+            st_s_reset.lock().unwrap().clear();
+        };
+        let can_retry = || true;
+
+        let mut opts = CallOptions {
+            payload: Map::new(),
+            model_id: "claude-sonnet-4.5".to_string(),
+            tool_name_map: ToolNameMap::new(),
+            endpoint: "auto".to_string(),
+            pool: AccountPoolOptions {
+                source: "account".to_string(),
+                mode: "roundRobin".to_string(),
+                group_ids: Vec::new(),
+                ids: Vec::new(),
+            },
+            session_key: None,
+            retry_enabled: true,
+            max_retries: 1,
+            retry_delay_ms: 0,
+            cancel: None,
+            can_retry: &can_retry,
+            on_attempt: None,
+            on_reset_attempt: Some(&mut on_reset),
+            on_timing: None,
+            on_request_bytes: None,
+            on_endpoint: None,
+        };
+        let mut cbs = UpstreamCallbacks {
+            on_text: &mut on_text,
+            on_thinking: &mut on_thinking,
+            on_tool_call: &mut on_tool_call,
+        };
+        let mut cache = None;
+        let outcome = attempt_once(&prepared, &mut opts, &mut cbs, &mut cache)
+            .await
+            .expect("attempt_once should succeed on second endpoint");
+        assert!(matches!(outcome, AttemptOutcome::Ok { endpoint, .. } if endpoint == "mock-ok"));
+        assert_eq!(reset_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(*staged_text.lock().unwrap(), "clean-final");
+        assert!(staged_searches.lock().unwrap().is_empty());
+    }
+
+    // P1-09: Dropping/cancelling the refresh leader releases slot & removes map entry cleanly.
+    #[tokio::test]
+    async fn refresh_cleanup_guard_clears_slot_on_cancel() {
+        let test_id = format!("cancel-test-{}", uuid::Uuid::new_v4().simple());
+        let slot: RefreshSlot = Arc::new(tokio::sync::Mutex::new(None));
+        let leader_guard = slot.clone().try_lock_owned().unwrap();
+        refreshing_map()
+            .lock()
+            .unwrap()
+            .insert(test_id.clone(), slot.clone());
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let leader_id = test_id.clone();
+        let leader_slot = slot.clone();
+        let leader = tokio::spawn(async move {
+            let _guard = leader_guard;
+            let _cleanup = RefreshCleanupGuard {
+                id: leader_id,
+                slot: leader_slot,
+            };
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+
+        started_rx.await.unwrap();
+        let follower_slot = slot.clone();
+        let follower = tokio::spawn(async move {
+            let g = follower_slot.lock().await;
+            g.clone().unwrap_or_else(|| Err("刷新任务意外中断".to_string()))
+        });
+
+        // Cancel the leader future while follower waits.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        leader.abort();
+        let _ = leader.await;
+
+        let follower_res = tokio::time::timeout(std::time::Duration::from_secs(2), follower)
+            .await
+            .expect("follower must unblock when leader is cancelled")
+            .unwrap();
+        assert!(follower_res.is_err());
+        assert!(
+            !refreshing_map().lock().unwrap().contains_key(&test_id),
+            "cleanup guard must remove cancelled slot from refreshing_map"
+        );
+    }
 }

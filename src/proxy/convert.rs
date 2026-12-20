@@ -59,8 +59,9 @@ pub fn map_proxy_model(
     static DOTTED_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(claude-[a-z]+)-(\d+)-(\d{1,2})($|[^\d].*)$").unwrap());
     static DATE_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-\d{8}$").unwrap());
-    static CLAUDE_PREFIX_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^claude-[a-z]+-\d").unwrap());
+    static CLAUDE_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^claude-(opus|sonnet|haiku)-\d+(\.\d{1,2})?(-\d{8})?$").unwrap()
+    });
 
     let trimmed = raw.trim();
     let input = if trimmed.len() >= 4
@@ -1909,11 +1910,15 @@ pub struct ServerSearchBlock {
 
 pub fn normalize_stop_reason(raw: &str, has_tool_calls: bool) -> String {
     let value = raw.to_lowercase();
+    if value.contains("max_token")
+        || value.contains("max_output_token")
+        || value == "length"
+        || value.contains("context_window")
+    {
+        return "max_tokens".to_string();
+    }
     if has_tool_calls || value.contains("tool") {
         return "tool_use".to_string();
-    }
-    if value.contains("max_token") || value == "length" || value.contains("context_window") {
-        return "max_tokens".to_string();
     }
     if value.contains("stop_sequence") {
         return "stop_sequence".to_string();
@@ -2681,7 +2686,7 @@ fn responses_tool_item(
     let id = format!("fc_{clean_id}");
 
     if origin.map(|o| o.custom).unwrap_or(false) {
-        let input_str = if status == "completed" {
+        let input_str = if status != "in_progress" {
             str_val(call.input.get("input"))
         } else {
             String::new()
@@ -2696,7 +2701,7 @@ fn responses_tool_item(
         });
     }
 
-    let args_str = if status == "completed" {
+    let args_str = if status != "in_progress" {
         serde_json::to_string(&Value::Object(call.input.clone())).unwrap_or_else(|_| "{}".to_string())
     } else {
         String::new()
@@ -2829,6 +2834,10 @@ impl ResponsesSseState {
     }
 
     fn close_message(&mut self) {
+        self.close_message_with_status("completed");
+    }
+
+    fn close_message_with_status(&mut self, status: &str) {
         let Some((id, index, text)) = self.message.take() else {
             return;
         };
@@ -2852,7 +2861,7 @@ impl ResponsesSseState {
             "type": "message",
             "id": id,
             "role": "assistant",
-            "status": "completed",
+            "status": status,
             "content": [part]
         });
         let mut p3 = Map::new();
@@ -3052,8 +3061,21 @@ impl ResponsesSseState {
 
     pub fn finish(&mut self, stop_reason: &str, usage: &StreamUsage) {
         self.close_reasoning();
-        self.close_message();
         let incomplete = is_length_stop(stop_reason);
+        self.close_message_with_status(if incomplete { "incomplete" } else { "completed" });
+        if incomplete {
+            for item in &mut self.output {
+                if let Some(obj) = item.as_object_mut() {
+                    if matches!(
+                        obj.get("type").and_then(|v| v.as_str()),
+                        Some("message" | "function_call" | "custom_tool_call")
+                    ) && obj.get("status").is_some()
+                    {
+                        obj.insert("status".to_string(), json!("incomplete"));
+                    }
+                }
+            }
+        }
         let (status, event_name) = if incomplete {
             ("incomplete", "response.incomplete")
         } else {
@@ -3605,6 +3627,13 @@ pub fn build_responses_response(
     result: &CollectedResult,
     origins: Option<&HashMap<String, ToolOrigin>>,
 ) -> Value {
+    let incomplete = is_length_stop(&result.stop_reason);
+    let item_status = if incomplete {
+        "incomplete"
+    } else {
+        "completed"
+    };
+
     let mut output: Vec<Value> = Vec::new();
     if !result.thinking.is_empty() {
         output.push(json!({
@@ -3618,20 +3647,19 @@ pub fn build_responses_response(
             "type": "message",
             "id": format!("msg_{}", Uuid::new_v4().simple()),
             "role": "assistant",
-            "status": "completed",
+            "status": item_status,
             "content": [{ "type": "output_text", "text": result.text, "annotations": [] }]
         }));
     }
     for call in &result.tool_calls {
-        output.push(responses_tool_item(call, origins, "completed"));
+        output.push(responses_tool_item(call, origins, item_status));
     }
 
-    let incomplete = is_length_stop(&result.stop_reason);
     let mut resp = json!({
         "id": format!("resp_{}", Uuid::new_v4().simple()),
         "object": "response",
         "created_at": now_ms() / 1000,
-        "status": if incomplete { "incomplete" } else { "completed" },
+        "status": item_status,
         "model": model,
         "output": output,
         "output_text": result.text,
