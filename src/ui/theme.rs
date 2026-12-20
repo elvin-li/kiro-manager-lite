@@ -132,7 +132,7 @@ impl ThemePalette {
 
 pub fn parse_hex_color(hex: &str, fallback: Color32) -> Color32 {
     let s = hex.trim().trim_start_matches('#');
-    if s.len() != 6 {
+    if !(s.len() == 6 && s.is_ascii() && s.bytes().all(|b| b.is_ascii_hexdigit())) {
         return fallback;
     }
     let Ok(r) = u8::from_str_radix(&s[0..2], 16) else {

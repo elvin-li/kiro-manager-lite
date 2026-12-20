@@ -156,8 +156,11 @@ fn refresh_payload(session: &SessionInner) -> String {
 
 fn extract_bearer(value: &str) -> Option<&str> {
     let trimmed = value.trim();
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("bearer") {
-        let rest = &trimmed[6..];
+    if trimmed
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("bearer"))
+    {
+        let rest = trimmed.get(6..)?;
         if rest.is_empty() || rest.starts_with(char::is_whitespace) {
             return Some(rest.trim_start());
         }

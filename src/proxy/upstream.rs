@@ -392,6 +392,23 @@ pub async fn ensure_token(account: &Account) -> Result<Account, String> {
     refresh_once(account.clone()).await
 }
 
+struct RefreshCleanupGuard {
+    id: String,
+    slot: RefreshSlot,
+}
+
+impl Drop for RefreshCleanupGuard {
+    fn drop(&mut self) {
+        let mut map = refreshing_map().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&self.id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
 async fn refresh_once(account: Account) -> Result<Account, String> {
     let (slot, leader_guard) = {
         let mut map = refreshing_map().lock().unwrap();
@@ -406,12 +423,13 @@ async fn refresh_once(account: Account) -> Result<Account, String> {
     };
 
     if let Some(mut guard) = leader_guard {
+        let _cleanup = RefreshCleanupGuard {
+            id: account.id.clone(),
+            slot: slot.clone(),
+        };
         let res = do_refresh(&account).await;
         *guard = Some(res.clone());
-        {
-            let mut map = refreshing_map().lock().unwrap();
-            map.remove(&account.id);
-        }
+        drop(_cleanup);
         drop(guard);
         return res;
     }
@@ -425,20 +443,26 @@ async fn refresh_once(account: Account) -> Result<Account, String> {
 
 async fn do_refresh(account: &Account) -> Result<Account, String> {
     let result = refresh_account_token(account).await?;
+    let expires_at = now_ms() + result.expires_in * 1000;
     let mut data = get_account_data();
+
+    if let Some(existing) = data.accounts.iter_mut().find(|a| a.id == account.id) {
+        existing.credentials.access_token = result.access_token;
+        existing.credentials.refresh_token = result.refresh_token;
+        existing.credentials.expires_at = expires_at;
+        existing.status = "active".to_string();
+        existing.last_error = None;
+        let updated = existing.clone();
+        set_account_data(data);
+        return Ok(updated);
+    }
+
     let mut updated = account.clone();
     updated.credentials.access_token = result.access_token;
     updated.credentials.refresh_token = result.refresh_token;
-    updated.credentials.expires_at = now_ms() + result.expires_in * 1000;
+    updated.credentials.expires_at = expires_at;
     updated.status = "active".to_string();
     updated.last_error = None;
-
-    if let Some(existing) = data.accounts.iter_mut().find(|a| a.id == account.id) {
-        let is_active = existing.is_active;
-        *existing = updated.clone();
-        existing.is_active = is_active;
-        set_account_data(data);
-    }
     Ok(updated)
 }
 
@@ -1033,6 +1057,7 @@ pub struct CallOptions<'a> {
     pub cancel: Option<CancellationToken>,
     pub can_retry: &'a (dyn Fn() -> bool + Send + Sync),
     pub on_attempt: Option<&'a mut (dyn FnMut(&PoolIdentity, u32) + Send)>,
+    pub on_reset_attempt: Option<&'a mut (dyn FnMut() + Send)>,
     pub on_timing: Option<&'a mut (dyn FnMut(&'static str) + Send)>,
     pub on_request_bytes: Option<&'a mut (dyn FnMut(usize) + Send)>,
     pub on_endpoint: Option<&'a mut (dyn FnMut(&str) + Send)>,
@@ -1136,6 +1161,9 @@ async fn attempt_once(
         for endpoint in &prepared.endpoints {
             if aborted(options.cancel.as_ref()) {
                 return Err(UpstreamError::new("客户端已断开", Some(499)));
+            }
+            if let Some(cb) = options.on_reset_attempt.as_deref_mut() {
+                cb();
             }
 
             let hdrs = prepared.headers();

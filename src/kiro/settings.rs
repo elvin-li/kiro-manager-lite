@@ -286,14 +286,19 @@ fn lists_equal(raw: Option<&Value>, expected: &[EndpointEntry]) -> bool {
     a == b
 }
 
-fn is_local_endpoint(endpoint: &str) -> bool {
-    let lower = endpoint.to_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]")
+pub fn is_local_endpoint(endpoint: &str) -> bool {
+    let Ok(u) = Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
 }
 
 fn endpoint_port(endpoint: &str) -> Option<u16> {

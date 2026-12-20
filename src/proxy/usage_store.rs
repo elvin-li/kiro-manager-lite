@@ -1,4 +1,7 @@
-use crate::store::aux::{read_aux_value, write_aux_value};
+use crate::logging::log;
+use crate::store::aux::{
+    is_aux_corrupted, read_aux_checked, write_aux_value_result, AuxReadResult,
+};
 use crate::store::take_legacy_proxy_usage;
 use crate::types::{ProxyAccountUsage, ProxyKeyUsage};
 use serde_json::{json, Value};
@@ -18,6 +21,7 @@ struct UsageState {
     cache: Option<UsageCache>,
     scheduled: bool,
     generation: u64,
+    corrupt_locked: bool,
 }
 
 static STATE: OnceLock<Mutex<UsageState>> = OnceLock::new();
@@ -31,37 +35,76 @@ fn ensure_loaded_locked(g: &mut UsageState) {
         return;
     }
 
-    let root = read_aux_value(USAGE_STORE_NAME);
-    let migrated = root
-        .get("migrated")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    match read_aux_checked(USAGE_STORE_NAME) {
+        AuxReadResult::Corrupt(err) => {
+            log(
+                "error",
+                &format!("[UsageStore] {USAGE_STORE_NAME} 已损坏，已锁定只读防止覆盖：{err}"),
+            );
+            g.corrupt_locked = true;
+            g.cache = Some(UsageCache {
+                accounts: Vec::new(),
+                keys: HashMap::new(),
+            });
+        }
+        AuxReadResult::Missing => {
+            let (legacy_accounts, legacy_keys) = take_legacy_proxy_usage();
+            let initial = json!({
+                "accounts": legacy_accounts,
+                "keys": legacy_keys,
+                "migrated": true,
+            });
+            if let Err(e) = write_aux_value_result(USAGE_STORE_NAME, &initial) {
+                log(
+                    "warn",
+                    &format!("[UsageStore] 写入初始 {USAGE_STORE_NAME} 失败：{e}"),
+                );
+            }
+            g.cache = Some(UsageCache {
+                accounts: legacy_accounts,
+                keys: legacy_keys,
+            });
+        }
+        AuxReadResult::Ok(root) => {
+            let migrated = root
+                .get("migrated")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
-    if !migrated {
-        let (legacy_accounts, legacy_keys) = take_legacy_proxy_usage();
-        let initial = json!({
-            "accounts": legacy_accounts,
-            "keys": legacy_keys,
-            "migrated": true,
-        });
-        write_aux_value(USAGE_STORE_NAME, &initial);
-        g.cache = Some(UsageCache {
-            accounts: legacy_accounts,
-            keys: legacy_keys,
-        });
-        return;
+            if !migrated {
+                let (legacy_accounts, legacy_keys) = take_legacy_proxy_usage();
+                let initial = json!({
+                    "accounts": legacy_accounts,
+                    "keys": legacy_keys,
+                    "migrated": true,
+                });
+                if let Err(e) = write_aux_value_result(USAGE_STORE_NAME, &initial) {
+                    log(
+                        "warn",
+                        &format!("[UsageStore] 迁移写入 {USAGE_STORE_NAME} 失败：{e}"),
+                    );
+                }
+                g.cache = Some(UsageCache {
+                    accounts: legacy_accounts,
+                    keys: legacy_keys,
+                });
+                return;
+            }
+
+            let accounts = root
+                .get("accounts")
+                .and_then(|v| serde_json::from_value::<Vec<ProxyAccountUsage>>(v.clone()).ok())
+                .unwrap_or_default();
+            let keys = root
+                .get("keys")
+                .and_then(|v| {
+                    serde_json::from_value::<HashMap<String, ProxyKeyUsage>>(v.clone()).ok()
+                })
+                .unwrap_or_default();
+
+            g.cache = Some(UsageCache { accounts, keys });
+        }
     }
-
-    let accounts = root
-        .get("accounts")
-        .and_then(|v| serde_json::from_value::<Vec<ProxyAccountUsage>>(v.clone()).ok())
-        .unwrap_or_default();
-    let keys = root
-        .get("keys")
-        .and_then(|v| serde_json::from_value::<HashMap<String, ProxyKeyUsage>>(v.clone()).ok())
-        .unwrap_or_default();
-
-    g.cache = Some(UsageCache { accounts, keys });
 }
 
 pub fn account_usage() -> Vec<ProxyAccountUsage> {
@@ -102,6 +145,13 @@ pub fn flush_usage() {
         let mut g = state().lock().unwrap();
         g.scheduled = false;
         g.generation = g.generation.wrapping_add(1);
+        if g.corrupt_locked || is_aux_corrupted(USAGE_STORE_NAME) {
+            log(
+                "warn",
+                &format!("[UsageStore] {USAGE_STORE_NAME} 处于损坏锁定状态，拒绝写回磁盘"),
+            );
+            return;
+        }
         g.cache.as_ref().map(|c| {
             json!({
                 "accounts": c.accounts,
@@ -111,14 +161,19 @@ pub fn flush_usage() {
         })
     };
     if let Some(val) = payload {
-        write_aux_value(USAGE_STORE_NAME, &val);
+        if let Err(e) = write_aux_value_result(USAGE_STORE_NAME, &val) {
+            log(
+                "warn",
+                &format!("[UsageStore] 写回 {USAGE_STORE_NAME} 失败：{e}"),
+            );
+        }
     }
 }
 
 pub fn schedule_usage_flush() {
     let generation = {
         let mut g = state().lock().unwrap();
-        if g.scheduled {
+        if g.corrupt_locked || g.scheduled {
             return;
         }
         g.scheduled = true;

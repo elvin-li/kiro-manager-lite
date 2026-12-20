@@ -600,7 +600,7 @@ impl KeysViewState {
         let changed = self
             .data_arc
             .as_ref()
-            .is_none_or(|cur| !Arc::ptr_eq(cur, &latest_arc));
+            .map_or(true, |cur| !Arc::ptr_eq(cur, &latest_arc));
         if changed {
             self.data = (*latest_arc).clone();
             self.data_arc = Some(latest_arc);
@@ -955,7 +955,7 @@ impl KeysViewState {
         if self.data.enabled {
             let need_poll = self
                 .last_stats_poll
-                .is_none_or(|t| t.elapsed() >= poll_interval);
+                .map_or(true, |t| t.elapsed() >= poll_interval);
             if need_poll {
                 self.stats = get_gateway_stats();
                 self.last_stats_poll = Some(Instant::now());
@@ -968,7 +968,7 @@ impl KeysViewState {
             KeySortField::Recent30 | KeySortField::Recent60
         ) && self
             .last_recent_fetch
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+            .map_or(true, |t| t.elapsed() >= Duration::from_secs(5))
         {
             self.refresh_recent_usage();
         }
@@ -4666,7 +4666,7 @@ impl KeysViewState {
                             false,
                         ));
                     });
-                } else if entry.bonuses.as_ref().is_none_or(|b| b.is_empty()) {
+                } else if entry.bonuses.as_ref().map_or(true, |b| b.is_empty()) {
                     ui.horizontal(|ui| {
                         ui.add_sized(
                             [92.0, 20.0],

@@ -11,27 +11,42 @@ use crate::types::{
     DEFAULT_PRIMARY_COLOR, DEFAULT_REGION, LEGACY_DEFAULT_AWS_SDK_VERSION,
     LEGACY_DEFAULT_KIRO_IDE_VERSION,
 };
-use crate::utils::write_file_atomic_sync;
+use crate::utils::{
+    ensure_private_dir, set_private_file_permissions, write_file_atomic_sync_with_mode,
+};
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use aes_gcm::{
     aead::{Aead, KeyInit},
     Aes256Gcm, Nonce,
 };
+use hkdf::Hkdf;
 use pbkdf2::pbkdf2_hmac;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha512};
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 const STORE_NAME: &str = "kiro-account-lite";
 pub const PRE_UPGRADE_STORE_COPY: &str = "kiro-account-lite.pre-v1038";
 pub const PRE_RUST_STORE_COPY: &str = "kiro-account-lite.pre-rust";
 const ENCRYPTION_KEY: &[u8] = b"kiro-account-lite-local-key";
 const MAGIC_GCM: &[u8; 5] = b"KMLR1";
+const MAGIC_LOCAL_GCM: &[u8; 5] = b"KMLR2";
+const STORE_KEY_FILE: &str = ".store.key";
+const STORE_KEY_HKDF_INFO: &[u8] = b"kiro-store-v2";
 const STORE_FLUSH_MS: u64 = 300;
+const STORE_RETRY_FLUSH_MS: u64 = 3_000;
+
+static FLUSH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn flush_lock() -> &'static Mutex<()> {
+    FLUSH_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -189,6 +204,9 @@ struct StoreRuntime {
     key_arc: Option<Arc<KeyGatewayData>>,
     dirty: bool,
     flush_scheduled: bool,
+    revision: u64,
+    persisted_revision: u64,
+    last_flush_error: Option<String>,
     /// Fail-safe lock: if an existing non-empty store file failed decryption or JSON parsing,
     /// NEVER overwrite it on disk with empty defaults.
     load_failed_lock: bool,
@@ -232,6 +250,9 @@ fn runtime() -> &'static Arc<RwLock<StoreRuntime>> {
             key_arc: None,
             dirty: false,
             flush_scheduled: false,
+            revision: 0,
+            persisted_revision: 0,
+            last_flush_error: None,
             load_failed_lock: false,
         }))
     })
@@ -241,7 +262,7 @@ fn runtime() -> &'static Arc<RwLock<StoreRuntime>> {
 /// ignoring framework identifiers unless `KIRO_LITE_DATA_DIR` is explicitly passed.
 pub fn init_store() {
     let dir = default_electron_user_data_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = ensure_private_dir(&dir);
     {
         let mut g = runtime().write().unwrap();
         g.data_dir = dir;
@@ -250,6 +271,9 @@ pub fn init_store() {
         g.key_arc = None;
         g.dirty = false;
         g.flush_scheduled = false;
+        g.revision = 0;
+        g.persisted_revision = 0;
+        g.last_flush_error = None;
         g.load_failed_lock = false;
     }
     ensure_backup_dir();
@@ -257,7 +281,7 @@ pub fn init_store() {
 
 /// Test/explicit override helper.
 pub fn init_store_at(dir: PathBuf) {
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = ensure_private_dir(&dir);
     {
         let mut g = runtime().write().unwrap();
         g.data_dir = dir;
@@ -266,6 +290,9 @@ pub fn init_store_at(dir: PathBuf) {
         g.key_arc = None;
         g.dirty = false;
         g.flush_scheduled = false;
+        g.revision = 0;
+        g.persisted_revision = 0;
+        g.last_flush_error = None;
         g.load_failed_lock = false;
     }
     ensure_backup_dir();
@@ -285,12 +312,123 @@ pub fn get_backup_dir() -> PathBuf {
 
 pub fn ensure_backup_dir() -> PathBuf {
     let dir = get_backup_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    let _ = ensure_private_dir(&dir);
     dir
 }
 
 pub fn is_load_failed_locked() -> bool {
     runtime().read().unwrap().load_failed_lock
+}
+
+pub fn is_store_dirty() -> bool {
+    runtime().read().unwrap().dirty
+}
+
+pub fn last_store_flush_error() -> Option<String> {
+    runtime().read().unwrap().last_flush_error.clone()
+}
+
+fn parse_key_bytes(raw: &[u8]) -> Result<[u8; 32], String> {
+    if raw.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(raw);
+        return Ok(out);
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| "主库密钥文件格式无效".to_string())?;
+    let trimmed = text.trim();
+    let decoded = hex::decode(trimmed).map_err(|_| "主库密钥文件格式无效".to_string())?;
+    if decoded.len() != 32 {
+        return Err("主库密钥文件长度无效".to_string());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&decoded);
+    Ok(out)
+}
+
+fn load_local_key(data_dir: &Path) -> Result<[u8; 32], String> {
+    let key_path = data_dir.join(STORE_KEY_FILE);
+    let raw = std::fs::read(&key_path).map_err(|e| format!("读取主库密钥文件失败: {e}"))?;
+    let _ = set_private_file_permissions(&key_path);
+    parse_key_bytes(&raw)
+}
+
+fn load_or_create_local_key(data_dir: &Path) -> Result<[u8; 32], String> {
+    ensure_private_dir(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
+    let key_path = data_dir.join(STORE_KEY_FILE);
+    if key_path.exists() {
+        return load_local_key(data_dir);
+    }
+
+    let mut key = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut key);
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&key_path) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(&key).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&key_path);
+                return Err(format!("写入主库密钥文件失败: {e}"));
+            }
+            drop(f);
+            let _ = set_private_file_permissions(&key_path);
+            Ok(key)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => load_local_key(data_dir),
+        Err(e) => Err(format!("创建主库密钥文件失败: {e}")),
+    }
+}
+
+/// Encrypt using per-installation random key (`<data_dir>/.store.key`, mode `0600`):
+/// `[b"KMLR2"][16-byte salt][12-byte nonce][AES-256-GCM(HKDF-SHA256(master, salt, "kiro-store-v2"))]`
+pub fn encrypt_store_bytes_in_dir(data_dir: &Path, plain: &[u8]) -> Result<Vec<u8>, String> {
+    let master = load_or_create_local_key(data_dir)?;
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut salt);
+    rand::thread_rng().fill_bytes(&mut nonce);
+
+    let hk = Hkdf::<Sha256>::new(Some(&salt), &master);
+    let mut key = [0u8; 32];
+    hk.expand(STORE_KEY_HKDF_INFO, &mut key)
+        .map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce), plain)
+        .map_err(|e| e.to_string())?;
+
+    let mut out = Vec::with_capacity(MAGIC_LOCAL_GCM.len() + 16 + 12 + ct.len());
+    out.extend_from_slice(MAGIC_LOCAL_GCM);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+pub fn decrypt_store_bytes_in_dir(data_dir: &Path, raw: &[u8]) -> Result<String, String> {
+    if raw.starts_with(MAGIC_LOCAL_GCM) && raw.len() > MAGIC_LOCAL_GCM.len() + 16 + 12 {
+        let master = load_local_key(data_dir)?;
+        let rest = &raw[MAGIC_LOCAL_GCM.len()..];
+        let salt = &rest[..16];
+        let nonce = &rest[16..28];
+        let ct = &rest[28..];
+        let hk = Hkdf::<Sha256>::new(Some(salt), &master);
+        let mut key = [0u8; 32];
+        hk.expand(STORE_KEY_HKDF_INFO, &mut key)
+            .map_err(|e| e.to_string())?;
+        let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+        let plain = cipher
+            .decrypt(Nonce::from_slice(nonce), ct)
+            .map_err(|e| e.to_string())?;
+        return String::from_utf8(plain).map_err(|e| e.to_string());
+    }
+    decrypt_store_bytes(raw)
 }
 
 /// Encrypt using Electron `conf` v16 compatible format:
@@ -367,9 +505,10 @@ pub fn decrypt_store_bytes(raw: &[u8]) -> Result<String, String> {
     Ok(text)
 }
 
-fn parse_section<T: serde::de::DeserializeOwned + Default>(
+fn parse_section_tracked<T: serde::de::DeserializeOwned + Default>(
     obj: &mut Map<String, Value>,
     key: &str,
+    corrupted: &mut Vec<String>,
 ) -> T {
     let Some(val) = obj.remove(key) else {
         return T::default();
@@ -379,16 +518,18 @@ fn parse_section<T: serde::de::DeserializeOwned + Default>(
         Err(e) => {
             log(
                 "error",
-                &format!("[Store] 解析分区 {key} 失败，已回退默认以避免阻断其它数据: {e}"),
+                &format!("[Store] 解析分区 {key} 失败，已标记损坏并锁定写入: {e}"),
             );
+            corrupted.push(key.to_string());
             T::default()
         }
     }
 }
 
-fn parse_opt_section<T: serde::de::DeserializeOwned>(
+fn parse_opt_section_tracked<T: serde::de::DeserializeOwned>(
     obj: &mut Map<String, Value>,
     key: &str,
+    corrupted: &mut Vec<String>,
 ) -> Option<T> {
     let val = obj.remove(key)?;
     if val.is_null() {
@@ -397,37 +538,42 @@ fn parse_opt_section<T: serde::de::DeserializeOwned>(
     match serde_json::from_value::<T>(val) {
         Ok(parsed) => Some(parsed),
         Err(e) => {
-            log("warn", &format!("[Store] 解析可选分区 {key} 失败: {e}"));
+            log(
+                "error",
+                &format!("[Store] 解析可选分区 {key} 失败，已标记损坏并锁定写入: {e}"),
+            );
+            corrupted.push(key.to_string());
             None
         }
     }
 }
 
-/// Section-by-section parsing so a malformed secondary section can NEVER discard `accountData` or `keyData`,
-/// and any unknown top-level keys are preserved in `extra`.
-pub fn parse_schema_resilient(text: &str) -> Result<StoreSchema, String> {
+/// Section-by-section parsing that tracks any present non-null section failing deserialization,
+/// so the caller can engage `load_failed_lock` without discarding original disk data.
+pub fn parse_schema_with_diagnostics(text: &str) -> Result<(StoreSchema, Vec<String>), String> {
     let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut root = serde_json::from_str::<Map<String, Value>>(clean).map_err(|e| e.to_string())?;
+    let mut corrupted = Vec::new();
 
     let mut schema = StoreSchema::default();
-    schema.account_data = parse_section(&mut root, "accountData");
+    schema.account_data = parse_section_tracked(&mut root, "accountData", &mut corrupted);
     if let Some(v) = root.remove("settings") {
         schema.settings = v;
     }
-    schema.key_data = parse_section(&mut root, "keyData");
+    schema.key_data = parse_section_tracked(&mut root, "keyData", &mut corrupted);
     schema.shell_approve_backup = root.remove("shellApproveBackup").filter(|v| !v.is_null());
-    schema.machine_id_backup = parse_opt_section(&mut root, "machineIdBackup");
+    schema.machine_id_backup = parse_opt_section_tracked(&mut root, "machineIdBackup", &mut corrupted);
     if let Some(v) = root.remove("proxyConfig") {
         schema.proxy_config = v;
     }
-    schema.proxy_usage = parse_opt_section(&mut root, "proxyUsage");
-    schema.proxy_models = parse_opt_section(&mut root, "proxyModels");
-    schema.proxy_codex_template = parse_opt_section(&mut root, "proxyCodexTemplate");
-    schema.proxy_client_backups = parse_section(&mut root, "proxyClientBackups");
-    schema.proxy_client_paths = parse_section(&mut root, "proxyClientPaths");
-    schema.proxy_client_connections = parse_section(&mut root, "proxyClientConnections");
-    schema.proxy_api_keys = parse_section(&mut root, "proxyApiKeys");
-    schema.proxy_key_usage = parse_opt_section(&mut root, "proxyKeyUsage");
+    schema.proxy_usage = parse_opt_section_tracked(&mut root, "proxyUsage", &mut corrupted);
+    schema.proxy_models = parse_opt_section_tracked(&mut root, "proxyModels", &mut corrupted);
+    schema.proxy_codex_template = parse_opt_section_tracked(&mut root, "proxyCodexTemplate", &mut corrupted);
+    schema.proxy_client_backups = parse_section_tracked(&mut root, "proxyClientBackups", &mut corrupted);
+    schema.proxy_client_paths = parse_section_tracked(&mut root, "proxyClientPaths", &mut corrupted);
+    schema.proxy_client_connections = parse_section_tracked(&mut root, "proxyClientConnections", &mut corrupted);
+    schema.proxy_api_keys = parse_section_tracked(&mut root, "proxyApiKeys", &mut corrupted);
+    schema.proxy_key_usage = parse_opt_section_tracked(&mut root, "proxyKeyUsage", &mut corrupted);
     schema.proxy_payload_default153600 = root
         .remove("proxyPayloadDefault153600")
         .and_then(|v| v.as_bool())
@@ -436,13 +582,19 @@ pub fn parse_schema_resilient(text: &str) -> Result<StoreSchema, String> {
         .remove("proxyRequireKeyDefault")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    schema.relay_providers = parse_section(&mut root, "relayProviders");
-    schema.relay_current_id = parse_opt_section(&mut root, "relayCurrentId");
-    schema.relay_server_config = parse_section(&mut root, "relayServerConfig");
-    schema.relay_client_keys = parse_section(&mut root, "relayClientKeys");
-    schema.kiro_cli_env_backup = parse_opt_section(&mut root, "kiroCliEnvBackup");
+    schema.relay_providers = parse_section_tracked(&mut root, "relayProviders", &mut corrupted);
+    schema.relay_current_id = parse_opt_section_tracked(&mut root, "relayCurrentId", &mut corrupted);
+    schema.relay_server_config = parse_section_tracked(&mut root, "relayServerConfig", &mut corrupted);
+    schema.relay_client_keys = parse_section_tracked(&mut root, "relayClientKeys", &mut corrupted);
+    schema.kiro_cli_env_backup = parse_opt_section_tracked(&mut root, "kiroCliEnvBackup", &mut corrupted);
     schema.extra = root;
-    Ok(schema)
+    Ok((schema, corrupted))
+}
+
+/// Section-by-section parsing so a malformed secondary section can NEVER discard `accountData` or `keyData`,
+/// and any unknown top-level keys are preserved in `extra`.
+pub fn parse_schema_resilient(text: &str) -> Result<StoreSchema, String> {
+    parse_schema_with_diagnostics(text).map(|(schema, _)| schema)
 }
 
 fn load_schema_from_disk(data_dir: &PathBuf) -> (StoreSchema, bool) {
@@ -453,7 +605,7 @@ fn load_schema_from_disk(data_dir: &PathBuf) -> (StoreSchema, bool) {
     if bytes.is_empty() {
         return (StoreSchema::default(), false);
     }
-    let text = match decrypt_store_bytes(&bytes) {
+    let text = match decrypt_store_bytes_in_dir(data_dir, &bytes) {
         Ok(t) => t,
         Err(e) => {
             log(
@@ -466,8 +618,22 @@ fn load_schema_from_disk(data_dir: &PathBuf) -> (StoreSchema, bool) {
             return (StoreSchema::default(), true);
         }
     };
-    match parse_schema_resilient(&text) {
-        Ok(schema) => (schema, false),
+    match parse_schema_with_diagnostics(&text) {
+        Ok((schema, corrupted)) => {
+            if !corrupted.is_empty() {
+                log(
+                    "error",
+                    &format!(
+                        "[Store] 现有主库存在损坏分区 [{}]，已锁定写入以防覆盖原数据 ({})",
+                        corrupted.join(", "),
+                        file.display()
+                    ),
+                );
+                (schema, true)
+            } else {
+                (schema, false)
+            }
+        }
         Err(e) => {
             log(
                 "error",
@@ -493,38 +659,95 @@ fn backup_before_first_rust_write(data_dir: &PathBuf) {
     let source = data_dir.join(format!("{STORE_NAME}.json"));
     let backup = data_dir.join(format!("{PRE_RUST_STORE_COPY}.json"));
     if source.exists() && !backup.exists() {
-        let _ = std::fs::copy(&source, &backup);
+        if std::fs::copy(&source, &backup).is_ok() {
+            let _ = set_private_file_permissions(&backup);
+        }
     }
 }
 
-fn write_snapshot_to_disk(data_dir: &PathBuf, schema: &StoreSchema) {
+fn write_snapshot_to_disk(data_dir: &PathBuf, schema: &StoreSchema) -> Result<(), String> {
+    ensure_private_dir(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
     backup_before_first_rust_write(data_dir);
     let file = data_dir.join(format!("{STORE_NAME}.json"));
-    let Ok(json) = serde_json::to_vec_pretty(schema) else {
-        return;
+    let json = serde_json::to_vec_pretty(schema).map_err(|e| format!("序列化主库失败: {e}"))?;
+    let enc = encrypt_store_bytes_in_dir(data_dir, &json)?;
+    write_file_atomic_sync_with_mode(&file, &enc, Some(0o600))
+        .map_err(|e| format!("原子写入主库失败: {e}"))?;
+    Ok(())
+}
+
+fn schedule_flush_after(delay_ms: u64) {
+    spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        let _ = flush_store_result();
+    });
+}
+
+pub fn flush_store_result() -> Result<(), String> {
+    let _flush_guard = flush_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let (data_dir, rev, to_write) = {
+        let mut g = runtime().write().unwrap();
+        if g.load_failed_lock {
+            g.dirty = false;
+            g.flush_scheduled = false;
+            return Err("主库已因读取/解析失败而锁定只读，拒绝写回".to_string());
+        }
+        if !g.dirty && g.revision == g.persisted_revision {
+            g.flush_scheduled = false;
+            return Ok(());
+        }
+        (g.data_dir.clone(), g.revision, g.snapshot.clone())
     };
-    if let Ok(enc) = encrypt_store_bytes(&json) {
-        let _ = write_file_atomic_sync(&file, &enc);
+
+    let Some(schema) = to_write else {
+        return Ok(());
+    };
+
+    match write_snapshot_to_disk(&data_dir, &schema) {
+        Ok(()) => {
+            let need_reschedule = {
+                let mut g = runtime().write().unwrap();
+                if g.revision >= rev {
+                    g.persisted_revision = rev;
+                }
+                g.dirty = g.revision != g.persisted_revision;
+                g.last_flush_error = None;
+                if g.dirty {
+                    g.flush_scheduled = true;
+                    true
+                } else {
+                    g.flush_scheduled = false;
+                    false
+                }
+            };
+            if need_reschedule {
+                schedule_flush_after(STORE_FLUSH_MS);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            log("error", &format!("[Store] 主库落盘失败，保留脏标记并稍后重试: {err}"));
+            let need_retry = {
+                let mut g = runtime().write().unwrap();
+                g.dirty = true;
+                g.last_flush_error = Some(err.clone());
+                if g.flush_scheduled {
+                    false
+                } else {
+                    g.flush_scheduled = true;
+                    true
+                }
+            };
+            if need_retry && !crate::IS_QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
+                schedule_flush_after(STORE_RETRY_FLUSH_MS);
+            }
+            Err(err)
+        }
     }
 }
 
 pub fn flush_store() {
-    let (data_dir, to_write) = {
-        let mut g = runtime().write().unwrap();
-        g.flush_scheduled = false;
-        if g.load_failed_lock {
-            g.dirty = false;
-            return;
-        }
-        if !g.dirty {
-            return;
-        }
-        g.dirty = false;
-        (g.data_dir.clone(), g.snapshot.clone())
-    };
-    if let Some(schema) = to_write {
-        write_snapshot_to_disk(&data_dir, &schema);
-    }
+    let _ = flush_store_result();
 }
 
 fn mark_dirty_and_schedule() {
@@ -533,6 +756,7 @@ fn mark_dirty_and_schedule() {
         if g.load_failed_lock {
             return;
         }
+        g.revision = g.revision.wrapping_add(1);
         g.dirty = true;
         if g.flush_scheduled {
             false
@@ -542,10 +766,7 @@ fn mark_dirty_and_schedule() {
         }
     };
     if should_spawn {
-        spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(STORE_FLUSH_MS)).await;
-            flush_store();
-        });
+        schedule_flush_after(STORE_FLUSH_MS);
     }
 }
 
@@ -555,6 +776,9 @@ pub fn reset_store_data() {
         let mut g = runtime().write().unwrap();
         g.dirty = false;
         g.flush_scheduled = false;
+        g.revision = 0;
+        g.persisted_revision = 0;
+        g.last_flush_error = None;
         g.load_failed_lock = false;
         g.snapshot = Some(StoreSchema::default());
         g.account_arc = None;
@@ -1018,7 +1242,11 @@ pub fn get_proxy_config() -> ProxyConfig {
         .unwrap_or_default();
     for (k, v) in obj {
         if !v.is_null() {
-            base.insert(k, v);
+            if k == "payloadLimitKB" {
+                base.insert("payloadLimitKb".to_string(), v);
+            } else {
+                base.insert(k, v);
+            }
         }
     }
 
@@ -1059,7 +1287,11 @@ pub fn save_proxy_config(patch: Value) -> ProxyConfig {
     if let Some(patch_obj) = patch.as_object() {
         for (k, v) in patch_obj {
             if !v.is_null() {
-                base.insert(k.clone(), v.clone());
+                if k == "payloadLimitKB" {
+                    base.insert("payloadLimitKb".to_string(), v.clone());
+                } else {
+                    base.insert(k.clone(), v.clone());
+                }
             }
         }
     }

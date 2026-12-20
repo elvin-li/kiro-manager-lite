@@ -101,14 +101,19 @@ fn entries_match_json(current: Option<&Value>, expected: Option<&[IdeEndpointEnt
     }
 }
 
-fn is_local_url(endpoint: &str) -> bool {
-    let lower = endpoint.to_ascii_lowercase();
-    lower.starts_with("http://127.")
-        || lower.starts_with("https://127.")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]")
+pub fn is_local_url(endpoint: &str) -> bool {
+    let Ok(u) = url::Url::parse(endpoint.trim()) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    match u.host() {
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
 }
 
 fn is_owned_route_url(endpoint: &str) -> bool {

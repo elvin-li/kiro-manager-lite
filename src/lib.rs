@@ -74,7 +74,12 @@ pub fn shutdown_cleanup() {
     gateway::shutdown_key_service_sync();
     proxy::shutdown_proxy_sync();
     relay::server::shutdown_relay_sync();
-    store::flush_store();
+    if let Err(e) = store::flush_store_result() {
+        logging::log("error", &format!("[Store] 退出刷盘失败，重试一次: {e}"));
+        if let Err(e2) = store::flush_store_result() {
+            logging::log("error", &format!("[Store] 退出重试刷盘仍失败: {e2}"));
+        }
+    }
     desktop::instance::release_single_instance_lock();
     logging::shutdown_logger_sync();
 }
@@ -91,7 +96,12 @@ fn handoff_prepare_cleanup() {
     gateway::stop_gateway();
     proxy::shutdown_proxy_sync();
     relay::server::shutdown_relay_sync();
-    store::flush_store();
+    if let Err(e) = store::flush_store_result() {
+        logging::log("error", &format!("[Store] 退出刷盘失败，重试一次: {e}"));
+        if let Err(e2) = store::flush_store_result() {
+            logging::log("error", &format!("[Store] 退出重试刷盘仍失败: {e2}"));
+        }
+    }
     desktop::instance::release_single_instance_lock();
 }
 

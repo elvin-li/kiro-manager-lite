@@ -91,7 +91,7 @@ pub async fn export_to_file(content: &str, filename: &str) -> Result<Value, Stri
     let Some(path) = pick_save_path(title, filename, export_filters(filename)).await? else {
         return Ok(json!({ "saved": false }));
     };
-    tokio::fs::write(&path, content.as_bytes())
+    crate::utils::write_file_atomic(&path, content.as_bytes(), Some(0o600))
         .await
         .map_err(|e| e.to_string())?;
     reveal_exported(&path);

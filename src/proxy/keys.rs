@@ -13,6 +13,9 @@ use serde_json::{json, Map};
 use std::collections::HashMap;
 use uuid::Uuid;
 
+const MAX_RECENT_RECORDS: usize = 200;
+const RECENT_RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
 pub fn generate_proxy_key() -> String {
     let mut bytes = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -69,8 +72,11 @@ pub fn record_key_usage(key_id: &str, record: ProxyKeyUsageRecord) {
             usage.by_day.entry(day_key(record.at)).or_default(),
             &record,
         );
+        let cutoff = record.at - RECENT_RETENTION_MS;
         usage.last_used_at = Some(record.at);
         usage.recent.insert(0, record);
+        usage.recent.retain(|r| r.at >= cutoff);
+        usage.recent.truncate(MAX_RECENT_RECORDS);
     });
     schedule_usage_flush();
 }

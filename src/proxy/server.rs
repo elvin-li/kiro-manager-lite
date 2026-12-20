@@ -24,7 +24,7 @@ use crate::proxy::session::{resolve_session, SessionSeed};
 use crate::proxy::upstream::{
     call_upstream, cached_model_ids, ensure_token as ensure_proxy_token, fetch_proxy_models,
     pool_members, pool_options_from, CallOptions, PoolIdentity, PoolMember, UpstreamCallbacks,
-    UpstreamError,
+    UpstreamError, UpstreamResult,
 };
 use crate::proxy::usage_store::{
     account_usage, clear_account_usage, flush_usage, schedule_usage_flush, with_account_usage,
@@ -65,7 +65,6 @@ const HEARTBEAT_MIN_SEC: u64 = 5;
 const HEARTBEAT_MAX_SEC: u64 = 120;
 const PAYLOAD_LIMIT_MIN_KB: u64 = 256;
 const PAYLOAD_LIMIT_MAX_KB: u64 = 204_800;
-const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 const TRY_BODY_LIMIT: usize = 1_000_000;
 const TRY_TIMEOUT_MS: u64 = 120_000;
 
@@ -1076,17 +1075,17 @@ fn authorize(headers: &HeaderMap, uri: &Uri, require_api_key: bool) -> KeyCheck 
     check_proxy_key(&given_key(headers, uri), require_api_key)
 }
 
-fn authorized(headers: &HeaderMap, uri: &Uri, require_api_key: bool) -> bool {
+fn authorized(headers: &HeaderMap, uri: &Uri, require_api_key: bool) -> Result<(), (u16, String)> {
     match authorize(headers, uri, require_api_key) {
-        KeyCheck::Ok { .. } => true,
-        KeyCheck::Err { status, .. } => status == 429,
+        KeyCheck::Ok { .. } => Ok(()),
+        KeyCheck::Err { status, message } => Err((status, message)),
     }
 }
 
-fn admin_authorized(headers: &HeaderMap, uri: &Uri) -> bool {
+fn admin_authorized(headers: &HeaderMap, uri: &Uri) -> Result<(), (u16, String)> {
     match check_proxy_key(&given_key(headers, uri), true) {
-        KeyCheck::Ok { .. } => true,
-        KeyCheck::Err { status, .. } => status == 429,
+        KeyCheck::Ok { .. } => Ok(()),
+        KeyCheck::Err { status, message } => Err((status, message)),
     }
 }
 
@@ -1637,6 +1636,109 @@ async fn handle_chat(mut ctx: HandleContext) -> Response {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct AttemptBuffer {
+    text: String,
+    thinking: String,
+    tool_calls: Vec<StreamToolCall>,
+    search_calls: Vec<StreamToolCall>,
+    events: ProxyStreamEvents,
+}
+
+impl AttemptBuffer {
+    fn clear(&mut self) {
+        self.text.clear();
+        self.thinking.clear();
+        self.tool_calls.clear();
+        self.search_calls.clear();
+        self.events = ProxyStreamEvents::default();
+    }
+}
+
+fn commit_non_stream_attempt(
+    staging: &mut AttemptBuffer,
+    collected: &mut CollectedResult,
+    search_calls: &mut Vec<StreamToolCall>,
+    events: &mut ProxyStreamEvents,
+) {
+    collected.text.push_str(&staging.text);
+    collected.thinking.push_str(&staging.thinking);
+    collected.tool_calls.append(&mut staging.tool_calls);
+    search_calls.append(&mut staging.search_calls);
+    events.text += staging.events.text;
+    events.thinking += staging.events.thinking;
+    events.tool_calls += staging.events.tool_calls;
+    events.search_calls += staging.events.search_calls;
+    staging.clear();
+}
+
+struct RoundUsage {
+    account: PoolIdentity,
+    credits: f64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cache_estimated: bool,
+}
+
+fn estimate_output_tokens(text: &str, thinking: &str, tool_calls: &[StreamToolCall]) -> u64 {
+    estimate_tokens(text)
+        + estimate_tokens(thinking)
+        + tool_calls
+            .iter()
+            .map(|call| {
+                let s = serde_json::to_string(&Value::Object(call.input.clone()))
+                    .unwrap_or_default();
+                estimate_tokens(&s)
+            })
+            .sum::<u64>()
+}
+
+fn build_round_usage(
+    res: &UpstreamResult,
+    kiro_model_id: &str,
+    fallback_input_tokens: u64,
+    estimated_output_tokens: u64,
+    prompt_cache: &PromptPrefixes,
+) -> RoundUsage {
+    let mut input_tokens = if res.input_tokens > 0 {
+        res.input_tokens
+    } else {
+        fallback_input_tokens
+    };
+    let mut output_tokens = estimated_output_tokens;
+    let (cache_read, cache_write, cache_estimated) = if let Some(tu) = res.token_usage {
+        let total_in =
+            tu.uncached_input_tokens + tu.cache_read_input_tokens + tu.cache_write_input_tokens;
+        if total_in > 0 {
+            input_tokens = total_in;
+        }
+        if tu.output_tokens > 0 {
+            output_tokens = tu.output_tokens;
+        }
+        (tu.cache_read_input_tokens, tu.cache_write_input_tokens, false)
+    } else {
+        let actual_model = res
+            .reported_model
+            .as_deref()
+            .filter(|&m| m != "auto")
+            .unwrap_or(kiro_model_id);
+        let scope = format!("{}\0{actual_model}", res.account.id);
+        let est = meter_prompt_cache(&scope, prompt_cache, input_tokens);
+        (est.read_tokens, est.write_tokens, true)
+    };
+    RoundUsage {
+        account: res.account.clone(),
+        credits: res.credits,
+        input_tokens,
+        output_tokens,
+        cache_read,
+        cache_write,
+        cache_estimated,
+    }
+}
+
 async fn run_chat_task(
     mut ctx: HandleContext,
     cfg: ProxyConfig,
@@ -1746,322 +1848,33 @@ async fn run_chat_task(
         ctx.request.web_search_max_uses.is_some() && name == WEB_SEARCH_TOOL
     };
 
-    let result_or_err: Result<crate::proxy::upstream::UpstreamResult, UpstreamError> = 'outer: {
-        // 首轮请求
-        let first_res = {
-            let mut on_text_cb = |delta: &str| {
-                if first_token_at.load(Ordering::SeqCst) == 0 {
-                    let now = now_ms();
-                    if first_token_at
-                        .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        let mut e = entry.lock().unwrap();
-                        e.first_token_ms = Some(now - started_at_ms);
-                        e.state = "streaming".to_string();
-                    }
-                }
-                {
-                    collected.lock().unwrap().text.push_str(delta);
-                }
-                {
-                    events.lock().unwrap().text += 1;
-                }
-                {
-                    let mut e = entry.lock().unwrap();
-                    mark_output(&mut e, "text");
-                    e.stream_events = Some(events.lock().unwrap().clone());
-                }
-                ensure_stream_started(
-                    &writer_arc,
-                    &stream_tx,
-                    &flushed_flag,
-                    &ctx.cancel,
-                );
-                if let Some(ref w_arc) = writer_arc {
-                    w_arc.lock().unwrap().text(delta);
-                }
-                touch_log(&entry, tracked, false);
-            };
-            let mut on_thinking_cb = |delta: &str| {
-                if first_token_at.load(Ordering::SeqCst) == 0 {
-                    let now = now_ms();
-                    if first_token_at
-                        .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        let mut e = entry.lock().unwrap();
-                        e.first_token_ms = Some(now - started_at_ms);
-                        e.state = "streaming".to_string();
-                    }
-                }
-                {
-                    collected.lock().unwrap().thinking.push_str(delta);
-                }
-                {
-                    events.lock().unwrap().thinking += 1;
-                }
-                {
-                    let mut e = entry.lock().unwrap();
-                    mark_output(&mut e, "thinking");
-                    e.stream_events = Some(events.lock().unwrap().clone());
-                }
-                ensure_stream_started(
-                    &writer_arc,
-                    &stream_tx,
-                    &flushed_flag,
-                    &ctx.cancel,
-                );
-                if ctx.request.thinking {
-                    if let Some(ref w_arc) = writer_arc {
-                        w_arc.lock().unwrap().thinking(delta);
-                    }
-                }
-                touch_log(&entry, tracked, false);
-            };
-            let mut on_tool_call_cb = |call: StreamToolCall| {
-                if first_token_at.load(Ordering::SeqCst) == 0 {
-                    let now = now_ms();
-                    if first_token_at
-                        .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        let mut e = entry.lock().unwrap();
-                        e.first_token_ms = Some(now - started_at_ms);
-                        e.state = "streaming".to_string();
-                    }
-                }
-                if is_managed_search(&call.name) {
-                    events.lock().unwrap().search_calls += 1;
-                    search_calls.lock().unwrap().push(call);
-                    {
-                        let mut e = entry.lock().unwrap();
-                        e.stream_events = Some(events.lock().unwrap().clone());
-                    }
-                    touch_log(&entry, tracked, false);
-                    return;
-                }
-                {
-                    collected.lock().unwrap().tool_calls.push(call.clone());
-                }
-                {
-                    events.lock().unwrap().tool_calls += 1;
-                }
-                {
-                    let mut e = entry.lock().unwrap();
-                    mark_output(&mut e, "toolUse");
-                    e.stream_events = Some(events.lock().unwrap().clone());
-                }
-                ensure_stream_started(
-                    &writer_arc,
-                    &stream_tx,
-                    &flushed_flag,
-                    &ctx.cancel,
-                );
-                if let Some(ref w_arc) = writer_arc {
-                    w_arc.lock().unwrap().tool_call(&call);
-                }
-                touch_log(&entry, tracked, false);
-            };
+    let result_or_err: Result<(UpstreamResult, Vec<RoundUsage>, u32, Vec<String>, u64), UpstreamError> =
+        'outer: {
+            let mut round_usages: Vec<RoundUsage> = Vec::new();
+            let mut total_attempts: u32 = 0;
+            let mut all_retries: Vec<String> = Vec::new();
+            let mut total_tool_calls: u64 = 0;
+            let is_non_stream = writer_arc.is_none();
 
-            let mut on_attempt_cb = |account: &PoolIdentity, attempt: u32| {
-                {
-                    let mut e = entry.lock().unwrap();
-                    e.account_id = Some(account.id.clone());
-                    e.account_email = Some(account.email.clone());
-                    e.attempts = attempt;
-                }
-                touch_log(&entry, tracked, true);
-            };
-            let mut on_timing_cb = |phase: &'static str| {
-                if first_token_at.load(Ordering::SeqCst) != 0 {
-                    return;
-                }
-                let ms = now_ms() - started_at_ms;
-                let mut e = entry.lock().unwrap();
-                if phase == "prepared" {
-                    e.prepare_ms = Some(ms);
-                } else {
-                    e.upstream_headers_ms = Some(ms);
-                }
-            };
-            let mut on_req_bytes_cb = |bytes: usize| {
-                entry.lock().unwrap().request_bytes = Some(bytes);
-            };
-            let mut on_endpoint_cb = |host: &str| {
-                entry.lock().unwrap().endpoint = Some(host.to_string());
-            };
-            let flushed_clone = flushed_flag.clone();
-            let can_retry_fn = move || !flushed_clone.load(Ordering::SeqCst);
-
-            let mut opts = CallOptions {
-                payload: first_payload,
-                model_id: kiro_model_id.clone(),
-                tool_name_map: first_tool_map,
-                endpoint: cfg.endpoint.clone(),
-                pool: pool_options_from(&cfg),
-                session_key: session_key.as_deref(),
-                retry_enabled: cfg.retry_enabled,
-                max_retries: cfg.max_retries,
-                retry_delay_ms: cfg.retry_delay_ms,
-                cancel: Some(ctx.cancel.clone()),
-                can_retry: &can_retry_fn,
-                on_attempt: Some(&mut on_attempt_cb),
-                on_timing: Some(&mut on_timing_cb),
-                on_request_bytes: Some(&mut on_req_bytes_cb),
-                on_endpoint: Some(&mut on_endpoint_cb),
-            };
-            let mut cbs = UpstreamCallbacks {
-                on_text: &mut on_text_cb,
-                on_thinking: &mut on_thinking_cb,
-                on_tool_call: &mut on_tool_call_cb,
-            };
-            call_upstream(&mut opts, &mut cbs).await
-        };
-
-        let mut latest_res = match first_res {
-            Ok(r) => r,
-            Err(e) => break 'outer Err(e),
-        };
-
-        // 搜索循环
-        let max_uses = ctx.request.web_search_max_uses.unwrap_or(0);
-        loop {
-            let has_client_tools = !collected.lock().unwrap().tool_calls.is_empty();
-            let pending_round: Vec<StreamToolCall> = {
-                let mut sc = search_calls.lock().unwrap();
-                if sc.is_empty() || has_client_tools || search_rounds >= max_uses {
-                    break;
-                }
-                std::mem::take(&mut *sc)
-            };
-
-            search_rounds += 1;
-            let mut tool_uses: Vec<NormToolUse> = Vec::new();
-            let mut tool_results: Vec<NormToolResult> = Vec::new();
-
-            for call in pending_round {
-                let query = call
-                    .input
-                    .get("query")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                tool_uses.push(NormToolUse {
-                    tool_use_id: call.tool_use_id.clone(),
-                    name: WEB_SEARCH_TOOL.to_string(),
-                    input: call.input.clone(),
-                });
-
-                let (text, ok) = match search_with_pool(&query, &cfg).await {
-                    Ok(results) => {
-                        searches_done += 1;
-                        let formatted = format_search_results(&query, &results);
-                        remember_search(&query, &formatted);
-
-                        if ctx.protocol == "anthropic" && ctx.request.server_search {
-                            let block = to_server_search_block(&query, &results);
-                            if writer_arc.is_some() {
-                                ensure_stream_started(
-                                    &writer_arc,
-                                    &stream_tx,
-                                    &flushed_flag,
-                                    &ctx.cancel,
-                                );
-                                if let Some(ref w_arc) = writer_arc {
-                                    if let SseWriter::Anthropic(ref mut aw) = *w_arc.lock().unwrap() {
-                                        aw.server_search(&block);
-                                    }
-                                }
-                            } else {
-                                collected.lock().unwrap().search_blocks.push(block);
-                            }
-                        } else if matches!(
-                            writer_arc.as_ref().map(|w| matches!(*w.lock().unwrap(), SseWriter::Responses(_))),
-                            Some(true)
-                        ) {
-                            ensure_stream_started(
-                                &writer_arc,
-                                &stream_tx,
-                                &flushed_flag,
-                                &ctx.cancel,
-                            );
-                            if let Some(ref w_arc) = writer_arc {
-                                if let SseWriter::Responses(ref mut rw) = *w_arc.lock().unwrap() {
-                                    rw.web_search_call(&query);
-                                }
-                            }
-                        } else {
-                            let need_leading_newlines = {
-                                let c = collected.lock().unwrap();
-                                !c.text.is_empty() && !c.text.ends_with('\n')
-                            };
-                            let marker = format!(
-                                "{}{}\n\n",
-                                if need_leading_newlines { "\n\n" } else { "" },
-                                search_marker(&query)
-                            );
-                            collected.lock().unwrap().text.push_str(&marker);
-                            {
-                                let mut e = entry.lock().unwrap();
-                                mark_output(&mut e, "text");
-                            }
-                            ensure_stream_started(
-                                &writer_arc,
-                                &stream_tx,
-                                &flushed_flag,
-                                &ctx.cancel,
-                            );
-                            if let Some(ref w_arc) = writer_arc {
-                                w_arc.lock().unwrap().text(&marker);
-                            }
-                        }
-                        (formatted, true)
-                    }
-                    Err(err) => {
-                        log("warn", &format!("[Proxy] 联网搜索失败：{err}"));
-                        (format!("Web search failed: {err}"), false)
-                    }
+            // 首轮请求
+            let first_res = {
+                let staging = Arc::new(Mutex::new(AttemptBuffer::default()));
+                let staging_text = staging.clone();
+                let staging_thinking = staging.clone();
+                let staging_tool = staging.clone();
+                let staging_reset = staging.clone();
+                let (before_text_len, before_thinking_len, before_tc_len) = {
+                    let c = collected.lock().unwrap();
+                    (c.text.len(), c.thinking.len(), c.tool_calls.len())
                 };
 
-                tool_results.push(NormToolResult {
-                    tool_use_id: call.tool_use_id,
-                    content: vec![NormToolResultContent { text }],
-                    status: if ok {
-                        "success".to_string()
-                    } else {
-                        "error".to_string()
-                    },
-                });
-            }
-
-            let cur_text = collected.lock().unwrap().text.clone();
-            ctx.request.messages.push(NormMessage {
-                role: "assistant".to_string(),
-                text: cur_text,
-                images: Vec::new(),
-                tool_uses,
-                tool_results: Vec::new(),
-            });
-            ctx.request.messages.push(NormMessage {
-                role: "user".to_string(),
-                text: String::new(),
-                images: Vec::new(),
-                tool_uses: Vec::new(),
-                tool_results,
-            });
-
-            let next_built = build_kiro_payload_with_session(
-                &ctx.request,
-                &kiro_model_id,
-                None,
-                request_fields.as_ref(),
-                Some(payload_limit),
-                Some((&session_ids.0, &session_ids.1)),
-            );
-
-            let round_res = {
                 let mut on_text_cb = |delta: &str| {
+                    if is_non_stream {
+                        let mut st = staging_text.lock().unwrap();
+                        st.text.push_str(delta);
+                        st.events.text += 1;
+                        return;
+                    }
                     if first_token_at.load(Ordering::SeqCst) == 0 {
                         let now = now_ms();
                         if first_token_at
@@ -2080,9 +1893,10 @@ async fn run_chat_task(
                         events.lock().unwrap().text += 1;
                     }
                     {
+                        let ev_snap = events.lock().unwrap().clone();
                         let mut e = entry.lock().unwrap();
                         mark_output(&mut e, "text");
-                        e.stream_events = Some(events.lock().unwrap().clone());
+                        e.stream_events = Some(ev_snap);
                     }
                     ensure_stream_started(
                         &writer_arc,
@@ -2096,6 +1910,12 @@ async fn run_chat_task(
                     touch_log(&entry, tracked, false);
                 };
                 let mut on_thinking_cb = |delta: &str| {
+                    if is_non_stream {
+                        let mut st = staging_thinking.lock().unwrap();
+                        st.thinking.push_str(delta);
+                        st.events.thinking += 1;
+                        return;
+                    }
                     if first_token_at.load(Ordering::SeqCst) == 0 {
                         let now = now_ms();
                         if first_token_at
@@ -2114,9 +1934,10 @@ async fn run_chat_task(
                         events.lock().unwrap().thinking += 1;
                     }
                     {
+                        let ev_snap = events.lock().unwrap().clone();
                         let mut e = entry.lock().unwrap();
                         mark_output(&mut e, "thinking");
-                        e.stream_events = Some(events.lock().unwrap().clone());
+                        e.stream_events = Some(ev_snap);
                     }
                     ensure_stream_started(
                         &writer_arc,
@@ -2132,6 +1953,17 @@ async fn run_chat_task(
                     touch_log(&entry, tracked, false);
                 };
                 let mut on_tool_call_cb = |call: StreamToolCall| {
+                    if is_non_stream {
+                        let mut st = staging_tool.lock().unwrap();
+                        if is_managed_search(&call.name) {
+                            st.events.search_calls += 1;
+                            st.search_calls.push(call);
+                        } else {
+                            st.tool_calls.push(call);
+                            st.events.tool_calls += 1;
+                        }
+                        return;
+                    }
                     if first_token_at.load(Ordering::SeqCst) == 0 {
                         let now = now_ms();
                         if first_token_at
@@ -2147,8 +1979,9 @@ async fn run_chat_task(
                         events.lock().unwrap().search_calls += 1;
                         search_calls.lock().unwrap().push(call);
                         {
+                            let ev_snap = events.lock().unwrap().clone();
                             let mut e = entry.lock().unwrap();
-                            e.stream_events = Some(events.lock().unwrap().clone());
+                            e.stream_events = Some(ev_snap);
                         }
                         touch_log(&entry, tracked, false);
                         return;
@@ -2160,9 +1993,10 @@ async fn run_chat_task(
                         events.lock().unwrap().tool_calls += 1;
                     }
                     {
+                        let ev_snap = events.lock().unwrap().clone();
                         let mut e = entry.lock().unwrap();
                         mark_output(&mut e, "toolUse");
-                        e.stream_events = Some(events.lock().unwrap().clone());
+                        e.stream_events = Some(ev_snap);
                     }
                     ensure_stream_started(
                         &writer_arc,
@@ -2175,6 +2009,7 @@ async fn run_chat_task(
                     }
                     touch_log(&entry, tracked, false);
                 };
+
                 let mut on_attempt_cb = |account: &PoolIdentity, attempt: u32| {
                     {
                         let mut e = entry.lock().unwrap();
@@ -2184,13 +2019,36 @@ async fn run_chat_task(
                     }
                     touch_log(&entry, tracked, true);
                 };
+                let mut on_reset_cb = || {
+                    if is_non_stream {
+                        staging_reset.lock().unwrap().clear();
+                    }
+                };
+                let mut on_timing_cb = |phase: &'static str| {
+                    if first_token_at.load(Ordering::SeqCst) != 0 {
+                        return;
+                    }
+                    let ms = now_ms() - started_at_ms;
+                    let mut e = entry.lock().unwrap();
+                    if phase == "prepared" {
+                        e.prepare_ms = Some(ms);
+                    } else {
+                        e.upstream_headers_ms = Some(ms);
+                    }
+                };
+                let mut on_req_bytes_cb = |bytes: usize| {
+                    entry.lock().unwrap().request_bytes = Some(bytes);
+                };
+                let mut on_endpoint_cb = |host: &str| {
+                    entry.lock().unwrap().endpoint = Some(host.to_string());
+                };
                 let flushed_clone = flushed_flag.clone();
                 let can_retry_fn = move || !flushed_clone.load(Ordering::SeqCst);
 
                 let mut opts = CallOptions {
-                    payload: next_built.payload,
+                    payload: first_payload,
                     model_id: kiro_model_id.clone(),
-                    tool_name_map: next_built.tool_name_map,
+                    tool_name_map: first_tool_map,
                     endpoint: cfg.endpoint.clone(),
                     pool: pool_options_from(&cfg),
                     session_key: session_key.as_deref(),
@@ -2200,26 +2058,484 @@ async fn run_chat_task(
                     cancel: Some(ctx.cancel.clone()),
                     can_retry: &can_retry_fn,
                     on_attempt: Some(&mut on_attempt_cb),
-                    on_timing: None,
-                    on_request_bytes: None,
-                    on_endpoint: None,
+                    on_reset_attempt: Some(&mut on_reset_cb),
+                    on_timing: Some(&mut on_timing_cb),
+                    on_request_bytes: Some(&mut on_req_bytes_cb),
+                    on_endpoint: Some(&mut on_endpoint_cb),
                 };
                 let mut cbs = UpstreamCallbacks {
                     on_text: &mut on_text_cb,
                     on_thinking: &mut on_thinking_cb,
                     on_tool_call: &mut on_tool_call_cb,
                 };
-                call_upstream(&mut opts, &mut cbs).await
+                let res = call_upstream(&mut opts, &mut cbs).await;
+                drop(opts);
+                drop(cbs);
+                res.map(|r| {
+                    let round_output_est = if is_non_stream {
+                        let (est, had_text, had_thinking, had_tool, ev_snap) = {
+                            let mut st = staging.lock().unwrap();
+                            let est = estimate_output_tokens(&st.text, &st.thinking, &st.tool_calls);
+                            let had_text = !st.text.is_empty();
+                            let had_thinking = !st.thinking.is_empty();
+                            let had_tool = !st.tool_calls.is_empty();
+                            let mut c = collected.lock().unwrap();
+                            let mut sc = search_calls.lock().unwrap();
+                            let mut ev = events.lock().unwrap();
+                            commit_non_stream_attempt(&mut st, &mut c, &mut sc, &mut ev);
+                            (est, had_text, had_thinking, had_tool, ev.clone())
+                        };
+                        {
+                            let mut e = entry.lock().unwrap();
+                            if had_text {
+                                mark_output(&mut e, "text");
+                            }
+                            if had_thinking {
+                                mark_output(&mut e, "thinking");
+                            }
+                            if had_tool {
+                                mark_output(&mut e, "toolUse");
+                            }
+                            e.stream_events = Some(ev_snap);
+                        }
+                        touch_log(&entry, tracked, false);
+                        est
+                    } else {
+                        let c = collected.lock().unwrap();
+                        estimate_output_tokens(
+                            &c.text[before_text_len..],
+                            &c.thinking[before_thinking_len..],
+                            &c.tool_calls[before_tc_len..],
+                        )
+                    };
+                    (r, round_output_est)
+                })
             };
 
-            latest_res = match round_res {
-                Ok(r) => r,
+            let (first_upstream, first_out_est) = match first_res {
+                Ok(pair) => pair,
                 Err(e) => break 'outer Err(e),
             };
-        }
+            total_attempts += first_upstream.attempts;
+            all_retries.extend(first_upstream.retries.iter().cloned());
+            total_tool_calls += first_upstream.tool_calls;
+            round_usages.push(build_round_usage(
+                &first_upstream,
+                &kiro_model_id,
+                estimated_input_tokens,
+                first_out_est,
+                &prompt_cache,
+            ));
+            let mut latest_res = first_upstream;
 
-        Ok(latest_res)
-    };
+            // 搜索循环
+            let max_uses = ctx.request.web_search_max_uses.unwrap_or(0);
+            loop {
+                let has_client_tools = !collected.lock().unwrap().tool_calls.is_empty();
+                let pending_round: Vec<StreamToolCall> = {
+                    let mut sc = search_calls.lock().unwrap();
+                    if sc.is_empty() || has_client_tools || search_rounds >= max_uses {
+                        break;
+                    }
+                    std::mem::take(&mut *sc)
+                };
+
+                search_rounds += 1;
+                let mut tool_uses: Vec<NormToolUse> = Vec::new();
+                let mut tool_results: Vec<NormToolResult> = Vec::new();
+
+                for call in pending_round {
+                    let query = call
+                        .input
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    tool_uses.push(NormToolUse {
+                        tool_use_id: call.tool_use_id.clone(),
+                        name: WEB_SEARCH_TOOL.to_string(),
+                        input: call.input.clone(),
+                    });
+
+                    let (text, ok) = match search_with_pool(&query, &cfg).await {
+                        Ok(results) => {
+                            searches_done += 1;
+                            let formatted = format_search_results(&query, &results);
+                            remember_search(&query, &formatted);
+
+                            if ctx.protocol == "anthropic" && ctx.request.server_search {
+                                let block = to_server_search_block(&query, &results);
+                                if writer_arc.is_some() {
+                                    ensure_stream_started(
+                                        &writer_arc,
+                                        &stream_tx,
+                                        &flushed_flag,
+                                        &ctx.cancel,
+                                    );
+                                    if let Some(ref w_arc) = writer_arc {
+                                        if let SseWriter::Anthropic(ref mut aw) =
+                                            *w_arc.lock().unwrap()
+                                        {
+                                            aw.server_search(&block);
+                                        }
+                                    }
+                                } else {
+                                    collected.lock().unwrap().search_blocks.push(block);
+                                }
+                            } else if matches!(
+                                writer_arc
+                                    .as_ref()
+                                    .map(|w| matches!(*w.lock().unwrap(), SseWriter::Responses(_))),
+                                Some(true)
+                            ) {
+                                ensure_stream_started(
+                                    &writer_arc,
+                                    &stream_tx,
+                                    &flushed_flag,
+                                    &ctx.cancel,
+                                );
+                                if let Some(ref w_arc) = writer_arc {
+                                    if let SseWriter::Responses(ref mut rw) =
+                                        *w_arc.lock().unwrap()
+                                    {
+                                        rw.web_search_call(&query);
+                                    }
+                                }
+                            } else {
+                                let need_leading_newlines = {
+                                    let c = collected.lock().unwrap();
+                                    !c.text.is_empty() && !c.text.ends_with('\n')
+                                };
+                                let marker = format!(
+                                    "{}{}\n\n",
+                                    if need_leading_newlines { "\n\n" } else { "" },
+                                    search_marker(&query)
+                                );
+                                collected.lock().unwrap().text.push_str(&marker);
+                                {
+                                    let mut e = entry.lock().unwrap();
+                                    mark_output(&mut e, "text");
+                                }
+                                ensure_stream_started(
+                                    &writer_arc,
+                                    &stream_tx,
+                                    &flushed_flag,
+                                    &ctx.cancel,
+                                );
+                                if let Some(ref w_arc) = writer_arc {
+                                    w_arc.lock().unwrap().text(&marker);
+                                }
+                            }
+                            (formatted, true)
+                        }
+                        Err(err) => {
+                            log("warn", &format!("[Proxy] 联网搜索失败：{err}"));
+                            (format!("Web search failed: {err}"), false)
+                        }
+                    };
+
+                    tool_results.push(NormToolResult {
+                        tool_use_id: call.tool_use_id,
+                        content: vec![NormToolResultContent { text }],
+                        status: if ok {
+                            "success".to_string()
+                        } else {
+                            "error".to_string()
+                        },
+                    });
+                }
+
+                let cur_text = collected.lock().unwrap().text.clone();
+                ctx.request.messages.push(NormMessage {
+                    role: "assistant".to_string(),
+                    text: cur_text,
+                    images: Vec::new(),
+                    tool_uses,
+                    tool_results: Vec::new(),
+                });
+                ctx.request.messages.push(NormMessage {
+                    role: "user".to_string(),
+                    text: String::new(),
+                    images: Vec::new(),
+                    tool_uses: Vec::new(),
+                    tool_results,
+                });
+
+                let round_prompt_cache =
+                    prompt_prefixes(&ctx.request.system, &ctx.request.tools, &ctx.request.messages);
+                let next_built = build_kiro_payload_with_session(
+                    &ctx.request,
+                    &kiro_model_id,
+                    None,
+                    request_fields.as_ref(),
+                    Some(payload_limit),
+                    Some((&session_ids.0, &session_ids.1)),
+                );
+                let round_estimated_in = next_built.estimated_input_tokens;
+                let attempts_before = total_attempts;
+
+                let round_res = {
+                    let staging = Arc::new(Mutex::new(AttemptBuffer::default()));
+                    let staging_text = staging.clone();
+                    let staging_thinking = staging.clone();
+                    let staging_tool = staging.clone();
+                    let staging_reset = staging.clone();
+                    let (before_text_len, before_thinking_len, before_tc_len) = {
+                        let c = collected.lock().unwrap();
+                        (c.text.len(), c.thinking.len(), c.tool_calls.len())
+                    };
+
+                    let mut on_text_cb = |delta: &str| {
+                        if is_non_stream {
+                            let mut st = staging_text.lock().unwrap();
+                            st.text.push_str(delta);
+                            st.events.text += 1;
+                            return;
+                        }
+                        if first_token_at.load(Ordering::SeqCst) == 0 {
+                            let now = now_ms();
+                            if first_token_at
+                                .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            {
+                                let mut e = entry.lock().unwrap();
+                                e.first_token_ms = Some(now - started_at_ms);
+                                e.state = "streaming".to_string();
+                            }
+                        }
+                        {
+                            collected.lock().unwrap().text.push_str(delta);
+                        }
+                        {
+                            events.lock().unwrap().text += 1;
+                        }
+                        {
+                            let ev_snap = events.lock().unwrap().clone();
+                            let mut e = entry.lock().unwrap();
+                            mark_output(&mut e, "text");
+                            e.stream_events = Some(ev_snap);
+                        }
+                        ensure_stream_started(
+                            &writer_arc,
+                            &stream_tx,
+                            &flushed_flag,
+                            &ctx.cancel,
+                        );
+                        if let Some(ref w_arc) = writer_arc {
+                            w_arc.lock().unwrap().text(delta);
+                        }
+                        touch_log(&entry, tracked, false);
+                    };
+                    let mut on_thinking_cb = |delta: &str| {
+                        if is_non_stream {
+                            let mut st = staging_thinking.lock().unwrap();
+                            st.thinking.push_str(delta);
+                            st.events.thinking += 1;
+                            return;
+                        }
+                        if first_token_at.load(Ordering::SeqCst) == 0 {
+                            let now = now_ms();
+                            if first_token_at
+                                .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            {
+                                let mut e = entry.lock().unwrap();
+                                e.first_token_ms = Some(now - started_at_ms);
+                                e.state = "streaming".to_string();
+                            }
+                        }
+                        {
+                            collected.lock().unwrap().thinking.push_str(delta);
+                        }
+                        {
+                            events.lock().unwrap().thinking += 1;
+                        }
+                        {
+                            let ev_snap = events.lock().unwrap().clone();
+                            let mut e = entry.lock().unwrap();
+                            mark_output(&mut e, "thinking");
+                            e.stream_events = Some(ev_snap);
+                        }
+                        ensure_stream_started(
+                            &writer_arc,
+                            &stream_tx,
+                            &flushed_flag,
+                            &ctx.cancel,
+                        );
+                        if ctx.request.thinking {
+                            if let Some(ref w_arc) = writer_arc {
+                                w_arc.lock().unwrap().thinking(delta);
+                            }
+                        }
+                        touch_log(&entry, tracked, false);
+                    };
+                    let mut on_tool_call_cb = |call: StreamToolCall| {
+                        if is_non_stream {
+                            let mut st = staging_tool.lock().unwrap();
+                            if is_managed_search(&call.name) {
+                                st.events.search_calls += 1;
+                                st.search_calls.push(call);
+                            } else {
+                                st.tool_calls.push(call);
+                                st.events.tool_calls += 1;
+                            }
+                            return;
+                        }
+                        if first_token_at.load(Ordering::SeqCst) == 0 {
+                            let now = now_ms();
+                            if first_token_at
+                                .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+                                .is_ok()
+                            {
+                                let mut e = entry.lock().unwrap();
+                                e.first_token_ms = Some(now - started_at_ms);
+                                e.state = "streaming".to_string();
+                            }
+                        }
+                        if is_managed_search(&call.name) {
+                            events.lock().unwrap().search_calls += 1;
+                            search_calls.lock().unwrap().push(call);
+                            {
+                                let ev_snap = events.lock().unwrap().clone();
+                                let mut e = entry.lock().unwrap();
+                                e.stream_events = Some(ev_snap);
+                            }
+                            touch_log(&entry, tracked, false);
+                            return;
+                        }
+                        {
+                            collected.lock().unwrap().tool_calls.push(call.clone());
+                        }
+                        {
+                            events.lock().unwrap().tool_calls += 1;
+                        }
+                        {
+                            let ev_snap = events.lock().unwrap().clone();
+                            let mut e = entry.lock().unwrap();
+                            mark_output(&mut e, "toolUse");
+                            e.stream_events = Some(ev_snap);
+                        }
+                        ensure_stream_started(
+                            &writer_arc,
+                            &stream_tx,
+                            &flushed_flag,
+                            &ctx.cancel,
+                        );
+                        if let Some(ref w_arc) = writer_arc {
+                            w_arc.lock().unwrap().tool_call(&call);
+                        }
+                        touch_log(&entry, tracked, false);
+                    };
+                    let mut on_attempt_cb = |account: &PoolIdentity, attempt: u32| {
+                        {
+                            let mut e = entry.lock().unwrap();
+                            e.account_id = Some(account.id.clone());
+                            e.account_email = Some(account.email.clone());
+                            e.attempts = attempts_before + attempt;
+                        }
+                        touch_log(&entry, tracked, true);
+                    };
+                    let mut on_reset_cb = || {
+                        if is_non_stream {
+                            staging_reset.lock().unwrap().clear();
+                        }
+                    };
+                    let flushed_clone = flushed_flag.clone();
+                    let can_retry_fn = move || !flushed_clone.load(Ordering::SeqCst);
+
+                    let mut opts = CallOptions {
+                        payload: next_built.payload,
+                        model_id: kiro_model_id.clone(),
+                        tool_name_map: next_built.tool_name_map,
+                        endpoint: cfg.endpoint.clone(),
+                        pool: pool_options_from(&cfg),
+                        session_key: session_key.as_deref(),
+                        retry_enabled: cfg.retry_enabled,
+                        max_retries: cfg.max_retries,
+                        retry_delay_ms: cfg.retry_delay_ms,
+                        cancel: Some(ctx.cancel.clone()),
+                        can_retry: &can_retry_fn,
+                        on_attempt: Some(&mut on_attempt_cb),
+                        on_reset_attempt: Some(&mut on_reset_cb),
+                        on_timing: None,
+                        on_request_bytes: None,
+                        on_endpoint: None,
+                    };
+                    let mut cbs = UpstreamCallbacks {
+                        on_text: &mut on_text_cb,
+                        on_thinking: &mut on_thinking_cb,
+                        on_tool_call: &mut on_tool_call_cb,
+                    };
+                    let res = call_upstream(&mut opts, &mut cbs).await;
+                    drop(opts);
+                    drop(cbs);
+                    res.map(|r| {
+                        let round_output_est = if is_non_stream {
+                            let (est, had_text, had_thinking, had_tool, ev_snap) = {
+                                let mut st = staging.lock().unwrap();
+                                let est =
+                                    estimate_output_tokens(&st.text, &st.thinking, &st.tool_calls);
+                                let had_text = !st.text.is_empty();
+                                let had_thinking = !st.thinking.is_empty();
+                                let had_tool = !st.tool_calls.is_empty();
+                                let mut c = collected.lock().unwrap();
+                                let mut sc = search_calls.lock().unwrap();
+                                let mut ev = events.lock().unwrap();
+                                commit_non_stream_attempt(&mut st, &mut c, &mut sc, &mut ev);
+                                (est, had_text, had_thinking, had_tool, ev.clone())
+                            };
+                            {
+                                let mut e = entry.lock().unwrap();
+                                if had_text {
+                                    mark_output(&mut e, "text");
+                                }
+                                if had_thinking {
+                                    mark_output(&mut e, "thinking");
+                                }
+                                if had_tool {
+                                    mark_output(&mut e, "toolUse");
+                                }
+                                e.stream_events = Some(ev_snap);
+                            }
+                            touch_log(&entry, tracked, false);
+                            est
+                        } else {
+                            let c = collected.lock().unwrap();
+                            estimate_output_tokens(
+                                &c.text[before_text_len..],
+                                &c.thinking[before_thinking_len..],
+                                &c.tool_calls[before_tc_len..],
+                            )
+                        };
+                        (r, round_output_est)
+                    })
+                };
+
+                let (round_upstream, round_out_est) = match round_res {
+                    Ok(pair) => pair,
+                    Err(e) => break 'outer Err(e),
+                };
+                total_attempts += round_upstream.attempts;
+                all_retries.extend(round_upstream.retries.iter().cloned());
+                total_tool_calls += round_upstream.tool_calls;
+                round_usages.push(build_round_usage(
+                    &round_upstream,
+                    &kiro_model_id,
+                    round_estimated_in,
+                    round_out_est,
+                    &round_prompt_cache,
+                ));
+                latest_res = round_upstream;
+            }
+
+            Ok((
+                latest_res,
+                round_usages,
+                total_attempts,
+                all_retries,
+                total_tool_calls,
+            ))
+        };
 
     heartbeat_stop.cancel();
 
@@ -2267,7 +2583,7 @@ async fn run_chat_task(
     };
 
     match result_or_err {
-        Ok(result) => {
+        Ok((result, round_usages, total_attempts, all_retries, total_tool_calls)) => {
             if searches_done > 0 {
                 let mut e = entry.lock().unwrap();
                 e.web_searches = Some(searches_done as u64);
@@ -2278,47 +2594,18 @@ async fn run_chat_task(
                 );
             }
 
+            let total_credits: f64 = round_usages.iter().map(|r| r.credits).sum();
+            let total_input_tokens: u64 = round_usages.iter().map(|r| r.input_tokens).sum();
+            let total_output_tokens: u64 = round_usages.iter().map(|r| r.output_tokens).sum();
+            let total_cache_read: u64 = round_usages.iter().map(|r| r.cache_read).sum();
+            let total_cache_write: u64 = round_usages.iter().map(|r| r.cache_write).sum();
+            let cache_estimated = round_usages.iter().any(|r| r.cache_estimated);
+
             let mut final_collected = collected.lock().unwrap().clone();
             final_collected.stop_reason =
                 normalize_stop_reason(&result.stop_reason, !final_collected.tool_calls.is_empty());
-            final_collected.usage.input_tokens = if result.input_tokens > 0 {
-                result.input_tokens
-            } else {
-                estimated_input_tokens
-            };
-            final_collected.usage.output_tokens = estimate_tokens(&final_collected.text)
-                + estimate_tokens(&final_collected.thinking)
-                + final_collected
-                    .tool_calls
-                    .iter()
-                    .map(|call| {
-                        let s = serde_json::to_string(&Value::Object(call.input.clone()))
-                            .unwrap_or_default();
-                        estimate_tokens(&s)
-                    })
-                    .sum::<u64>();
-
-            let (cache_read, cache_write, cache_estimated) = if let Some(tu) = result.token_usage {
-                let total_in = tu.uncached_input_tokens
-                    + tu.cache_read_input_tokens
-                    + tu.cache_write_input_tokens;
-                if total_in > 0 {
-                    final_collected.usage.input_tokens = total_in;
-                }
-                if tu.output_tokens > 0 {
-                    final_collected.usage.output_tokens = tu.output_tokens;
-                }
-                (tu.cache_read_input_tokens, tu.cache_write_input_tokens, false)
-            } else {
-                let actual_model = result
-                    .reported_model
-                    .as_deref()
-                    .filter(|&m| m != "auto")
-                    .unwrap_or(&kiro_model_id);
-                let scope = format!("{}\0{actual_model}", result.account.id);
-                let est = meter_prompt_cache(&scope, &prompt_cache, final_collected.usage.input_tokens);
-                (est.read_tokens, est.write_tokens, true)
-            };
+            final_collected.usage.input_tokens = total_input_tokens;
+            final_collected.usage.output_tokens = total_output_tokens;
 
             let out_resp = if writer_arc.is_some() {
                 ensure_stream_started(
@@ -2358,21 +2645,24 @@ async fn run_chat_task(
             {
                 let mut g = state().lock().unwrap();
                 g.stats.succeeded += 1;
-                g.stats.credits += result.credits;
-                g.stats.input_tokens += final_collected.usage.input_tokens;
-                g.stats.output_tokens += final_collected.usage.output_tokens;
-                g.stats.cache_read_tokens += cache_read;
-                g.stats.cache_creation_tokens += cache_write;
+                g.stats.credits += total_credits;
+                g.stats.input_tokens += total_input_tokens;
+                g.stats.output_tokens += total_output_tokens;
+                g.stats.cache_read_tokens += total_cache_read;
+                g.stats.cache_creation_tokens += total_cache_write;
             }
-            record_usage(
-                &result.account.id,
-                &result.account.email,
-                result.credits,
-                false,
-                final_collected.usage.input_tokens,
-                final_collected.usage.output_tokens,
-                duration_ms,
-            );
+            let last_round_idx = round_usages.len().saturating_sub(1);
+            for (idx, ru) in round_usages.iter().enumerate() {
+                record_usage(
+                    &ru.account.id,
+                    &ru.account.email,
+                    ru.credits,
+                    false,
+                    ru.input_tokens,
+                    ru.output_tokens,
+                    if idx == last_round_idx { duration_ms } else { 0 },
+                );
+            }
             if let Some(ref kid) = ctx.key_id {
                 record_key_usage(
                     kid,
@@ -2381,32 +2671,33 @@ async fn run_chat_task(
                         model: kiro_model_id.clone(),
                         protocol: ctx.protocol.clone(),
                         ok: true,
-                        credits: result.credits,
-                        input_tokens: final_collected.usage.input_tokens,
-                        output_tokens: final_collected.usage.output_tokens,
+                        credits: total_credits,
+                        input_tokens: total_input_tokens,
+                        output_tokens: total_output_tokens,
                         duration_ms,
                     },
                 );
             }
 
             {
+                let ev_snap = events.lock().unwrap().clone();
                 let mut e = entry.lock().unwrap();
                 e.state = "success".to_string();
                 e.http_status = Some(200);
-                e.attempts = result.attempts;
-                e.retries = result.retries;
-                e.credits = Some(result.credits);
-                e.input_tokens = Some(final_collected.usage.input_tokens);
-                e.output_tokens = Some(final_collected.usage.output_tokens);
-                e.cache_read_tokens = Some(cache_read);
-                e.cache_write_tokens = Some(cache_write);
+                e.attempts = total_attempts;
+                e.retries = all_retries;
+                e.credits = Some(total_credits);
+                e.input_tokens = Some(total_input_tokens);
+                e.output_tokens = Some(total_output_tokens);
+                e.cache_read_tokens = Some(total_cache_read);
+                e.cache_write_tokens = Some(total_cache_write);
                 e.cache_estimated = Some(cache_estimated);
                 e.session_action = Some(result.sticky.to_string());
                 e.client = ctx.client.clone();
-                e.tool_calls = Some(result.tool_calls);
+                e.tool_calls = Some(total_tool_calls);
                 e.upstream_model = result.reported_model;
                 e.duration_ms = Some(duration_ms);
-                e.stream_events = Some(events.lock().unwrap().clone());
+                e.stream_events = Some(ev_snap);
             }
             touch_log(&entry, tracked, true);
             push_status();
@@ -2424,7 +2715,7 @@ async fn run_chat_task(
                         eff_label,
                         result.account.email,
                         duration_ms,
-                        result.credits
+                        total_credits
                     ),
                 );
             }
@@ -2583,8 +2874,8 @@ async fn handle_http_request(
     }
 
     if path == "/internal/web-search" {
-        if !authorized(&headers, &uri, cfg.require_api_key) {
-            return json_response(401, json!({ "error": "API Key 不正确" }));
+        if let Err((status, message)) = authorized(&headers, &uri, cfg.require_api_key) {
+            return json_response(status, json!({ "error": message }));
         }
         let query = query_param(&uri, "q")
             .map(|s| s.trim().to_string())
@@ -2601,11 +2892,23 @@ async fn handle_http_request(
     }
 
     if path == "/kimi/search" {
-        if !authorized(&headers, &uri, cfg.require_api_key) {
-            return json_response(401, json!({ "error": "API Key 不正确" }));
+        if let Err((status, message)) = authorized(&headers, &uri, cfg.require_api_key) {
+            return json_response(status, json!({ "error": message }));
         }
         if method != Method::POST {
             return json_response(405, json!({ "error": "只接受 POST" }));
+        }
+        let payload_limit = payload_limit_bytes(&cfg);
+        if body_bytes.len() > payload_limit {
+            return error_response(
+                protocol,
+                StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+                &format!(
+                    "请求体过大（{} KB），超过当前上限 {} KB",
+                    body_bytes.len().div_ceil(1024),
+                    payload_limit / 1024
+                ),
+            );
         }
         let query = if body_bytes.is_empty() {
             String::new()
@@ -2667,8 +2970,8 @@ async fn handle_http_request(
     }
 
     if path == "/internal/kiro-models" {
-        if !authorized(&headers, &uri, cfg.require_api_key) {
-            return json_response(401, json!({ "error": "API Key 不正确" }));
+        if let Err((status, message)) = authorized(&headers, &uri, cfg.require_api_key) {
+            return json_response(status, json!({ "error": message }));
         }
         return match raw_kiro_models(&cfg).await {
             Ok(val) => json_response(200, val),
@@ -2691,8 +2994,8 @@ async fn handle_http_request(
     }
 
     if path.starts_with("/admin/") {
-        if !admin_authorized(&headers, &uri) {
-            return json_response(401, json!({ "error": "管理 API 需要有效的 API Key" }));
+        if let Err((status, message)) = admin_authorized(&headers, &uri) {
+            return json_response(status, json!({ "error": message }));
         }
         if method != Method::GET {
             return json_response(405, json!({ "error": "只接受 GET" }));
@@ -2723,6 +3026,19 @@ async fn handle_http_request(
             return error_response(protocol, status, &message);
         }
     };
+
+    let payload_limit = payload_limit_bytes(&cfg);
+    if body_bytes.len() > payload_limit {
+        return error_response(
+            protocol,
+            StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+            &format!(
+                "请求体过大（{} KB），超过当前上限 {} KB",
+                body_bytes.len().div_ceil(1024),
+                payload_limit / 1024
+            ),
+        );
+    }
 
     let body_obj: Map<String, Value> = if body_bytes.is_empty() {
         Map::new()
@@ -2944,7 +3260,7 @@ pub async fn start_proxy() -> Result<ProxyStatus, String> {
         .route("/kiro-ide/{*rest}", axum::routing::any(handle_kiro_ide_route))
         .route("/kiro-ide", axum::routing::any(handle_kiro_ide_route))
         .fallback(handle_http_request)
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES));
+        .layer(DefaultBodyLimit::max((PAYLOAD_LIMIT_MAX_KB as usize) * 1024));
 
     let handle = tokio::runtime::Handle::current();
     handle.spawn(async move {
@@ -3040,5 +3356,71 @@ pub fn shutdown_proxy_sync() {
     };
     if let Some(tok) = shutdown {
         tok.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_stream_retry_buffer_discards_failed_attempt() {
+        let mut staging = AttemptBuffer::default();
+        let mut collected = CollectedResult {
+            search_blocks: Vec::new(),
+            text: String::new(),
+            thinking: String::new(),
+            tool_calls: Vec::new(),
+            stop_reason: "end_turn".to_string(),
+            usage: StreamUsage {
+                input_tokens: 10,
+                output_tokens: 0,
+            },
+        };
+        let mut search_calls = Vec::new();
+        let mut events = ProxyStreamEvents::default();
+
+        // Attempt 1 emits partial text and a tool call, then fails.
+        staging.text.push_str("partial-");
+        staging.thinking.push_str("draft-think");
+        staging.tool_calls.push(StreamToolCall {
+            tool_use_id: "tool_bad".to_string(),
+            name: "read_file".to_string(),
+            input: serde_json::Map::new(),
+        });
+        staging.search_calls.push(StreamToolCall {
+            tool_use_id: "search_bad".to_string(),
+            name: WEB_SEARCH_TOOL.to_string(),
+            input: serde_json::Map::new(),
+        });
+        staging.events.text += 1;
+        staging.events.thinking += 1;
+        staging.events.tool_calls += 1;
+        staging.events.search_calls += 1;
+
+        // on_reset_attempt clears staging before retry.
+        staging.clear();
+
+        // Attempt 2 succeeds with clean output and tool call.
+        staging.text.push_str("final ok");
+        staging.tool_calls.push(StreamToolCall {
+            tool_use_id: "tool_ok".to_string(),
+            name: "read_file".to_string(),
+            input: serde_json::Map::new(),
+        });
+        staging.events.text += 1;
+        staging.events.tool_calls += 1;
+
+        commit_non_stream_attempt(&mut staging, &mut collected, &mut search_calls, &mut events);
+
+        assert_eq!(collected.text, "final ok");
+        assert_eq!(collected.thinking, "");
+        assert_eq!(collected.tool_calls.len(), 1);
+        assert_eq!(collected.tool_calls[0].tool_use_id, "tool_ok");
+        assert!(search_calls.is_empty());
+        assert_eq!(events.text, 1);
+        assert_eq!(events.thinking, 0);
+        assert_eq!(events.tool_calls, 1);
+        assert_eq!(events.search_calls, 0);
     }
 }

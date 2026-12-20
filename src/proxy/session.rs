@@ -38,8 +38,9 @@ static SESSION_PREFIX_RE: LazyLock<Regex> =
 /// 去掉开头那行 Claude Code 计费头。只认开头，正文中间出现的相同字样不动。
 pub fn drop_billing_header(text: &str) -> String {
     let trimmed = text.trim_start();
-    if trimmed.len() < BILLING_HEADER.len()
-        || !trimmed[..BILLING_HEADER.len()].eq_ignore_ascii_case(BILLING_HEADER)
+    if !trimmed
+        .get(..BILLING_HEADER.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(BILLING_HEADER))
     {
         return text.to_string();
     }
@@ -362,6 +363,9 @@ mod tests {
 
         let mid = "Intro\nx-anthropic-billing-header: keep me";
         assert_eq!(drop_billing_header(mid), mid);
+
+        let utf8_boundary = "你好世界测试文本一二三四五六七八九十";
+        assert_eq!(drop_billing_header(utf8_boundary), utf8_boundary);
     }
 
     #[test]

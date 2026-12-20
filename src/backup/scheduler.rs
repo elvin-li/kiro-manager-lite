@@ -1,12 +1,12 @@
 // 备份计划：按设置周期静默导出全部数据到备份目录，只保留最新 N 份
-use crate::backup::build_backup;
+use crate::backup::{build_backup, encrypt_backup_bytes};
 use crate::events::{emit, AppEvent};
 use crate::logging::log;
 use crate::runtime::spawn;
 use crate::store::aux::{clear_aux_store, read_aux_field, set_aux_field};
 use crate::store::{ensure_backup_dir, get_backup_dir, get_settings};
 use crate::types::{next_backup_at, normalize_backup_cycle, normalize_backup_keep, BackupScheduleStatus};
-use crate::utils::now_ms;
+use crate::utils::{ensure_private_dir, now_ms, write_file_atomic};
 use chrono::{Local, TimeZone};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -122,13 +122,14 @@ pub async fn run_backup_now() -> BackupScheduleStatus {
     let file_path = dir.join(&file_name);
 
     let result: Result<u64, String> = async {
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .map_err(|e| e.to_string())?;
-        let data = tokio::task::spawn_blocking(build_backup)
-            .await
-            .map_err(|e| e.to_string())?;
-        tokio::fs::write(&file_path, data.as_bytes())
+        ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+        let encrypted = tokio::task::spawn_blocking(|| {
+            let data = build_backup();
+            encrypt_backup_bytes(&data)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        write_file_atomic(&file_path, &encrypted, Some(0o600))
             .await
             .map_err(|e| e.to_string())?;
         let keep = normalize_backup_keep(get_settings().backup_keep);

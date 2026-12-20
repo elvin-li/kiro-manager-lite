@@ -1,7 +1,7 @@
 use crate::accounts::scheduler::scheduler_snapshot as account_scheduler_snapshot;
 use crate::backup::scheduler::{backup_status, run_backup_now};
 use crate::backup::{
-    apply_backup, build_backup, parse_backup, summarize_backup, wipe_local_data, DataFile,
+    apply_backup, build_backup, parse_backup_bytes, summarize_backup, wipe_local_data, DataFile,
 };
 use crate::events::{repaint, toast, AppEvent};
 use crate::export::export_to_file;
@@ -2236,8 +2236,8 @@ impl SettingsViewState {
                                     repaint();
                                     return;
                                 };
-                                let res = match tokio::fs::read_to_string(&path).await {
-                                    Ok(text) => match parse_backup(&text) {
+                                let res = match tokio::fs::read(&path).await {
+                                    Ok(bytes) => match parse_backup_bytes(&bytes) {
                                         Ok(file) => {
                                             let sum = summarize_backup(&file)
                                                 .into_data_backup_summary(
@@ -2270,6 +2270,12 @@ impl SettingsViewState {
                         }
                     });
                 });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("注意：「导出数据」生成的手动备份为明文 JSON，包含账号凭证与 API Key，请妥善保管。")
+                        .size(12.0)
+                        .color(pal.warning),
+                );
             });
 
             tips_box(
@@ -2308,7 +2314,7 @@ impl SettingsViewState {
                         self.fetch_backup_status();
                     }
                     ui.label(
-                        RichText::new("开启后按下面的周期静默备份，内容与「导出数据」完全一致")
+                        RichText::new("开启后按下面的周期静默备份（本机密钥加密），内容与「导出数据」一致")
                             .size(13.0)
                             .color(pal.text_muted),
                     );
@@ -2563,7 +2569,7 @@ impl SettingsViewState {
                     )
                     .clicked()
                     {
-                        let _ = std::fs::create_dir_all(&backup_dir);
+                        let _ = crate::utils::ensure_private_dir(&backup_dir);
                         if let Err(e) = open::that_detached(&backup_dir) {
                             toast("error", format!("打开备份目录失败：{e}"));
                         }
@@ -2619,7 +2625,7 @@ impl SettingsViewState {
                     )
                     .clicked()
                     {
-                        let _ = std::fs::create_dir_all(&backup_dir);
+                        let _ = crate::utils::ensure_private_dir(&backup_dir);
                         if let Err(e) = open::that_detached(&backup_dir) {
                             toast("error", format!("打开备份目录失败：{e}"));
                         }
@@ -2631,7 +2637,7 @@ impl SettingsViewState {
                 ui,
                 pal,
                 &[
-                    "备份文件与「导出数据」完全一致（明文 .json），同样包含凭证，请妥善保管。",
+                    "自动备份文件已使用本机密钥加密保存（.json 扩展名），可在「导入数据」中直接恢复。",
                     "应用没开或电脑睡眠时错过的备份，下次启动或唤醒后补一次，不按错过的次数重复补。",
                 ],
             );
@@ -3633,13 +3639,7 @@ fn describe_backup_cycle(c: &BackupCycle) -> String {
         "day" => format!("每天 {time} 执行一次"),
         "nDays" => format!("每隔 {} 天的 {time} 执行一次", c.n),
         "hour" => format!("每小时的第 {} 分钟执行一次", c.minute),
-        "nHours" => {
-            if c.minute > 0 {
-                format!("每隔 {} 小时 {} 分钟执行一次", c.n, c.minute)
-            } else {
-                format!("每隔 {} 小时执行一次", c.n)
-            }
-        }
+        "nHours" => format!("每隔 {} 小时的第 {} 分钟执行一次", c.n, c.minute),
         "nMinutes" => format!("每隔 {} 分钟执行一次", c.n),
         "week" => {
             let wd = WEEKDAY_LABELS

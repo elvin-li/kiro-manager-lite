@@ -2,11 +2,12 @@ pub mod scheduler;
 
 use crate::store::aux::{clear_aux_store, read_aux_field, set_aux_field};
 use crate::store::{
+    decrypt_store_bytes_in_dir, encrypt_store_bytes_in_dir, flush_store, flush_store_result,
     get_account_data, get_backup_dir, get_data_dir, get_key_data, get_proxy_api_keys,
     get_proxy_config, reset_store_data, save_proxy_config, set_account_data, set_key_data,
-    set_proxy_api_keys, flush_store, PRE_RUST_STORE_COPY, PRE_UPGRADE_STORE_COPY,
+    set_proxy_api_keys, PRE_RUST_STORE_COPY, PRE_UPGRADE_STORE_COPY,
 };
-use crate::types::{AccountStoreData, DataBackupSummary, ProxyApiKey};
+use crate::types::{AccountGroup, AccountStoreData, DataBackupSummary, KeyEntry, ProxyApiKey};
 use crate::utils::{local_iso, now_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -156,6 +157,36 @@ fn migrate(file: DataFile) -> DataFile {
     file
 }
 
+/// 使用本机主库密钥加密备份 JSON 内容（KMLR2 格式）
+pub fn encrypt_backup_bytes(json_text: &str) -> Result<Vec<u8>, String> {
+    encrypt_store_bytes_in_dir(&get_data_dir(), json_text.as_bytes())
+}
+
+/// 解析并校验备份字节流：自动兼容 KMLR2/KMLR1/旧版加密自动备份与明文手动导出 JSON
+pub fn parse_backup_bytes(raw: &[u8]) -> Result<DataFile, String> {
+    let looks_encrypted = raw.starts_with(b"KMLR2")
+        || raw.starts_with(b"KMLR1")
+        || (raw.len() > 17 && raw[16] == b':');
+    if looks_encrypted {
+        match decrypt_store_bytes_in_dir(&get_data_dir(), raw) {
+            Ok(decrypted) => return parse_backup(&decrypted),
+            Err(decrypt_err) => {
+                if !raw.starts_with(b"KMLR2") && !raw.starts_with(b"KMLR1") {
+                    if let Ok(text) = std::str::from_utf8(raw) {
+                        if let Ok(file) = parse_backup(text) {
+                            return Ok(file);
+                        }
+                    }
+                }
+                return Err(decrypt_err);
+            }
+        }
+    }
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| "无法读取该文件：不是有效的 UTF-8 文本，或文件已损坏".to_string())?;
+    parse_backup(text)
+}
+
 /// 解析并校验导出文件；不是本应用导出的文件一律拒绝
 pub fn parse_backup(text: &str) -> Result<DataFile, String> {
     let clean = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -222,88 +253,156 @@ pub fn summarize_backup(file: &DataFile) -> BackupSummary {
     }
 }
 
-/// 把备份文件里带有的分区写入本机，未包含的分区保持现状
+/// 把备份文件里带有的分区写入本机，未包含的分区保持现状。
+/// 严格执行先校验全部候选数据、再统一落盘；任一分区校验失败则零副作用返回错误。
 pub fn apply_backup(file: &DataFile) -> Result<(), String> {
     let s = &file.sections;
 
-    if let Some(acc_obj) = s.get("accounts").and_then(|v| v.as_object()) {
-        if acc_obj.get("accounts").map(Value::is_array).unwrap_or(false) {
-            let current = get_account_data();
-            let mut merged = serde_json::to_value(&current)
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            for (k, v) in acc_obj {
-                merged.insert(k.clone(), v.clone());
+    // 1. 解析并校验全部候选分区（此阶段不对任何 store 做写入）
+    let next_accounts: Option<AccountStoreData> =
+        if let Some(acc_obj) = s.get("accounts").and_then(|v| v.as_object()) {
+            if acc_obj.get("accounts").map(Value::is_array).unwrap_or(false) {
+                let current = get_account_data();
+                let mut merged = serde_json::to_value(&current)
+                    .ok()
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                for (k, v) in acc_obj {
+                    merged.insert(k.clone(), v.clone());
+                }
+                merged.insert("version".to_string(), json!(current.version));
+                if !merged.get("groups").map(Value::is_array).unwrap_or(false) {
+                    merged.insert("groups".to_string(), json!([]));
+                }
+                Some(serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?)
+            } else {
+                None
             }
-            merged.insert("version".to_string(), json!(current.version));
-            if !merged.get("groups").map(Value::is_array).unwrap_or(false) {
-                merged.insert("groups".to_string(), json!([]));
+        } else {
+            None
+        };
+
+    let next_api_keys: Option<(Vec<KeyEntry>, Vec<AccountGroup>)> =
+        if let Some(api_keys_obj) = s.get("apiKeys").and_then(|v| v.as_object()) {
+            if let Some(keys_val) = api_keys_obj.get("keys").filter(|v| v.is_array()) {
+                let keys: Vec<KeyEntry> =
+                    serde_json::from_value(keys_val.clone()).map_err(|e| e.to_string())?;
+                let groups: Vec<AccountGroup> = match api_keys_obj
+                    .get("groups")
+                    .filter(|v| v.is_array())
+                {
+                    Some(g) => serde_json::from_value(g.clone()).map_err(|e| e.to_string())?,
+                    None => Vec::new(),
+                };
+                Some((keys, groups))
+            } else {
+                None
             }
-            let next: AccountStoreData =
-                serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
-            set_account_data(next);
+        } else {
+            None
+        };
+
+    let next_account_usage_history: Option<Value> = s
+        .get("accountUsageHistory")
+        .filter(|v| v.is_object())
+        .cloned();
+
+    let next_gateway_usage_history: Option<(Value, Value)> = s
+        .get("apiKeyUsageHistory")
+        .and_then(|v| v.as_object())
+        .map(|gw_hist| {
+            let totals = gw_hist
+                .get("totals")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let points = gw_hist
+                .get("points")
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            (totals, points)
+        });
+
+    let mut next_proxy_keys: Option<Vec<ProxyApiKey>> = None;
+    let mut next_default_key_patch: Option<Value> = None;
+    if let Some(proxy_obj) = s.get("proxyApiKeys").and_then(|v| v.as_object()) {
+        if let Some(keys_val) = proxy_obj.get("keys").filter(|v| v.is_array()) {
+            next_proxy_keys =
+                Some(serde_json::from_value(keys_val.clone()).map_err(|e| e.to_string())?);
         }
+        next_default_key_patch = match proxy_obj.get("defaultKey") {
+            Some(Value::Null) => Some(json!({
+                "apiKey": "",
+                "defaultKeyName": "",
+                "defaultKeyCreditLimit": 0.0,
+            })),
+            Some(Value::Object(def_obj)) => {
+                let key_str = match def_obj.get("key") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(k)) => k.trim(),
+                    Some(_) => {
+                        return Err("proxyApiKeys.defaultKey.key 必须是字符串".to_string());
+                    }
+                };
+                if key_str.is_empty() {
+                    Some(json!({
+                        "apiKey": "",
+                        "defaultKeyName": "",
+                        "defaultKeyCreditLimit": 0.0,
+                    }))
+                } else {
+                    let mut patch = Map::new();
+                    patch.insert("apiKey".to_string(), json!(key_str));
+                    if let Some(name_val) = def_obj.get("name") {
+                        if !name_val.is_null() {
+                            let name = name_val.as_str().ok_or_else(|| {
+                                "proxyApiKeys.defaultKey.name 必须是字符串".to_string()
+                            })?;
+                            patch.insert("defaultKeyName".to_string(), json!(name));
+                        }
+                    }
+                    if let Some(limit_val) = def_obj.get("creditLimit") {
+                        if !limit_val.is_null() {
+                            let limit = limit_val.as_f64().ok_or_else(|| {
+                                "proxyApiKeys.defaultKey.creditLimit 必须是数字".to_string()
+                            })?;
+                            patch.insert("defaultKeyCreditLimit".to_string(), json!(limit));
+                        }
+                    }
+                    Some(Value::Object(patch))
+                }
+            }
+            Some(_) => return Err("proxyApiKeys.defaultKey 格式无效".to_string()),
+            None => None,
+        };
     }
 
-    if let Some(api_keys_obj) = s.get("apiKeys").and_then(|v| v.as_object()) {
-        if let Some(keys_val) = api_keys_obj.get("keys").filter(|v| v.is_array()) {
-            let mut current = get_key_data();
-            current.keys = serde_json::from_value(keys_val.clone()).map_err(|e| e.to_string())?;
-            current.groups = match api_keys_obj.get("groups").filter(|v| v.is_array()) {
-                Some(g) => Some(serde_json::from_value(g.clone()).map_err(|e| e.to_string())?),
-                None => Some(Vec::new()),
-            };
-            set_key_data(current);
-        }
+    // 2. 所有分区校验通过，统一提交
+    if let Some(accounts) = next_accounts {
+        set_account_data(accounts);
     }
-
-    if let Some(hist) = s.get("accountUsageHistory").filter(|v| v.is_object()) {
-        set_aux_field(USAGE_HISTORY_STORE, "history", hist);
+    if let Some((keys, groups)) = next_api_keys {
+        let mut current = get_key_data();
+        current.keys = keys;
+        current.groups = Some(groups);
+        set_key_data(current);
     }
-
-    if let Some(gw_hist) = s.get("apiKeyUsageHistory").and_then(|v| v.as_object()) {
-        let totals = gw_hist
-            .get("totals")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let points = gw_hist
-            .get("points")
-            .filter(|v| v.is_object())
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+    if let Some(hist) = next_account_usage_history {
+        set_aux_field(USAGE_HISTORY_STORE, "history", &hist);
+    }
+    if let Some((totals, points)) = next_gateway_usage_history {
         set_aux_field(GATEWAY_HISTORY_STORE, "totals", &totals);
         set_aux_field(GATEWAY_HISTORY_STORE, "points", &points);
     }
-
-    if let Some(proxy_obj) = s.get("proxyApiKeys").and_then(|v| v.as_object()) {
-        if let Some(keys_val) = proxy_obj.get("keys").filter(|v| v.is_array()) {
-            let keys: Vec<ProxyApiKey> =
-                serde_json::from_value(keys_val.clone()).map_err(|e| e.to_string())?;
-            set_proxy_api_keys(keys);
-        }
-        if let Some(def_obj) = proxy_obj.get("defaultKey").and_then(|v| v.as_object()) {
-            if let Some(key_str) = def_obj
-                .get("key")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let mut patch = Map::new();
-                patch.insert("apiKey".to_string(), json!(key_str));
-                if let Some(name) = def_obj.get("name").and_then(|v| v.as_str()) {
-                    patch.insert("defaultKeyName".to_string(), json!(name));
-                }
-                if let Some(limit) = def_obj.get("creditLimit").and_then(|v| v.as_f64()) {
-                    patch.insert("defaultKeyCreditLimit".to_string(), json!(limit));
-                }
-                save_proxy_config(Value::Object(patch));
-            }
-        }
+    if let Some(keys) = next_proxy_keys {
+        set_proxy_api_keys(keys);
+    }
+    if let Some(patch) = next_default_key_patch {
+        save_proxy_config(patch);
     }
 
-    flush_store();
+    flush_store_result().map_err(|e| format!("保存主库失败：{e}"))?;
     Ok(())
 }
 

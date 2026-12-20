@@ -340,8 +340,11 @@ fn format_date_str(s: Option<&str>) -> String {
     let Some(raw) = s.map(str::trim).filter(|v| !v.is_empty()) else {
         return "-".to_string();
     };
-    if raw.len() >= 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
-        return raw[..10].to_string();
+    if let Some(prefix) = raw.get(..10) {
+        let bytes = prefix.as_bytes();
+        if bytes.len() == 10 && bytes[4] == b'-' && bytes[7] == b'-' {
+            return prefix.to_string();
+        }
     }
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
         return dt.format("%Y-%m-%d").to_string();
@@ -2159,10 +2162,17 @@ fn secret_row(ui: &mut egui::Ui, p: &ThemePalette, label: &str, raw: &str, revea
     }
     let shown = if reveal {
         raw.to_string()
-    } else if raw.len() > 14 {
-        format!("{}••••••••{}", &raw[..6], &raw[raw.len() - 4..])
     } else {
-        "••••••••".to_string()
+        let chars: Vec<char> = raw.chars().collect();
+        if chars.len() > 14 {
+            format!(
+                "{}••••••••{}",
+                chars[..6].iter().collect::<String>(),
+                chars[chars.len() - 4..].iter().collect::<String>()
+            )
+        } else {
+            "••••••••".to_string()
+        }
     };
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(12.0).color(p.text_muted));
@@ -3705,7 +3715,10 @@ impl AccountsViewState {
                         0.0,
                     );
                     let measured = ui.cursor().top() - row_top;
-                    if acc.last_error.as_deref().is_none_or(|s| s.trim().is_empty())
+                    if acc
+                        .last_error
+                        .as_deref()
+                        .map_or(true, |s| s.trim().is_empty())
                         && measured > 40.0
                     {
                         self.cached_row_height = measured;

@@ -3050,13 +3050,27 @@ impl ResponsesSseState {
         self.output.push(done);
     }
 
-    pub fn finish(&mut self, _stop_reason: &str, usage: &StreamUsage) {
+    pub fn finish(&mut self, stop_reason: &str, usage: &StreamUsage) {
         self.close_reasoning();
         self.close_message();
-        let snap = self.snapshot("completed", Some(usage));
+        let incomplete = is_length_stop(stop_reason);
+        let (status, event_name) = if incomplete {
+            ("incomplete", "response.incomplete")
+        } else {
+            ("completed", "response.completed")
+        };
+        let mut snap = self.snapshot(status, Some(usage));
+        if incomplete {
+            if let Some(obj) = snap.as_object_mut() {
+                obj.insert(
+                    "incomplete_details".to_string(),
+                    json!({ "reason": "max_output_tokens" }),
+                );
+            }
+        }
         let mut p = Map::new();
         p.insert("response".to_string(), snap);
-        self.emit("response.completed", p);
+        self.emit(event_name, p);
         self.core.ended = true;
     }
 
@@ -3582,6 +3596,10 @@ pub fn build_open_ai_response(model: &str, result: &CollectedResult) -> Value {
     })
 }
 
+fn is_length_stop(stop_reason: &str) -> bool {
+    matches!(stop_reason, "max_tokens" | "length" | "max_output_tokens")
+}
+
 pub fn build_responses_response(
     model: &str,
     result: &CollectedResult,
@@ -3608,16 +3626,26 @@ pub fn build_responses_response(
         output.push(responses_tool_item(call, origins, "completed"));
     }
 
-    json!({
+    let incomplete = is_length_stop(&result.stop_reason);
+    let mut resp = json!({
         "id": format!("resp_{}", Uuid::new_v4().simple()),
         "object": "response",
         "created_at": now_ms() / 1000,
-        "status": "completed",
+        "status": if incomplete { "incomplete" } else { "completed" },
         "model": model,
         "output": output,
         "output_text": result.text,
         "usage": responses_usage(&result.usage)
-    })
+    });
+    if incomplete {
+        if let Some(obj) = resp.as_object_mut() {
+            obj.insert(
+                "incomplete_details".to_string(),
+                json!({ "reason": "max_output_tokens" }),
+            );
+        }
+    }
+    resp
 }
 
 pub fn build_gemini_response(model: &str, result: &CollectedResult) -> Value {

@@ -363,7 +363,7 @@ impl RelayModalsState {
                                 changed = true;
                             }
                         }
-                        if m.efforts.as_ref().is_none_or(|e| e.is_empty()) {
+                        if m.efforts.as_ref().map_or(true, |e| e.is_empty()) {
                             if let Some(ref eff) = meta.efforts {
                                 if !eff.is_empty() {
                                     m.efforts = Some(eff.clone());

@@ -1172,7 +1172,7 @@ pub struct ProxyConfig {
     pub log_requests: bool,
     #[serde(default)]
     pub log_stream_events: bool,
-    #[serde(default = "default_payload_limit")]
+    #[serde(default = "default_payload_limit", alias = "payloadLimitKB")]
     pub payload_limit_kb: u64,
     #[serde(default = "default_true")]
     pub retry_enabled: bool,
@@ -2286,13 +2286,11 @@ pub fn normalize_backup_keep(value: usize) -> usize {
 }
 
 pub fn next_backup_at(cycle: &BackupCycle, anchor_ms: i64) -> i64 {
-    use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
+    use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
     let c = normalize_backup_cycle(cycle);
     let minute_ms = 60_000i64;
-    let hour_ms = 60 * minute_ms;
     match c.cycle_type.as_str() {
         "nMinutes" => anchor_ms + c.n * minute_ms,
-        "nHours" => anchor_ms + c.n * hour_ms + c.minute * minute_ms,
         _ => {
             let base_dt = Local
                 .timestamp_millis_opt(anchor_ms)
@@ -2309,6 +2307,27 @@ pub fn next_backup_at(cycle: &BackupCycle, anchor_ms: i64) -> i64 {
                     .unwrap_or(anchor_ms + 3_600_000)
             };
             match c.cycle_type.as_str() {
+                "nHours" => {
+                    let mut dt = date
+                        .and_hms_opt(base_dt.hour(), c.minute as u32, 0)
+                        .unwrap();
+                    let mut ts = Local
+                        .from_local_datetime(&dt)
+                        .earliest()
+                        .or_else(|| Local.from_local_datetime(&dt).latest())
+                        .map(|d| d.timestamp_millis())
+                        .unwrap_or(anchor_ms);
+                    while ts <= anchor_ms {
+                        dt += Duration::hours(c.n);
+                        ts = Local
+                            .from_local_datetime(&dt)
+                            .earliest()
+                            .or_else(|| Local.from_local_datetime(&dt).latest())
+                            .map(|d| d.timestamp_millis())
+                            .unwrap_or(ts + c.n * 3_600_000);
+                    }
+                    ts
+                }
                 "hour" => {
                     let mut dt = base_dt.date_naive().and_hms_opt(
                         base_dt.format("%H").to_string().parse().unwrap_or(0),

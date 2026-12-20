@@ -1,7 +1,37 @@
-use std::path::Path;
+use rand::RngCore;
+use std::collections::HashMap;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ATOMIC_TMP_SUFFIX: &str = ".kiro-manager.tmp";
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn path_lock_key(file: &Path) -> PathBuf {
+    let parent = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    match file.file_name() {
+        Some(name) => canon_parent.join(name),
+        None => file.to_path_buf(),
+    }
+}
+
+fn path_mutex(file: &Path) -> Arc<Mutex<()>> {
+    let key = path_lock_key(file);
+    let map = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -24,51 +54,148 @@ pub fn local_iso(at_ms: i64) -> String {
         .to_string()
 }
 
-pub fn write_file_atomic_sync(file: &Path, content: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = file.with_file_name(format!(
-        "{}{}",
-        file.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        ATOMIC_TMP_SUFFIX
-    ));
-    std::fs::write(&tmp, content)?;
-    if std::fs::rename(&tmp, file).is_err() {
-        std::fs::write(file, content)?;
-        let _ = std::fs::remove_file(&tmp);
+pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
 
-pub async fn write_file_atomic(file: &Path, content: &[u8], mode: Option<u32>) -> std::io::Result<()> {
-    if let Some(parent) = file.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+pub fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
-    let tmp = file.with_file_name(format!(
-        "{}{}",
-        file.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        ATOMIC_TMP_SUFFIX
-    ));
-    tokio::fs::write(&tmp, content).await?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+fn unique_tmp_path(file: &Path) -> PathBuf {
+    let base = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let pid = std::process::id();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rand_val = rand::thread_rng().next_u64();
+    file.with_file_name(format!("{base}.{pid}.{seq}.{rand_val:016x}{ATOMIC_TMP_SUFFIX}"))
+}
+
+pub fn write_file_atomic_sync_with_mode(
+    file: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    if let Some(parent) = file.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let lock = path_mutex(file);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+    let (tmp, mut f) = {
+        let mut last_err = None;
+        let mut created = None;
+        for _ in 0..8 {
+            let candidate = unique_tmp_path(file);
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(m);
+            }
+            match opts.open(&candidate) {
+                Ok(handle) => {
+                    created = Some((candidate, handle));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "failed to allocate unique temp file",
+                    )
+                }));
+            }
+        }
+    };
+
+    if let Err(err) = (|| -> std::io::Result<()> {
+        f.write_all(content)?;
+        let _ = f.sync_all();
+        Ok(())
+    })() {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(f);
+
     #[cfg(unix)]
     if let Some(m) = mode {
         use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m)).await;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(m))?;
     }
     #[cfg(not(unix))]
     let _ = mode;
 
-    if tokio::fs::rename(&tmp, file).await.is_err() {
-        tokio::fs::write(file, content).await?;
-        let _ = tokio::fs::remove_file(&tmp).await;
-    }
     #[cfg(unix)]
-    if let Some(m) = mode {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tokio::fs::set_permissions(file, std::fs::Permissions::from_mode(m)).await;
+    {
+        if let Err(err) = std::fs::rename(&tmp, file) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
     }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = std::fs::rename(&tmp, file) {
+            if file.exists() {
+                let _ = std::fs::remove_file(file);
+                if let Err(err2) = std::fs::rename(&tmp, file) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(err2);
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
+    }
+
     Ok(())
+}
+
+pub fn write_file_atomic_sync(file: &Path, content: &[u8]) -> std::io::Result<()> {
+    write_file_atomic_sync_with_mode(file, content, None)
+}
+
+pub async fn write_file_atomic(
+    file: &Path,
+    content: &[u8],
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    let file_owned = file.to_path_buf();
+    let content_owned = content.to_vec();
+    tokio::task::spawn_blocking(move || {
+        write_file_atomic_sync_with_mode(&file_owned, &content_owned, mode)
+    })
+    .await
+    .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?
 }
 
 pub async fn read_text_if_exists(file: &Path) -> std::io::Result<Option<String>> {
